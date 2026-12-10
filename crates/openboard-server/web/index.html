@@ -25,6 +25,7 @@
     <div id="gate-error" class="error" role="alert" hidden></div>
     <div class="gate-actions">
       <button id="gate-sign-in" type="button" class="primary" hidden>Sign in</button>
+      <button id="gate-github" type="button" hidden>Sign in with GitHub</button>
       <button id="gate-continue" type="button" hidden></button>
       <button id="gate-retry" type="button" hidden>Try again</button>
     </div>
@@ -42,9 +43,24 @@
     <span class="identity">
       <span id="me-kind"></span>
       <span id="me-handle" class="handle"></span>
+      <button id="connect-cli" type="button" hidden>Connect CLI</button>
       <button id="sign-out" type="button" hidden>Sign out</button>
     </span>
   </header>
+
+  <dialog id="cli-setup" aria-labelledby="cli-setup-title">
+    <h2 id="cli-setup-title">Connect CLI</h2>
+    <label for="cli-code">Setup code (single use, expires in five minutes)</label>
+    <div class="cli-code-row">
+      <input id="cli-code" type="text" readonly autocomplete="off" spellcheck="false">
+      <button id="cli-copy" type="button" autofocus>Copy code</button>
+    </div>
+    <p id="cli-copy-status" role="status"></p>
+    <p>Run this in your terminal:</p>
+    <pre><code>openboard join -</code></pre>
+    <p>Paste the code, then press <kbd>Enter</kbd> and <kbd>Ctrl+D</kbd>.</p>
+    <button id="cli-done" type="button">Done</button>
+  </dialog>
 
   <div id="notice" class="notice" role="alert" hidden></div>
 

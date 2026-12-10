@@ -85,6 +85,25 @@ impl Principal {
             profile: profile.map(str::to_owned),
         }
     }
+
+    /// The actor of the person's agent `name`: a token the person derived
+    /// and bound to that profile. The principal stays the person, so grants
+    /// and ready claims are theirs. The actor has its own ID, so the agent's
+    /// writes never pass for the person's own under the same profile.
+    pub(crate) fn agent(&self, name: &str) -> Actor {
+        let mut hasher = Sha256::new();
+        hasher.update(b"openboard.actor.v1\n");
+        hasher.update(self.id.as_bytes());
+        hasher.update(b"\nagent\n");
+        hasher.update(name.as_bytes());
+        let digest = hex(&hasher.finalize());
+        Actor {
+            id: format!("act_{}", &digest[..24]),
+            kind: ActorKind::Agent,
+            handle: format!("{}/{name}", self.handle),
+            profile: Some(name.to_owned()),
+        }
+    }
 }
 
 /// What the caller is trying to do.

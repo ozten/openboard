@@ -36,6 +36,7 @@ const el = {
   gateHint: byId("gate-hint"),
   gateError: byId("gate-error"),
   gateSignIn: byId("gate-sign-in"),
+  gateGitHub: byId("gate-github"),
   gateContinue: byId("gate-continue"),
   gateRetry: byId("gate-retry"),
   app: byId("app"),
@@ -45,6 +46,10 @@ const el = {
   meKind: byId("me-kind"),
   meHandle: byId("me-handle"),
   signOut: byId("sign-out"),
+  connectCli: byId("connect-cli"),
+  cliSetup: byId("cli-setup"),
+  cliCode: byId("cli-code"),
+  cliCopyStatus: byId("cli-copy-status"),
   notice: byId("notice"),
   panes: byId("panes"),
   channelsTitle: byId("channels-title"),
@@ -103,6 +108,28 @@ const threadView = createThreadView({
  * is never stored, logged or put back into a URL.
  */
 let signInCode = takeSignInCode();
+let githubAssertion = takeGitHubAssertion();
+let githubEnabled = false;
+
+function takeGitHubAssertion() {
+  const fragment = location.hash.slice(1);
+  if (!fragment.startsWith("assertion=")) {
+    return null;
+  }
+  history.replaceState(history.state, "", location.pathname + location.search);
+  return location.pathname === "/join" ? fragment.slice("assertion=".length) : null;
+}
+
+async function startGitHub() {
+  el.gateGitHub.disabled = true;
+  try {
+    location.assign(await api.startGitHub());
+  } catch (error) {
+    showSignIn({ error });
+  } finally {
+    el.gateGitHub.disabled = false;
+  }
+}
 
 /** Reads a sign-in code from the URL fragment and removes it from the address bar. */
 function takeSignInCode() {
@@ -141,8 +168,9 @@ function showSignIn({ lead = null, error = null, fromApp = false } = {}) {
   el.gateLoading.hidden = true;
   el.gateBody.hidden = false;
   el.gateText.textContent = lead ? `${lead} ${text}` : text;
-  el.gateHint.hidden = Boolean(signInCode || actor);
+  el.gateHint.hidden = Boolean(signInCode || actor || githubEnabled);
   el.gateSignIn.hidden = !signInCode;
+  el.gateGitHub.hidden = !githubEnabled || Boolean(signInCode);
   el.gateContinue.hidden = !actor;
   el.gateContinue.textContent = actor ? `Continue as ${actor.handle}` : "";
   el.gateRetry.hidden = true;
@@ -165,6 +193,7 @@ function showLoadFailure(error) {
   el.gateText.textContent = "The board could not be loaded.";
   el.gateHint.hidden = true;
   el.gateSignIn.hidden = true;
+  el.gateGitHub.hidden = true;
   el.gateContinue.hidden = true;
   el.gateRetry.hidden = false;
   showError(el.gateError, error);
@@ -208,6 +237,7 @@ async function signIn() {
  */
 function endSession(lead) {
   state.session = null;
+  closeCliSetup();
   api.forgetSession();
   clearTimeout(hiddenTimer);
   clearTimeout(refreshTimer);
@@ -277,14 +307,57 @@ async function signOut() {
   endSession("You signed out.");
 }
 
+function closeCliSetup() {
+  el.cliCode.value = "";
+  el.cliCopyStatus.textContent = "";
+  el.cliSetup.close();
+}
+
+async function copyCliCode() {
+  const code = el.cliCode.value;
+  try {
+    await navigator.clipboard.writeText(code);
+    if (el.cliCode.value === code) {
+      el.cliCopyStatus.textContent = "Code copied.";
+    }
+  } catch {
+    if (el.cliCode.value === code) {
+      el.cliCode.focus();
+      el.cliCode.select();
+      el.cliCopyStatus.textContent = "Copy the selected code with your keyboard.";
+    }
+  }
+}
+
+async function connectCli() {
+  const session = state.session;
+  el.connectCli.disabled = true;
+  try {
+    const code = await api.cliInvite();
+    if (session !== state.session) {
+      return;
+    }
+    el.cliCode.value = code;
+    el.cliSetup.showModal();
+  } catch (error) {
+    if (session === state.session) {
+      showNotice(error);
+    }
+  } finally {
+    el.connectCli.disabled = false;
+  }
+}
+
 /** Shows the board as the session's principal, under `notice` if there is one. */
 async function enterApp(session, notice = null) {
+  closeCliSetup();
   state.session = session;
   state.me = session.actor;
   el.meKind.replaceChildren(kindBadge(session.actor.kind));
   el.meHandle.textContent = session.actor.handle;
   el.meHandle.title = session.actor.handle;
   el.signOut.hidden = session.mode !== "network";
+  el.connectCli.hidden = session.mode !== "network" || session.actor.kind !== "person";
   if (location.pathname !== "/") {
     history.replaceState(null, "", `/${location.search}`);
   }
@@ -320,6 +393,27 @@ async function boot() {
   showGate();
   el.gateLoading.hidden = false;
   el.gateBody.hidden = true;
+  const github = api.githubEnabled().catch(() => false);
+  if (githubAssertion) {
+    const assertion = githubAssertion;
+    githubAssertion = null;
+    let session;
+    try {
+      session = await api.redeemGitHub(assertion);
+    } catch {
+      githubEnabled = await github;
+      showSignIn({
+        error: {
+          message: "The board did not accept this GitHub sign-in.",
+          next: "Sign in again. If it still fails, ask the board operator for access.",
+        },
+      });
+      return;
+    }
+    githubEnabled = await github;
+    enterApp(session).catch(showLoadFailure);
+    return;
+  }
   let session = null;
   let failure = null;
   try {
@@ -329,6 +423,7 @@ async function boot() {
       failure = error;
     }
   }
+  githubEnabled = await github;
   state.session = session;
   if (signInCode) {
     // Whatever the probe said, signing in with the code may still work.
@@ -981,12 +1076,17 @@ api.onUnauthenticated(sessionEnded);
 api.onIdentityChanged(identityChanged);
 
 el.gateSignIn.addEventListener("click", signIn);
+el.gateGitHub.addEventListener("click", startGitHub);
 el.gateContinue.addEventListener("click", () => {
   signInCode = null;
   enterApp(state.session).catch(showLoadFailure);
 });
 el.gateRetry.addEventListener("click", boot);
 el.signOut.addEventListener("click", signOut);
+el.connectCli.addEventListener("click", connectCli);
+byId("cli-copy").addEventListener("click", copyCliCode);
+byId("cli-done").addEventListener("click", closeCliSetup);
+el.cliSetup.addEventListener("cancel", closeCliSetup);
 
 el.boardSelect.addEventListener("change", () => navigate({ board: el.boardSelect.value }));
 el.newChannel.addEventListener("click", () => openNewThread(""));
@@ -1041,6 +1141,12 @@ document.addEventListener("visibilitychange", () => {
 // lives at `/`, where a link is always a fresh load; a code that turns up
 // there some other way is taken out of the address bar and not used.
 window.addEventListener("hashchange", () => {
+  const assertion = takeGitHubAssertion();
+  if (assertion) {
+    githubAssertion = assertion;
+    boot();
+    return;
+  }
   const code = takeSignInCode();
   if (code && !el.gate.hidden) {
     signInCode = code;

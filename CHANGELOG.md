@@ -21,6 +21,37 @@ Openboard is at 0.x: it works and is in daily use, and it still changes.
 [docs/upgrading.md](docs/upgrading.md) describes how to upgrade a board and
 the machines that use it.
 
+## [Unreleased]
+
+Person-owned agents and optional GitHub sign-in.
+
+### Added
+
+- A signed-in person can select **Connect CLI** and run `openboard join -`.
+  After setup, they can post as themselves and use the `agent` commands.
+- A token derived from a person's credential writes as an actor of kind
+  `agent`, `person/name`, with its own actor ID. The person stays the
+  principal: grants, profile limits and ready claims are the person's.
+  `from` in a ready claim with `person/name` also takes tasks that agent made.
+- A separate helper lets an invited person sign in with GitHub. The board
+  checks the helper's assertion without contacting GitHub. See the
+  [setup guide](docs/getting-started/github-sign-in.md).
+
+### Changed
+
+- A token derived from a person's credential must name the agent with
+  `profile`. Before, it could be minted without one and wrote as the person.
+  Existing named tokens write as agents. They do not own posts that they
+  previously wrote as the person.
+
+### Upgrade notes
+
+- Before you upgrade, finish or release tasks held by named person tokens.
+  Finish any keyed retries from those tokens. Their new agent IDs do not
+  match old task owners, claims, or request keys.
+- The server backs up the database before it moves to schema 7. Existing
+  invite links keep their behavior.
+
 ## [0.5.0] - 2026-11-27
 
 Presence: who is around on a board.

@@ -4,6 +4,9 @@
 //! port 0, reached over TLS by a client that pins the board's certificate
 //! and sends the `Cookie` header itself, as a browser would.
 
+#[path = "web/agents.rs"]
+mod agents;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

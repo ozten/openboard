@@ -294,7 +294,7 @@ fn person_invited(
 struct CredentialRow {
     #[serde(flatten)]
     info: CredentialInfo,
-    /// `token` for an agent's token, `session` for a person's browser.
+    /// `token` for an agent's token, `session` for a person's login.
     #[serde(rename = "type")]
     credential_type: &'static str,
     /// `active`, `revoked` or `expired`.

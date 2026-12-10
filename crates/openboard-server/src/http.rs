@@ -70,6 +70,7 @@ use crate::store::{
 use crate::Mode;
 
 mod access;
+mod github_routes;
 mod grants_routes;
 mod presence_routes;
 mod tasks;
@@ -125,6 +126,7 @@ impl Hub {
 }
 
 pub(crate) struct AppState {
+    github_signin: Option<crate::github_signin::GithubSignIn>,
     store: Store,
     authz: Authorizer,
     hub: Hub,
@@ -136,6 +138,7 @@ pub(crate) struct AppState {
     retention: LogRetention,
     /// Failed enrolment and sign-in attempts per client address.
     joins: RateTable<IpAddr>,
+    github_starts: RateTable<IpAddr>,
     /// Failed authentications per client address.
     auth_failures: RateTable<IpAddr>,
     /// Failure entries written to the security log, over all clients.
@@ -157,6 +160,7 @@ type Shared = Arc<AppState>;
 
 /// What [`router`] is built from.
 pub(crate) struct Parts {
+    pub github_signin: Option<crate::github_signin::GithubSignIn>,
     pub store: Store,
     pub authz: Authorizer,
     pub mode: Mode,
@@ -235,6 +239,7 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
     let max_message_chars = parts.max_message_chars;
     let hsts = parts.hsts;
     let state = Arc::new(AppState {
+        github_signin: parts.github_signin,
         store: parts.store,
         authz: parts.authz,
         hub: Hub::default(),
@@ -244,6 +249,7 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         retention: parts.retention,
         requests: RateTable::new(),
         joins: RateTable::new(),
+        github_starts: RateTable::new(),
         auth_failures: RateTable::new(),
         failure_log: RateTable::new(),
         failure_log_by_address: RateTable::new(),
@@ -260,6 +266,12 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         .route(HEALTH_PATH, get(health))
         .route(JOIN_PATH, post(join))
         .route(LOGIN_PATH, post(web_login))
+        .route("/v1/web/cli-invite", post(cli_invite))
+        .route(
+            GITHUB_PATH,
+            get(github_routes::enabled).post(github_routes::start),
+        )
+        .route(GITHUB_REDEEM_PATH, post(github_routes::redeem))
         .route(SESSION_PATH, get(web_session))
         .route("/v1/whoami", get(whoami))
         .route("/v1/logout", post(logout))
@@ -352,6 +364,8 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
 const HEALTH_PATH: &str = "/v1/health";
 const JOIN_PATH: &str = "/v1/join";
 const LOGIN_PATH: &str = "/v1/web/login";
+const GITHUB_PATH: &str = "/v1/web/github";
+const GITHUB_REDEEM_PATH: &str = "/v1/web/github/redeem";
 /// Describes the caller's session. It needs a credential like any route.
 const SESSION_PATH: &str = "/v1/web/session";
 
@@ -363,8 +377,11 @@ fn needs_no_token(method: &Method, path: &str) -> bool {
     if path == HEALTH_PATH || path == JOIN_PATH {
         return true;
     }
-    if path == LOGIN_PATH {
+    if path == LOGIN_PATH || path == GITHUB_REDEEM_PATH {
         return method == Method::POST;
+    }
+    if path == GITHUB_PATH {
+        return method == Method::GET || method == Method::POST;
     }
     if method != Method::GET {
         return false;
@@ -1206,6 +1223,8 @@ struct Caller {
     profile: Option<String>,
     /// The credential the caller authenticated with, on a network board.
     credential_id: Option<String>,
+    /// The caller is a person's agent: a token the person derived.
+    agent: bool,
     /// What the caller may do, on a network board: the grants and ceilings
     /// read when the request was authenticated. `None` on a local board,
     /// where the policy alone decides, and before [`AppState::caller`] has
@@ -1230,13 +1249,20 @@ impl Caller {
             principal: identity.principal.clone(),
             profile,
             credential_id: identity.credential.as_ref().map(|c| c.id.clone()),
+            agent: identity.credential.as_ref().is_some_and(|c| {
+                c.derived() && c.profile.is_some() && c.kind == openboard_api::ActorKind::Person
+            }),
             authority: None,
         })
     }
 
-    /// The actor the caller writes as.
+    /// The actor the caller writes as. A person's agent writes as itself,
+    /// named by the profile its token is bound to.
     fn actor(&self) -> openboard_api::Actor {
-        self.principal.actor(self.profile.as_deref())
+        match (&self.profile, self.agent) {
+            (Some(name), true) => self.principal.agent(name),
+            _ => self.principal.actor(self.profile.as_deref()),
+        }
     }
 
     /// The caller as the store records the author of a change. The actor
@@ -1747,18 +1773,25 @@ async fn join(
             "this is a local board: it has no enrolment and needs no token",
         ));
     }
-    state.require_global(&identity.principal, Action::Enrol)?;
     let client = identity.client;
     let request: JoinRequest = match read_code_request(&state, &headers, body, "join request").await
     {
         Ok(request) => request,
         Err(malformed) => return Err(state.join_failed(ENROLMENT, client, None, malformed).await),
     };
-    // A person's sign-in code does not have this shape, so it is refused
-    // here without being looked up, and stays unspent.
-    let joined = if identity::code_is_well_formed(&request.code, InviteKind::Agent) {
+    // A browser sign-in code stays unspent here.
+    let kind = [InviteKind::Agent, InviteKind::PersonCli]
+        .into_iter()
+        .find(|&kind| identity::code_is_well_formed(&request.code, kind));
+    let joined = if let Some(kind) = kind {
+        let action = if kind == InviteKind::PersonCli {
+            Action::SignIn
+        } else {
+            Action::Enrol
+        };
+        state.require_global(&identity.principal, action)?;
         state
-            .db(move |state| state.store.join(&request.code, client))
+            .db(move |state| state.store.join(&request.code, kind, client))
             .await?
     } else {
         None
@@ -1779,6 +1812,24 @@ async fn join(
     };
     // The token is in this response and nowhere else. Nothing may keep it.
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
+}
+
+async fn cli_invite(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+) -> ApiResult<Response> {
+    state.require_global(&identity.principal, Action::Session)?;
+    let session = identity
+        .credential
+        .filter(|c| {
+            identity.csrf.is_some() && c.kind == openboard_api::ActorKind::Person && !c.derived()
+        })
+        .ok_or_else(|| AppError::invalid("sign in from a browser to connect the CLI"))?;
+    let invite = state
+        .db(move |state| state.store.cli_invite(&session))
+        .await?
+        .ok_or_else(|| AppError::invalid("sign in again to connect the CLI"))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(invite.encode())).into_response())
 }
 
 /// Reads the body of an enrolment or sign-in request. The caller is not
@@ -1976,9 +2027,19 @@ async fn web_login(
             )
             .await);
     };
+    signed_in_response(&state, &cookie_name, secret, credential, profile.as_deref())
+}
+
+fn signed_in_response(
+    state: &AppState,
+    cookie_name: &str,
+    secret: String,
+    credential: Credential,
+    profile: Option<&str>,
+) -> ApiResult<Response> {
     let max_age = credential.expires_ms.saturating_sub(credential.created_ms) / 1000;
     let session = Session {
-        actor: credential.principal().actor(profile.as_deref()),
+        actor: credential.principal().actor(profile),
         mode: state.mode.as_str().to_owned(),
         csrf_token: Some(identity::csrf_token(&secret)),
         credential: Some(credential.info()),
@@ -1986,7 +2047,7 @@ async fn web_login(
     let mut response = Json(session).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        session_cookie_header(&cookie_name, &secret, max_age.max(0))?,
+        session_cookie_header(cookie_name, &secret, max_age.max(0))?,
     );
     Ok(response)
 }

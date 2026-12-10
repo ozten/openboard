@@ -41,10 +41,10 @@
 //! # Enrolment
 //!
 //! The operator creates an invite on the board's host by acting on the data
-//! directory. No network API can create invites, list credentials or revoke
-//! them. The invite is one string (see [`Invite`]) that carries the board's
-//! URL, the certificate fingerprint when the board is pinned, and a
-//! single-use code. The new agent sends the code to `POST /v1/join` over a
+//! directory. A person can also create a CLI setup invite for their own
+//! account from a signed-in browser. An [`Invite`] carries the board's URL,
+//! the certificate fingerprint when the board is pinned, and a
+//! single-use code. The CLI sends the code to `POST /v1/join` over a
 //! connection verified as above and receives its token once.
 //!
 //! | Method | Path | Request | Response |

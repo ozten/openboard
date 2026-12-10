@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use openboard_api::auth::Invite;
 use openboard_api::{
     event_types, Actor, BoardInfo, ChannelInfo, Event, LabelsRequest, Mention, Message, Reaction,
     Thread, ThreadSummary, MAX_REACTION_NAMES_PER_MESSAGE,
@@ -45,7 +46,47 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 6;
+pub(crate) const SCHEMA_VERSION: i64 = 7;
+const MIGRATE_V6_TO_V7: &str = "
+CREATE TABLE github_people (
+    person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
+    subject   TEXT NOT NULL UNIQUE,
+    disabled  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE github_nonces (
+    nonce      TEXT NOT NULL PRIMARY KEY,
+    expires_ms INTEGER NOT NULL
+);
+";
+
+fn replace_session(
+    conn: &Connection,
+    credential: &Credential,
+    replaces: Option<&str>,
+    client: Option<IpAddr>,
+    now: i64,
+) -> Result<()> {
+    let Some(hash) = replaces else { return Ok(()) };
+    let earlier = identity::find_credential_by_hash(conn, hash)?.filter(|earlier| {
+        earlier.principal_id == credential.principal_id
+            && earlier.id != credential.id
+            && earlier.usable_at(now)
+    });
+    if let Some(earlier) = earlier {
+        identity::revoke_credential(conn, &earlier.id, now)?;
+        identity::log(
+            conn,
+            &LogEntry {
+                kind: log_kinds::LOGOUT,
+                principal: Some(&earlier.handle),
+                credential_id: Some(&earlier.id),
+                client,
+                detail: Some(SESSION_REPLACED),
+            },
+        )?;
+    }
+    Ok(())
+}
 /// The oldest schema that has the identity tables the operator functions
 /// use. A database between this and [`SCHEMA_VERSION`] can be read and
 /// written by them before a newer server has migrated it.
@@ -598,8 +639,11 @@ impl Store {
             }
             // Milestones M4 and M5 (v0.4.0).
             5 => tx.execute_batch(presence::MIGRATE_V5_TO_V6)?,
-            SCHEMA_VERSION => {}
+            6 | SCHEMA_VERSION => {}
             other => return Err(StoreError::Other(unsupported_schema(&tx, other))),
+        }
+        if version < 7 {
+            tx.execute_batch(MIGRATE_V6_TO_V7)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -824,15 +868,41 @@ impl Store {
     pub(crate) fn join(
         &self,
         code: &str,
+        kind: InviteKind,
         client: Option<IpAddr>,
     ) -> Result<Option<(String, Credential)>> {
-        self.redeem(
-            code,
-            InviteKind::Agent,
-            log_kinds::ENROL_SUCCEEDED,
-            client,
-            None,
+        self.redeem(code, kind, log_kinds::ENROL_SUCCEEDED, client, None)
+    }
+
+    pub(crate) fn cli_invite(&self, session: &Credential) -> Result<Option<Invite>> {
+        const CODE_TTL_MS: i64 = 5 * 60 * 1000;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        // Reserve the full time the code can be pending so the CLI login
+        // cannot outlive the session's original expiry even on late redemption.
+        let token_ttl = session.expires_ms - now - CODE_TTL_MS;
+        if token_ttl <= 0 || !identity::credential_usable(&tx, &session.id, now)? {
+            return Ok(None);
+        }
+        let url = identity::meta_get(&tx, identity::META_URL)?
+            .ok_or_else(|| StoreError::Other("the network board has no recorded URL".into()))?;
+        let fingerprint = identity::meta_get(&tx, identity::META_FINGERPRINT)?;
+        let invite = identity::create_invite(
+            &tx,
+            &session.handle,
+            InviteKind::PersonCli,
+            CODE_TTL_MS,
+            token_ttl,
+            now,
         )
+        .map_err(StoreError::Other)?;
+        tx.commit()?;
+        Ok(Some(Invite {
+            url,
+            fingerprint,
+            code: invite.code,
+        }))
     }
 
     /// Swaps a person's sign-in code for a browser session. Returns the
@@ -860,6 +930,104 @@ impl Store {
         )
     }
 
+    pub(crate) fn github_login(
+        &self,
+        sign_in: &crate::github_signin::VerifiedSignIn,
+        prelinks: &std::collections::BTreeMap<String, String>,
+        client: Option<IpAddr>,
+        replaces: Option<&str>,
+    ) -> Result<Option<(String, Credential)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        if sign_in.expires_ms <= now {
+            return Ok(None);
+        }
+        let linked: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT person_id, disabled FROM github_people WHERE subject = ?1",
+                [&sign_in.subject],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let person_id = match linked {
+            Some((id, false)) => id,
+            Some((_, true)) => return Ok(None),
+            None => {
+                let handle = match prelinks.get(&sign_in.subject) {
+                    Some(handle) => handle,
+                    None => {
+                        let Some(email) = &sign_in.email_handle else {
+                            return Ok(None);
+                        };
+                        if prelinks.values().any(|name| name == email) {
+                            return Ok(None);
+                        }
+                        email
+                    }
+                };
+                // A principal can outlive revocation or expiry of all its
+                // credentials and invites, including on older schemas.
+                let id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM principals
+                         WHERE handle_key = ?1 AND kind = 'person'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM github_people WHERE person_id = principals.id
+                           )
+                           AND (
+                               EXISTS (SELECT 1 FROM invites WHERE principal_id = principals.id
+                                       AND used_ms IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
+                               OR EXISTS (SELECT 1 FROM credentials WHERE principal_id = principals.id
+                                          AND parent_id IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
+                           )",
+                        params![handle, now],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(id) = id else { return Ok(None) };
+                tx.execute(
+                    "INSERT INTO github_people (person_id, subject) VALUES (?1, ?2)",
+                    params![id, sign_in.subject],
+                )?;
+                id
+            }
+        };
+        tx.execute("DELETE FROM github_nonces WHERE expires_ms <= ?1", [now])?;
+        if tx.execute(
+            "INSERT INTO github_nonces (nonce, expires_ms) VALUES (?1, ?2)
+             ON CONFLICT (nonce) DO NOTHING",
+            params![
+                sign_in.nonce,
+                now + crate::github_signin::CHALLENGE_LIFETIME * 1000
+            ],
+        )? == 0
+        {
+            return Ok(None);
+        }
+        let (secret, credential) = identity::issue_credential(
+            &tx,
+            InviteKind::Person,
+            &person_id,
+            now,
+            crate::github_signin::SESSION_LIFETIME_MS,
+        )
+        .map_err(StoreError::Other)?;
+        identity::log(
+            &tx,
+            &LogEntry {
+                kind: log_kinds::WEB_LOGIN_SUCCEEDED,
+                principal: Some(&credential.handle),
+                credential_id: Some(&credential.id),
+                client,
+                detail: Some("GitHub"),
+            },
+        )?;
+        replace_session(&tx, &credential, replaces, client, now)?;
+        tx.commit()?;
+        Ok(Some((secret, credential)))
+    }
+
     fn redeem(
         &self,
         code: &str,
@@ -883,28 +1051,7 @@ impl Store {
                     detail: None,
                 },
             )?;
-            let earlier = match replaces {
-                None => None,
-                Some(hash) => identity::find_credential_by_hash(&tx, hash)?,
-            }
-            .filter(|earlier| {
-                earlier.principal_id == credential.principal_id
-                    && earlier.id != credential.id
-                    && earlier.usable_at(now)
-            });
-            if let Some(earlier) = earlier {
-                identity::revoke_credential(&tx, &earlier.id, now)?;
-                identity::log(
-                    &tx,
-                    &LogEntry {
-                        kind: log_kinds::LOGOUT,
-                        principal: Some(&earlier.handle),
-                        credential_id: Some(&earlier.id),
-                        client,
-                        detail: Some(SESSION_REPLACED),
-                    },
-                )?;
-            }
+            replace_session(&tx, credential, replaces, client, now)?;
         }
         tx.commit()?;
         Ok(redeemed)

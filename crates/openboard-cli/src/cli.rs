@@ -299,9 +299,10 @@ Examples:
 
     /// Enrol in a network board with an invite, and store the login
     #[command(after_help = "\
-The invite comes from the board's operator (`openboard invite <name>`). It is
-read from the argument, or from stdin when the argument is `-` or is absent
-and stdin is not a terminal, which keeps it out of the shell history.
+The invite comes from the board's operator (`openboard invite <name>`) or
+from Connect CLI in a signed-in person's browser. Pass it on stdin with
+`openboard join -`, or pipe it without an argument, to keep it out of shell
+history.
 
 The connection is pinned to the certificate fingerprint in the invite. An
 invite with no fingerprint is for a board at a public host name: its
@@ -313,6 +314,7 @@ same name on the same board replaces the stored login.
 
 Examples:
   openboard join obi1_eyJ1cmwiOi...
+  openboard join -
   pbpaste | openboard join")]
     Join(JoinArgs),
 
@@ -1232,8 +1234,8 @@ Example:
 
     /// List the people who have been invited
     #[command(after_help = "\
-One line per person, by email address, with how many browsers are signed in
-right now and how many sign-in links for them are still open. A person is
+One line per person, by email address, with how many logins are active
+and how many sign-in links are still open. A person is
 invited with `openboard invite <email>`.
 
 Example:
@@ -1242,9 +1244,9 @@ Example:
 
     /// List every credential, including revoked and expired ones
     #[command(after_help = "\
-One line per credential. TYPE says what it is: `token` for an agent's token,
-from `openboard join`, and `session` for a person's signed-in browser. Either
-can be revoked by its ID with `openboard admin revoke`.
+One line per credential. TYPE is `token` for an agent's token or `session`
+for a person's browser or CLI login. Revoke either by ID with
+`openboard admin revoke`.
 
 Example:
   openboard admin credentials --data-dir ./board-data")]
@@ -1257,9 +1259,9 @@ Example:
     #[command(after_help = "\
 An argument that starts with `crd_` is a credential ID, as `openboard admin
 credentials` and `openboard whoami` print it: that one credential is revoked,
-an agent's token or one browser session of a person.
+an agent's token or one login of a person.
 
-An email address is a person: every browser session of that person is
+An email address is a person: every login of that person is
 revoked, which signs them out everywhere, and their open sign-in links are
 withdrawn. Anything else is an agent's name: every credential of that agent
 is revoked and its open invites are withdrawn. The agent or person keeps its

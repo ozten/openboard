@@ -119,6 +119,7 @@ use tokio::sync::{mpsc, watch};
 
 pub mod authz;
 mod chain;
+mod github_signin;
 pub mod grants;
 mod http;
 mod identity;
@@ -544,6 +545,14 @@ async fn bind_inner(
         }
         _ => None,
     };
+    let github_dir = config.data_dir.clone();
+    let github_url = public_url.clone();
+    let github_signin = tokio::task::spawn_blocking(move || {
+        github_signin::GithubSignIn::load(&github_dir, github_url.as_deref())
+    })
+    .await
+    .map_err(|error| ServeError::Storage(error.to_string()))?
+    .map_err(ServeError::Storage)?;
     let supplied = match (&config.tls_cert, &config.tls_key) {
         (None, None) => None,
         (Some(cert_path), Some(key_path)) => {
@@ -704,6 +713,7 @@ async fn bind_inner(
         shutdown: stopping,
         in_use,
         hsts: is_supplied,
+        github_signin,
     });
     Ok(Server {
         nobody_manages,
