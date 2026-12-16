@@ -221,3 +221,40 @@ async fn public_creation_does_not_reveal_a_hidden_child_but_private_stays_refuse
         .unwrap();
     error_of(again, StatusCode::CONFLICT, codes::CHANNEL_EXISTS).await;
 }
+
+#[tokio::test]
+async fn forbidden_names_the_missing_verb_only_where_the_caller_can_read() {
+    let board = Board::closed().await;
+    let ada = board.enrol("ada").await;
+    let bob = board.enrol("bob").await;
+    board.grant("*", "ada", "read,post,create");
+    board.grant("build/", "bob", "read,post");
+    board.grant("docs/", "bob", "read");
+    for channel in ["build", "docs", "secret"] {
+        board.posted(&ada, channel, "here").await;
+    }
+    let refused = async |channel: &str| {
+        let body = json!({ "channel": channel, "text": "hi" });
+        let response = board
+            .post_json(&bob, "/v1/boards/general/messages", body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        response.json::<serde_json::Value>().await.unwrap()["error"].clone()
+    };
+
+    let create = refused("build/new").await;
+    let message = create["message"].as_str().unwrap();
+    assert!(
+        message.contains("creating the channel build/new takes `create`"),
+        "{message}"
+    );
+    let post = refused("docs").await;
+    let message = post["message"].as_str().unwrap();
+    assert!(message.contains("takes `post` in docs"), "{message}");
+    // A channel bob cannot read answers exactly as one that does not exist.
+    let hidden = refused("secret").await;
+    assert_eq!(hidden, refused("ghost").await);
+    assert!(!hidden.to_string().contains("secret"), "{hidden}");
+}

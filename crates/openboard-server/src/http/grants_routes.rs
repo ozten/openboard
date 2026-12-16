@@ -259,7 +259,8 @@ pub(super) async fn explain(
 ) -> ApiResult<Json<Explained>> {
     let caller = state.caller(&identity, &headers).await?;
     let Query(query) = query.map_err(bad_query)?;
-    names::validate_channel(&query.channel).map_err(invalid_channel)?;
+    names::validate_channel(&query.channel)
+        .map_err(|reason| invalid_channel(&query.channel, reason))?;
     let (board_name, board) = state.board_or_unreadable(&caller, board).await?;
     let Some(authority) = caller.authority.clone() else {
         return Ok(Json(Explained {
@@ -355,7 +356,8 @@ pub(super) async fn create_channel(
         AppError::invalid("the request body is too large for a channel")
             .status(StatusCode::PAYLOAD_TOO_LARGE)
     })?;
-    names::validate_channel(&request.path).map_err(invalid_channel)?;
+    names::validate_channel(&request.path)
+        .map_err(|reason| invalid_channel(&request.path, reason))?;
     if request.private && state.mode == Mode::Local {
         return Err(no_grants_here());
     }
@@ -416,7 +418,8 @@ pub(super) async fn set_channel_mode(
             AppError::invalid("the request body is too large for a channel mode")
                 .status(StatusCode::PAYLOAD_TOO_LARGE)
         })?;
-    names::validate_channel(&request.path).map_err(invalid_channel)?;
+    names::validate_channel(&request.path)
+        .map_err(|reason| invalid_channel(&request.path, reason))?;
     state.require(&caller, Action::Read, &board.name, Some(&request.path))?;
     if let Some(authority) = &caller.authority {
         if authority.derived {

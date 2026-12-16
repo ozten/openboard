@@ -124,7 +124,11 @@ pub async fn explain(ctx: &Ctx<'_>, args: &ExplainArgs) -> Result<(), Failure> {
         if explained.narrowed {
             human.push_str(" (narrowed by your profile or token)");
         }
-        if explained.deciding.is_empty() {
+        if !ctx.target.is_network() {
+            human.push_str(
+                "\na local board has no access control: everyone on it can do everything",
+            );
+        } else if explained.deciding.is_empty() {
             human.push_str("\nno grant applies, so no access");
         } else {
             human.push_str("\ndecided by:");

@@ -168,8 +168,28 @@ pub async fn invite(global: &Global, args: &InviteArgs) -> Result<(), Failure> {
             failure
         }
     })?;
+    let handle = match &invited {
+        Invited::Person(person) => person.principal.clone(),
+        Invited::Agent(created) => created.principal.clone(),
+    };
+    // The invite is made. If this cannot be told, say nothing about it.
+    let has_access = {
+        let handle = handle.clone();
+        operate(&args.data.data_dir, move |dir| {
+            operator::has_access(dir, &handle)
+        })
+        .await
+        .ok()
+    };
+    let hint = if has_access == Some(false) {
+        no_access_hint(&handle, &args.data.data_dir)
+    } else {
+        String::new()
+    };
     let created = match invited {
-        Invited::Person(person) => return person_invited(global.json, args, &person),
+        Invited::Person(person) => {
+            return person_invited(global.json, args, &person, has_access, &hint)
+        }
         Invited::Agent(created) => created,
     };
     let invite = created.invite.encode();
@@ -187,6 +207,7 @@ pub async fn invite(global: &Global, args: &InviteArgs) -> Result<(), Failure> {
                 "expires_at": created.expires_at,
                 "token_ttl_secs": options_token_ttl(args),
                 "join_command": join,
+                "has_access": has_access,
             })
             .to_string(),
         );
@@ -211,12 +232,25 @@ pub async fn invite(global: &Global, args: &InviteArgs) -> Result<(), Failure> {
          \n\
          {invite}\n\
          \n\
-         on the agent's machine, run:\n  {join}",
+         on the agent's machine, run:\n  {join}{hint}",
         created.id,
         created.invite.url,
         created.expires_at,
         cli::format_duration(args.ttl),
     ))
+}
+
+/// What `invite` adds for someone who holds no grant yet, and so could join
+/// and then do nothing.
+fn no_access_hint(handle: &str, data_dir: &Path) -> String {
+    let who = render::safe(handle);
+    let dir = crate::shell_quote(&data_dir.display().to_string());
+    format!(
+        "\n\n{who} has no access to any channel yet. Grant it some on this host, for example:\n  \
+         openboard admin grant build/ {who} read,post,react,label,create --data-dir {dir}\n\
+         or make it an administrator of the whole board:\n  \
+         openboard admin grant '*' {who} all --data-dir {dir}"
+    )
 }
 
 /// How long an agent's token will last, as `invite --json` reports it.
@@ -230,6 +264,8 @@ fn person_invited(
     json_output: bool,
     args: &InviteArgs,
     person: &PersonInvite,
+    has_access: Option<bool>,
+    hint: &str,
 ) -> Result<(), Failure> {
     if json_output {
         return write_stdout(
@@ -244,6 +280,7 @@ fn person_invited(
                 "expires_at": person.expires_at,
                 "session_ttl_secs": person.session_ttl_secs,
                 "certificate_warning": !person.trusted,
+                "has_access": has_access,
             })
             .to_string(),
         );
@@ -266,7 +303,7 @@ fn person_invited(
          Send this link to {email} yourself, over a channel you trust: no email is sent, and \
          whoever opens it first becomes {email} on the board.\n\
          Opening it and pressing \"Sign in\" signs that browser in. It works once.\n\
-         {}",
+         {}{hint}",
         person.id,
         person.url,
         person.expires_at,

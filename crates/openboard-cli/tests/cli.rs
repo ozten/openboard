@@ -2400,3 +2400,28 @@ sleep 60 & wait"#;
         assert_eq!(state(&board, &id), "ready");
     }
 }
+
+#[test]
+fn explain_on_a_local_board_does_not_claim_there_is_no_access() {
+    let board = Board::start();
+    let out = run(board.cli(None).args(["explain", "build"]));
+    assert!(out.stdout.starts_with("local at build: all\n"), "{out:?}");
+    assert!(out.stdout.contains("no access control"), "{out:?}");
+    assert!(!out.stdout.contains("no grant applies"), "{out:?}");
+}
+
+#[test]
+fn a_channel_in_the_wrong_case_gets_the_right_one_suggested() {
+    let board = Board::start();
+    let next = |channel: &str| {
+        run(board.cli(None).args(["--json", "post", channel, "hi"]))
+            .json::<ErrorBody>()
+            .error
+            .next
+            .unwrap()
+    };
+    assert!(next("Build/API").contains("`build/api`"));
+    // Lowercasing alone would not make this one valid.
+    let other = next("Side Board");
+    assert!(other.contains("`research/web`"), "{other}");
+}

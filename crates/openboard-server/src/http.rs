@@ -591,8 +591,26 @@ impl AppError {
         )
         .next(
             "`openboard explain <channel>` shows what you may do there and which grant \
-             decides; ask someone with grant.manage for more",
+             decides; ask someone with grant.manage, or the board's operator (`openboard admin \
+             grant` on the board's host), for more",
         )
+    }
+
+    /// As [`AppError::forbidden`], naming the verbs that were missing. Only
+    /// for a caller that can read `channel`: anyone else gets the same
+    /// answer whether the channel exists or not.
+    fn missing_verbs(action: Action, channel: &str, missing: grants::Verbs) -> Self {
+        let mut error = Self::forbidden();
+        error.message = if action == Action::CreateChannel {
+            format!("creating the channel {channel} takes `{missing}`, which you do not hold there")
+        } else {
+            format!("this takes `{missing}` in {channel}, which you do not hold there")
+        };
+        error.next(format!(
+            "`openboard explain {channel}` shows what you hold there and which grant decides; \
+             ask someone with grant.manage there, or the board's operator (`openboard admin \
+             grant` on the board's host), for more"
+        ))
     }
 
     fn invalid_cursor() -> Self {
@@ -1404,10 +1422,17 @@ impl AppState {
         channel: Option<&str>,
     ) -> ApiResult<()> {
         if self.allows(caller, action, board, channel) {
-            Ok(())
-        } else {
-            Err(AppError::forbidden())
+            return Ok(());
         }
+        let missing = caller
+            .authority
+            .as_ref()
+            .zip(channel)
+            .and_then(|(authority, channel)| {
+                let missing = authority.missing(action, board, channel)?;
+                Some(AppError::missing_verbs(action, channel, missing))
+            });
+        Err(missing.unwrap_or_else(AppError::forbidden))
     }
 
     /// Validates a board name and looks the board up. Nothing is created:
@@ -1691,8 +1716,16 @@ fn bad_query(rejection: QueryRejection) -> AppError {
     ))
 }
 
-fn invalid_channel(reason: &'static str) -> AppError {
-    AppError::new(codes::INVALID_CHANNEL, reason)
+/// The error for a channel path that does not parse. A path that is only in
+/// the wrong case gets the right one suggested.
+fn invalid_channel(path: &str, reason: &'static str) -> AppError {
+    let error = AppError::new(codes::INVALID_CHANNEL, reason);
+    let lower = path.to_ascii_lowercase();
+    if lower != path && names::parse_channel_sel(&lower).is_ok() {
+        error.next(format!("use `{lower}`: channel paths are lowercase"))
+    } else {
+        error
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2122,7 +2155,7 @@ async fn post_message(
     }
     let (target, channel, thread_id) = match (&request.channel, &request.thread_id) {
         (Some(channel), None) => {
-            names::validate_channel(channel).map_err(invalid_channel)?;
+            names::validate_channel(channel).map_err(|reason| invalid_channel(channel, reason))?;
             let target = match found {
                 Some(board) => {
                     state.require(&caller, Action::Post, &board.name, Some(channel))?;
@@ -2541,7 +2574,8 @@ async fn list_threads(
     let caller = state.caller(&identity, &headers).await?;
     let board = state.board(&caller, board).await?;
     let Query(query) = query.map_err(bad_query)?;
-    let channel = names::parse_channel_sel(&query.channel).map_err(invalid_channel)?;
+    let channel = names::parse_channel_sel(&query.channel)
+        .map_err(|reason| invalid_channel(&query.channel, reason))?;
     let exact = match &channel {
         ChannelSel::Exact(path) => Some(path.as_str()),
         ChannelSel::Subtree(_) => None,
@@ -2692,7 +2726,9 @@ impl EventScan {
         let board = state.board(&caller, board).await?;
         let channel = match &query.channel {
             None => None,
-            Some(raw) => Some(names::parse_channel_sel(raw).map_err(invalid_channel)?),
+            Some(raw) => {
+                Some(names::parse_channel_sel(raw).map_err(|reason| invalid_channel(raw, reason))?)
+            }
         };
         let exact = match &channel {
             Some(ChannelSel::Exact(path)) => Some(path.as_str()),

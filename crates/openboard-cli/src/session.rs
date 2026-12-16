@@ -82,6 +82,18 @@ async fn discard(login: &Login) {
     }
 }
 
+/// Whether a new login can use the default board at all. `None` when the
+/// board did not say: joining has worked either way.
+async fn has_access(login: &Login) -> Option<bool> {
+    let target = Target::for_login(login).ok()?;
+    let client = Client::new(&target, openboard_api::DEFAULT_BOARD, None).ok()?;
+    match tokio::time::timeout(TIDY_TIMEOUT, client.channels()).await {
+        Ok(Ok(_)) => Some(true),
+        Ok(Err(failure)) if failure.code == openboard_api::codes::FORBIDDEN => Some(false),
+        _ => None,
+    }
+}
+
 pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
     let invite = Invite::decode(text).map_err(|error| {
         let next = match error {
@@ -146,6 +158,7 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
     };
 
     let next = format!("openboard{flags} whoami");
+    let has_access = has_access(&login).await;
     if global.json {
         #[derive(Serialize)]
         struct Joined<'a> {
@@ -161,6 +174,10 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
             /// The credential whose stored login this one replaced.
             #[serde(skip_serializing_if = "Option::is_none")]
             replaced: Option<&'a str>,
+            /// Whether the login can read anything on the default board.
+            /// Absent when the board did not say.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            has_access: Option<bool>,
             next: &'a str,
         }
         write_stdout(&to_json(&Joined {
@@ -171,6 +188,7 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
             expires_at: &login.expires_at,
             stored_in: path.display().to_string(),
             replaced: replaced.as_deref(),
+            has_access,
             next: &next,
         })?)
     } else {
@@ -186,6 +204,14 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
             out.push_str(&format!(
                 "\nreplaced the earlier login (credential {})",
                 render::safe(old)
+            ));
+        }
+        if has_access == Some(false) {
+            out.push_str(&format!(
+                "\nyou have no access on board `{}` yet: ask the board's operator to grant you \
+                 some (`openboard admin grant <channel>/ {} <verbs>` on the board's host)",
+                openboard_api::DEFAULT_BOARD,
+                render::safe(&login.principal)
             ));
         }
         out.push_str(&format!("\nnext: {next}"));
