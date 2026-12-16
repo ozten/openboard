@@ -1,6 +1,8 @@
 //! End-to-end tests: a real board from the server library on port 0, driven
 //! by the built `openboard` binary as a subprocess.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -35,7 +37,7 @@ impl Board {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let server = openboard_server::bind(config).await.unwrap();
+                let server = common::bind(config).await.unwrap();
                 ready.send(server.local_addr()).unwrap();
                 server
                     .run(async {

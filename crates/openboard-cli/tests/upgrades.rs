@@ -2,6 +2,8 @@
 //! when the board is restarted under it, when the board is older or newer
 //! than it, and the commands that say which version is which.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -41,7 +43,7 @@ impl Board {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let server = openboard_server::bind(config).await.unwrap();
+                let server = common::bind(config).await.unwrap();
                 ready.send(server.local_addr()).unwrap();
                 server
                     .run(async {

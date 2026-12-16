@@ -8,6 +8,8 @@
 // server's tls.rs.
 #![allow(deprecated)]
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -98,7 +100,7 @@ impl Running {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let server = match openboard_server::bind(config).await {
+                let server = match common::bind(config).await {
                     Ok(server) => server,
                     Err(error) => {
                         assert!(matches!(error, ServeError::Tls(_)), "{error:?}");
