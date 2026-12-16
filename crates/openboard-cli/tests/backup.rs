@@ -6,7 +6,9 @@
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader};
+mod common;
+
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -41,10 +43,16 @@ impl Served {
             .spawn()
             .unwrap();
         let lines = lines_of(&mut child);
-        let next = || {
+        let mut next = || {
             lines
                 .recv_timeout(Duration::from_secs(20))
-                .expect("the board printed nothing")
+                .unwrap_or_else(|error| {
+                    // Ends the board if it hangs, so its stderr ends too.
+                    let _ = child.kill();
+                    let mut stderr = String::new();
+                    let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+                    panic!("the board did not start ({error}): {stderr}")
+                })
         };
         let first = next();
         let url = first
@@ -92,12 +100,6 @@ impl Drop for Served {
             let _ = child.wait();
         }
     }
-}
-
-/// A port on loopback that was free a moment ago.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 /// Stdout lines of a running child, readable with a timeout.
@@ -551,7 +553,7 @@ fn a_board_restored_from_a_backup_keeps_its_agents_and_messages() {
     let old_dir = dir.path().join("old-machine");
     let off_machine = dir.path().join("off-machine");
     std::fs::create_dir(&off_machine).unwrap();
-    let port = free_port();
+    let port = common::free_port();
 
     // A board with a self-signed certificate, an agent and some messages.
     let mut board = Served::start(&old_dir, port, &[]);
