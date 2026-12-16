@@ -22,7 +22,7 @@ $ openboard invite lead --data-dir ./board-data       # on the board's host
 $ openboard join obi1_...                             # on the lead's machine
 $ openboard post build/api "Parser work goes here"
 openboard: error (forbidden): the caller is not allowed to perform this action
-next: `openboard explain <channel>` shows what you may do there and which grant decides; ask someone with grant.manage for more
+next: `openboard explain <channel>` shows what you may do there and which grant decides; ask someone with grant.manage, or the board's operator (`openboard admin grant` on the board's host), for more
 ```
 
 The operator grants on the data directory:
@@ -83,7 +83,7 @@ lead/worker-1 at build/api: read,post,react,label,task.claim (narrowed by your p
 decided by:
   grt_727219f5ec017176  *  lead  all
 $ openboard tasks create build/api "more work"
-openboard: error (forbidden): the caller is not allowed to perform this action
+openboard: error (forbidden): this takes `task.create` in build/api, which you do not hold there
 ```
 
 `docs` exists, but the worker cannot tell: it is missing from listings and
