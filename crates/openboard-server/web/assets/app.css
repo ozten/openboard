@@ -511,6 +511,34 @@ textarea {
   white-space: nowrap;
 }
 
+#cli-setup {
+  box-sizing: border-box;
+  width: min(32rem, 90vw);
+  color: var(--text);
+  background: var(--surface);
+}
+
+.cli-code-row {
+  display: flex;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+#cli-code {
+  flex: 1;
+  min-width: 0;
+}
+
+#cli-copy {
+  flex: none;
+}
+
+#cli-setup pre {
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--sunken);
+}
+
 .notice {
   margin: 0.5rem 0.75rem;
   padding: 0.5rem 0.75rem;

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use openboard_api::event_types as ev;
 use openboard_api::tasks::{states, Trust, TASK_LABEL};
-use openboard_api::{Message, Thread, ThreadSummary};
+use openboard_api::{ActorKind, Message, Thread, ThreadSummary};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
@@ -1169,6 +1169,10 @@ impl Store {
                             None => creator_principals.push(principal.id),
                             Some(profile) => {
                                 creator_actors.push(principal.actor(Some(profile)).id);
+                                // A person's agent of that name, too.
+                                if principal.kind == ActorKind::Person {
+                                    creator_actors.push(principal.agent(profile).id);
+                                }
                             }
                         }
                     }

@@ -2717,6 +2717,57 @@ impl Web {
 }
 
 #[test]
+fn a_person_connects_once_then_manages_agents_from_the_cli() {
+    let board = NetBoard::start();
+    let web = Web::new(&board);
+    let person = "ada@example.com";
+    let invite =
+        operator::create_person_invite(&board.data_dir(), person, &InviteOptions::default())
+            .unwrap();
+    let browser = web.sign_in(&invite.code);
+    let path = "/v1/web/cli-invite";
+    let (status, _, _) = web.send(reqwest::Method::POST, path, None, None);
+    assert_eq!(status, 401);
+    let (status, _, setup) = web.send(reqwest::Method::POST, path, Some(&browser), None);
+    assert_eq!(status, 200);
+    let setup = setup.as_str().unwrap();
+    let terminal = Agent::new();
+    run_with_stdin(terminal.cli().args(["join", "-"]), setup).ok();
+    run_with_stdin(Agent::new().cli().args(["--json", "join", "-"]), setup)
+        .error(1, "invite_invalid");
+
+    let post = terminal.post("build/api", "from Ada");
+    assert_eq!(post.message.by.kind, openboard_api::ActorKind::Person);
+    assert_eq!(post.message.by.handle, person);
+    let worker: Value = run(terminal.cli().args([
+        "--json",
+        "agent",
+        "token",
+        "--as",
+        "worker",
+        "--can",
+        "build/=read,post",
+    ]))
+    .ok()
+    .json();
+    let listed: Value = run(terminal.cli().args(["--json", "agent", "tokens"]))
+        .ok()
+        .json();
+    let id = listed["tokens"][0]["credential"]["id"].as_str().unwrap();
+    assert_eq!(worker["credential"]["id"], id);
+    let mut worker_cli = terminal.cli();
+    worker_cli
+        .env("BOARD_TOKEN", worker["token"].as_str().unwrap())
+        .env("BOARD_URL", &board.url)
+        .env("BOARD_FINGERPRINT", &board.fingerprint);
+    let me: Value = run(worker_cli.args(["--json", "whoami"])).ok().json();
+    assert_eq!(me["actor"]["handle"], "ada@example.com/worker");
+    assert_eq!(me["actor"]["kind"], "agent");
+    run(terminal.cli().args(["agent", "revoke", id])).ok();
+    run(&mut worker_cli).error(1, "unauthenticated");
+}
+
+#[test]
 fn inviting_an_email_address_prints_a_sign_in_link_for_a_person() {
     let board = NetBoard::start();
     let data_dir = board.data_dir();

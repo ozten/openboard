@@ -8,11 +8,11 @@ use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use openboard_api::codes;
 use openboard_api::tokens::{
     NewToken, TokenInfo, TokenList, TokenMinted, DEFAULT_TOKEN_TTL_SECS, MAX_SCOPE_ENTRIES,
     MAX_TOKEN_TTL_SECS,
 };
+use openboard_api::{codes, ActorKind};
 
 use super::{bad_path, read_json, ApiResult, AppError, Identity, Shared};
 use crate::authz::Action;
@@ -89,6 +89,21 @@ pub(super) async fn mint(
             return Err(AppError::new(
                 codes::DERIVED_TOKEN,
                 "this token is bound to another profile, and so is every token minted from it",
+            ));
+        }
+    }
+    // A person's token is for an agent, and an agent has a name: the
+    // profile. A token derived from it keeps that name.
+    if parent.kind == ActorKind::Person && parent.profile.is_none() {
+        if parent.derived() {
+            return Err(AppError::new(
+                codes::DERIVED_TOKEN,
+                "sign in to connect a named agent; an unnamed token cannot connect one",
+            ));
+        }
+        if request.profile.is_none() {
+            return Err(invalid(
+                "a token you derive is for one of your agents: name it with `profile`",
             ));
         }
     }

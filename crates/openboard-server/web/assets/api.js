@@ -167,6 +167,22 @@ export async function login(code) {
   return adopt(await send("POST", "/v1/web/login", { body: { code } }));
 }
 
+export function cliInvite() {
+  return request("POST", "/v1/web/cli-invite", { body: {} });
+}
+
+export async function githubEnabled() {
+  return (await send("GET", "/v1/web/github")).enabled;
+}
+
+export async function startGitHub() {
+  return (await send("POST", "/v1/web/github", { body: {} })).url;
+}
+
+export async function redeemGitHub(assertion) {
+  return adopt(await send("POST", "/v1/web/github/redeem", { body: { assertion } }));
+}
+
 function adopt(session) {
   csrfToken = session.csrf_token || null;
   shownActorId = session.actor.id;
