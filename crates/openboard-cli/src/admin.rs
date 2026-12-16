@@ -392,6 +392,7 @@ fn data_dir_of(command: &AdminCommand) -> PathBuf {
         AdminCommand::Ungrant(args) => args.data.data_dir.clone(),
         AdminCommand::Explain(args) => args.data.data_dir.clone(),
         AdminCommand::Access(args) => args.data.data_dir.clone(),
+        AdminCommand::PeoplePolicy(args) => args.data.data_dir.clone(),
     }
 }
 
@@ -1217,6 +1218,33 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                 }
             };
             print(json!({ "access": access.as_str() }), human.to_owned())
+        }
+        AdminCommand::PeoplePolicy(args) => {
+            let max = args.agent_ttl_max.map(|ttl| ttl.as_secs());
+            let only = args.cli_login.as_deref().map(|mode| mode == "agents-only");
+            let settings = if max.is_none() && only.is_none() {
+                operate(&dir, operator::people_settings).await?
+            } else {
+                operate(&dir, move |dir| {
+                    operator::set_people_settings(dir, max, only)
+                })
+                .await?
+            };
+            let (cli_login, means) = if settings.cli_agents_only {
+                ("agents-only", "reads and manages the person's agents")
+            } else {
+                ("full", "everything the person may do, as them")
+            };
+            let ttl = crate::cli::format_duration(std::time::Duration::from_secs(
+                settings.agent_max_ttl_secs,
+            ));
+            print(
+                json!({
+                    "agent_max_ttl_secs": settings.agent_max_ttl_secs,
+                    "cli_login": cli_login,
+                }),
+                format!("agent tokens last at most: {ttl}\nCLI login: {cli_login} ({means})"),
+            )
         }
         // Handled before this is reached; see `dispatch`.
         AdminCommand::VerifyLog(_) => Ok(()),

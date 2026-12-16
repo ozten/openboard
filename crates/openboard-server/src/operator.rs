@@ -56,7 +56,7 @@ use crate::store::{
 use crate::time::{now_ms, now_rfc3339, rfc3339_from_ms};
 use crate::Mode;
 
-pub use crate::identity::log_kinds;
+pub use crate::identity::{log_kinds, PeopleSettings};
 
 /// Why an operator function failed.
 #[derive(Debug)]
@@ -1217,6 +1217,32 @@ pub fn has_access(data_dir: &Path, handle: &str) -> Result<bool> {
 pub fn access(data_dir: &Path) -> Result<crate::store::Access> {
     let conn = open_grants(data_dir, false)?;
     Ok(crate::store::grants::access(&conn)?)
+}
+
+/// What the operator decided about people's agents and CLI logins.
+pub fn people_settings(data_dir: &Path) -> Result<PeopleSettings> {
+    Ok(identity::people_settings(&open_grants(data_dir, false)?)?)
+}
+
+/// Changes the settings given and returns them all. A lower limit applies to
+/// tokens minted from now on; the ones that exist keep their expiry.
+pub fn set_people_settings(
+    data_dir: &Path,
+    agent_max_ttl_secs: Option<u64>,
+    cli_agents_only: Option<bool>,
+) -> Result<PeopleSettings> {
+    let mut conn = open_grants(data_dir, true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut settings = identity::people_settings(&tx)?;
+    if let Some(secs) = agent_max_ttl_secs {
+        settings.agent_max_ttl_secs = secs.clamp(1, openboard_api::tokens::MAX_TOKEN_TTL_SECS);
+    }
+    if let Some(only) = cli_agents_only {
+        settings.cli_agents_only = only;
+    }
+    identity::set_people_settings(&tx, settings)?;
+    tx.commit()?;
+    Ok(settings)
 }
 
 /// Sets the instance's access mode. Closing it changes no existing grant:

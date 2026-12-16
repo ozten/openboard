@@ -107,13 +107,23 @@ pub(super) async fn mint(
             ));
         }
     }
+    // An agent a person connects outlives their login, so the operator sets
+    // how long it may last.
+    let max_ttl_secs = if parent.kind == ActorKind::Person && !parent.derived() {
+        state
+            .db(|state| state.store.people_settings())
+            .await?
+            .agent_max_ttl_secs
+    } else {
+        MAX_TOKEN_TTL_SECS
+    };
     let ttl_secs = match request.ttl_secs {
-        None => DEFAULT_TOKEN_TTL_SECS,
+        None => DEFAULT_TOKEN_TTL_SECS.min(max_ttl_secs),
         Some(0) => return Err(invalid("ttl_secs must be more than zero")),
-        Some(secs) if secs > MAX_TOKEN_TTL_SECS => {
+        Some(secs) if secs > max_ttl_secs => {
             return Err(invalid(format!(
-                "a derived token lasts at most {} days",
-                MAX_TOKEN_TTL_SECS / 86_400
+                "this token may last at most {max_ttl_secs} seconds ({:.1} days)",
+                max_ttl_secs as f64 / 86_400.0
             )))
         }
         Some(secs) => secs,

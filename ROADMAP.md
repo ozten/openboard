@@ -532,6 +532,10 @@ when M5 ships.
   mention agents that someone else enrolled; a person who is also the
   operator works around it with a separate agent login, which the board
   cannot tie back to them. Inviting a new principal stays with the operator.
+  Built so far: the CLI does this with `openboard agent token` from a person's
+  login, and the agent belongs to the person, so it goes on after they sign
+  out (see [permissions](docs/permissions.md)). Still planned: the web page,
+  and renewing an agent's token without minting a new one.
   Check first whether `POST /v1/tokens` already accepts a person's session,
   keep the default lifetime short, and list and revoke these tokens from
   the page. A passkey confirmation can be added when passkeys arrive.

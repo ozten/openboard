@@ -249,10 +249,15 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
     config.network = true;
     config.public_url = Some(AUD.into());
     drop(openboard_server::bind(config).await.unwrap());
-    // Schema 7 only adds the two GitHub tables.
+    // Back to schema 6, before any sign-in or session columns.
     let conn = rusqlite::Connection::open(dir.path().join(openboard_server::DB_FILE_NAME)).unwrap();
     conn.execute_batch(
-        "DROP TABLE github_nonces; DROP TABLE github_people; PRAGMA user_version = 6;",
+        "DROP TABLE signin_nonces; DROP TABLE person_identities;
+         DROP INDEX credentials_by_session; DROP INDEX invites_by_session;
+         ALTER TABLE credentials DROP COLUMN owned;
+         ALTER TABLE credentials DROP COLUMN session_id;
+         ALTER TABLE invites DROP COLUMN session_id;
+         PRAGMA user_version = 6;",
     )
     .unwrap();
     for person in ["expired@example.com", "revoked@example.com"] {
@@ -283,6 +288,51 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
         board.redeem(&cookie, &assertion).await.status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn upgrading_keeps_github_links_and_their_revocation() {
+    let dir = TempDir::new().unwrap();
+    let mut config = Config::new(dir.path());
+    config.port = 0;
+    config.network = true;
+    config.public_url = Some(AUD.into());
+    drop(openboard_server::bind(config).await.unwrap());
+    for person in ["linked@example.com", "revoked@example.com"] {
+        operator::create_person_invite(dir.path(), person, &InviteOptions::default()).unwrap();
+    }
+    // Schema 7, as the first release of GitHub sign-in wrote it.
+    let conn = rusqlite::Connection::open(dir.path().join(openboard_server::DB_FILE_NAME)).unwrap();
+    conn.execute_batch(
+        "DROP TABLE person_identities;
+         ALTER TABLE signin_nonces RENAME TO github_nonces;
+         DROP INDEX credentials_by_session; DROP INDEX invites_by_session;
+         ALTER TABLE credentials DROP COLUMN owned;
+         ALTER TABLE credentials DROP COLUMN session_id;
+         ALTER TABLE invites DROP COLUMN session_id;
+         CREATE TABLE github_people (
+             person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
+             subject   TEXT NOT NULL UNIQUE,
+             disabled  INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO github_people SELECT id, '42', 0 FROM principals
+          WHERE handle_key = 'linked@example.com';
+         INSERT INTO github_people SELECT id, '43', 0 FROM principals
+          WHERE handle_key = 'revoked@example.com';
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+    drop(conn);
+    // The operator's tools also work before the server has migrated.
+    operator::revoke_principal(dir.path(), "revoked@example.com").unwrap();
+
+    let board = TestBoard::start_in(dir).await;
+    for (subject, status) in [("42", StatusCode::OK), ("43", StatusCode::UNAUTHORIZED)] {
+        let (cookie, nonce) = board.challenge().await;
+        // The address no longer matches, so only the stored link can work.
+        let assertion = board.sign(claims(&nonce, subject, "moved@example.com"));
+        assert_eq!(board.redeem(&cookie, &assertion).await.status(), status);
+    }
 }
 
 #[tokio::test]

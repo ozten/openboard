@@ -157,6 +157,14 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
         None => None,
     };
 
+    // A login on disk cannot tell the person from a program that reads it.
+    let warning = (joined.credential.kind == openboard_api::ActorKind::Person).then(|| {
+        format!(
+            "this login is you: any agent that uses it appears as {}. Give an agent its own \
+             token with `openboard{flags} agent token --as NAME --can PATTERN=VERBS`",
+            render::safe(&login.principal)
+        )
+    });
     let next = format!("openboard{flags} whoami");
     let has_access = has_access(&login).await;
     if global.json {
@@ -174,6 +182,9 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
             /// The credential whose stored login this one replaced.
             #[serde(skip_serializing_if = "Option::is_none")]
             replaced: Option<&'a str>,
+            /// Only for a person's login.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            warning: Option<&'a str>,
             /// Whether the login can read anything on the default board.
             /// Absent when the board did not say.
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,6 +199,7 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
             expires_at: &login.expires_at,
             stored_in: path.display().to_string(),
             replaced: replaced.as_deref(),
+            warning: warning.as_deref(),
             has_access,
             next: &next,
         })?)
@@ -205,6 +217,9 @@ pub async fn join(global: &Global, text: &str) -> Result<(), Failure> {
                 "\nreplaced the earlier login (credential {})",
                 render::safe(old)
             ));
+        }
+        if let Some(warning) = &warning {
+            out.push_str(&format!("\nwarning: {warning}"));
         }
         if has_access == Some(false) {
             out.push_str(&format!(

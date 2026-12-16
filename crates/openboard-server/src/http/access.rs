@@ -2,6 +2,8 @@
 //! force when its request was authenticated, evaluated by
 //! [`crate::grants`]. `docs/permissions.md` is the specification.
 
+use std::sync::LazyLock;
+
 use openboard_api::ActorKind;
 
 use crate::authz::Action;
@@ -22,6 +24,9 @@ pub(crate) struct Authority {
     pub profile_limits: Vec<(String, Ceiling)>,
     /// The request came with a derived token.
     pub derived: bool,
+    /// The request came with a person's CLI login on a board where those
+    /// only read and manage agents.
+    pub agents_only: bool,
 }
 
 impl Authority {
@@ -32,6 +37,7 @@ impl Authority {
             ceilings: Vec::new(),
             profile_limits: Vec::new(),
             derived: false,
+            agents_only: false,
         }
     }
 
@@ -41,6 +47,9 @@ impl Authority {
         static NOTHING: Ceiling = Ceiling {
             entries: Vec::new(),
         };
+        static READ: LazyLock<Ceiling> = LazyLock::new(|| Ceiling {
+            entries: vec![(grants::Pattern::Board, Verbs::of(&[Verb::Read]))],
+        });
         let key = crate::names::board_key(board);
         self.ceilings
             .iter()
@@ -57,6 +66,7 @@ impl Authority {
                     .filter(|(on, _)| crate::names::board_key(on) == key)
                     .map(|(_, ceiling)| ceiling),
             )
+            .chain(self.agents_only.then(|| &*READ))
             .collect()
     }
 
@@ -101,6 +111,7 @@ impl Authority {
         self.snapshot.access == Access::Open
             && matches!(self.subject.kind, ActorKind::Agent | ActorKind::Person)
             && !self.derived
+            && !self.agents_only
     }
 
     pub(crate) fn allows(&self, action: Action, board: &str, channel: Option<&str>) -> bool {

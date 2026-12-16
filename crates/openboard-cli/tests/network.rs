@@ -2732,7 +2732,13 @@ fn a_person_connects_once_then_manages_agents_from_the_cli() {
     assert_eq!(status, 200);
     let setup = setup.as_str().unwrap();
     let terminal = Agent::new();
-    run_with_stdin(terminal.cli().args(["join", "-"]), setup).ok();
+    let joined = run_with_stdin(terminal.cli().args(["join", "-"]), setup).ok();
+    assert!(
+        joined
+            .stdout
+            .contains("any agent that uses it appears as ada@example.com"),
+        "{joined:?}"
+    );
     run_with_stdin(Agent::new().cli().args(["--json", "join", "-"]), setup)
         .error(1, "invite_invalid");
 
@@ -2763,6 +2769,24 @@ fn a_person_connects_once_then_manages_agents_from_the_cli() {
     let me: Value = run(worker_cli.args(["--json", "whoami"])).ok().json();
     assert_eq!(me["actor"]["handle"], "ada@example.com/worker");
     assert_eq!(me["actor"]["kind"], "agent");
+
+    let policy = |args: &[&str]| {
+        run(openboard()
+            .args(["admin", "people-policy"])
+            .args(args)
+            .arg("--data-dir")
+            .arg(board.data_dir()))
+    };
+    assert!(policy(&[]).ok().stdout.contains("30d\nCLI login: full"));
+    let set = policy(&["--agent-ttl-max", "7d", "--cli-login", "agents-only"]).ok();
+    assert!(set.stdout.contains("7d\nCLI login: agents-only"), "{set:?}");
+    assert_eq!(policy(&["--agent-ttl-max", "91d"]).code, Some(2));
+    let refused = run(terminal.cli().args(["post", "build/api", "as Ada"]));
+    assert!(
+        refused.stderr.contains("openboard agent token --as"),
+        "{refused:?}"
+    );
+
     run(terminal.cli().args(["agent", "revoke", id])).ok();
     run(&mut worker_cli).error(1, "unauthenticated");
 }

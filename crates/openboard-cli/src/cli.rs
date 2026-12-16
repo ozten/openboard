@@ -1368,6 +1368,24 @@ Examples:
   openboard admin access closed --data-dir ./board-data")]
     Access(AdminAccessArgs),
 
+    /// Show or set the limits on people's agents and CLI logins
+    #[command(after_help = "\
+An agent token a person mints belongs to the person, not to their login: it
+goes on after they sign out, until it expires or you revoke it or the person.
+--agent-ttl-max is the longest such a token may last, up to 90d (30d until you
+set it). Tokens that exist keep their expiry.
+
+A person's CLI login is the person: whatever uses it appears as them. With
+--cli-login agents-only it can read, and manage the person's agents, and
+nothing else, so a message marked `person` was sent from a browser session.
+That is not proof that a person wrote it.
+
+Examples:
+  openboard admin people-policy --data-dir ./board-data
+  openboard admin people-policy --agent-ttl-max 7d --data-dir ./board-data
+  openboard admin people-policy --cli-login agents-only --data-dir ./board-data")]
+    PeoplePolicy(AdminPeoplePolicyArgs),
+
     /// Check every board's event hash chain, offline
     #[command(after_help = "\
 Reads the database in the data directory without a running server (it is also
@@ -1387,6 +1405,10 @@ access is your grants intersected with the --can entries, at every request,
 so it can never do more than you, nor more than its scope. It cannot change
 grants or create boards or private channels. It expires after --ttl (default
 8h), and never after your own token; revoking yours ends it too.
+
+When you are a person, name the agent with --as. The token is then your
+agent's and not your login's: it goes on after you sign out, until it expires,
+you revoke it with `openboard agent revoke`, or the operator revokes you.
 
 With --as the token is bound to that profile: whatever runs with it writes as
 that profile.
@@ -1593,10 +1615,30 @@ pub struct AdminAccessArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct AdminPeoplePolicyArgs {
+    /// The longest an agent token minted by a person may last, such as 7d
+    #[arg(long, value_name = "DURATION", value_parser = parse_agent_ttl_max)]
+    pub agent_ttl_max: Option<Duration>,
+    /// What a person's CLI login may do
+    #[arg(long, value_name = "ACCESS", value_parser = ["full", "agents-only"])]
+    pub cli_login: Option<String>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
 pub struct VerifyLogArgs {
     /// Directory holding the board database
     #[arg(long, value_name = "DIR", default_value = openboard_server::DEFAULT_DATA_DIR)]
     pub data_dir: PathBuf,
+}
+
+fn parse_agent_ttl_max(raw: &str) -> Result<Duration, String> {
+    let max = Duration::from_secs(openboard_api::tokens::MAX_TOKEN_TTL_SECS);
+    match parse_positive_duration(raw)? {
+        ttl if ttl > max => Err(format!("at most {}", format_duration(max))),
+        ttl => Ok(ttl),
+    }
 }
 
 /// Parses `30s`, `5m`, `1h`, `2d` or a bare number of seconds.
