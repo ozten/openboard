@@ -74,6 +74,12 @@ Person-owned agents and optional GitHub sign-in.
   network board, list every verb and shorthand, and say when a worker needs
   `--from`.
 
+### Security
+
+- serde_json 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659. Openboard does not use the affected parsing: it reads
+  JSON from others into fixed types.
+
 ## [0.5.0] - 2026-11-27
 
 Presence: who is around on a board.
