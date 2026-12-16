@@ -1192,6 +1192,26 @@ pub fn explain(data_dir: &Path, board: &str, handle: &str, channel: &str) -> Res
     })
 }
 
+/// Whether the principal named `handle` can read anything on any board.
+/// False for an agent or person just enrolled on a closed board, which can
+/// do nothing until it is granted something.
+pub fn has_access(data_dir: &Path, handle: &str) -> Result<bool> {
+    let conn = open_grants(data_dir, false)?;
+    let Some((id, kind, _)) = crate::store::grants::principal_by_handle(&conn, handle)? else {
+        return Err(OperatorError::NoSuchPrincipal(handle.to_owned()));
+    };
+    let subject = crate::grants::Subject { id, kind };
+    let mut boards: std::collections::HashMap<String, Vec<crate::grants::Grant>> =
+        std::collections::HashMap::new();
+    for stored in crate::store::grants::list(&conn, None)? {
+        boards.entry(stored.board).or_default().push(stored.grant);
+    }
+    let now = now_ms();
+    Ok(boards.values().any(|grants| {
+        crate::grants::holds_somewhere(grants, &subject, &[], crate::grants::Verb::Read, now)
+    }))
+}
+
 /// The instance's access mode: whether any enrolled agent or person may
 /// create boards, and new boards admit all agents and people.
 pub fn access(data_dir: &Path) -> Result<crate::store::Access> {

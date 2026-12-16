@@ -3329,3 +3329,73 @@ fn a_profile_limit_is_set_listed_and_lifted_from_the_cli() {
         .args(["--json", "--as", "fx", "post", "docs", "now yes"]))
     .ok();
 }
+
+#[test]
+fn invite_and_join_say_when_a_login_has_no_access_yet() {
+    let board = NetBoard::start_with(|config| config.open = false);
+    let invite = |who: &str, json: bool| {
+        let mut command = openboard();
+        if json {
+            command.arg("--json");
+        }
+        run(command
+            .args(["invite", who, "--data-dir"])
+            .arg(board.data_dir()))
+        .ok()
+    };
+    let told = invite("lead", false).stdout;
+    assert!(
+        told.contains("lead has no access to any channel yet"),
+        "{told}"
+    );
+    assert!(
+        told.contains("openboard admin grant '*' lead all --data-dir "),
+        "{told}"
+    );
+    let person = invite("ada@example.com", false).stdout;
+    assert!(
+        person.contains("admin grant '*' ada@example.com all"),
+        "{person}"
+    );
+
+    let lead = Agent::new();
+    let joined = run(lead.cli().args(["join", &board.invite("lead")])).ok();
+    assert!(
+        joined
+            .stdout
+            .contains("you have no access on board `general` yet"),
+        "{joined:?}"
+    );
+
+    run(openboard()
+        .args(["admin", "grant", "build/", "lead", "read", "--data-dir"])
+        .arg(board.data_dir()))
+    .ok();
+    let granted: Value = invite("lead", true).json();
+    assert_eq!(granted["has_access"], true);
+    assert!(!invite("lead", false).stdout.contains("no access"));
+    let joined: Value = run(lead.cli().args(["--json", "join", &board.invite("lead")]))
+        .ok()
+        .json();
+    assert_eq!(joined["has_access"], true);
+}
+
+#[test]
+fn a_worker_that_waits_for_another_logins_tasks_is_told_about_from() {
+    let board = NetBoard::start();
+    let lead = board.enrol("lead");
+    let worker = board.enrol("worker");
+    run(lead.cli().args(["tasks", "create", "build", "work"])).ok();
+
+    let claim = ["--json", "tasks", "claim", "--ready", "build"];
+    let error = run(worker.cli().args(claim)).error(1, "nothing_ready");
+    assert!(error.next.unwrap().contains("--from <creator>"));
+    let waiting = ["--wait", "1s"];
+    let error = run(worker.cli().args(claim).args(waiting)).error(1, "timeout");
+    assert!(error.next.unwrap().contains("--from <creator>"));
+    // Given --from, the hint would only mislead.
+    let from = ["--from", "nobody-here"];
+    let error = run(worker.cli().args(claim).args(waiting).args(from));
+    assert!(!error.stdout.contains("--from <creator>"), "{error:?}");
+    run(worker.cli().args(claim).args(["--from", "lead"])).ok();
+}

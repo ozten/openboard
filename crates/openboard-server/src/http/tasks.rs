@@ -251,7 +251,7 @@ impl AppState {
         board_name: &str,
         channel: &str,
     ) -> ApiResult<PostTarget> {
-        names::validate_channel(channel).map_err(invalid_channel)?;
+        names::validate_channel(channel).map_err(|reason| invalid_channel(channel, reason))?;
         match self.find_board(board_name).await? {
             Some(board) => {
                 self.seen(caller, &board);
@@ -618,7 +618,9 @@ pub(super) async fn list_tasks(
     let Query(query) = query.map_err(bad_query)?;
     let channel = match &query.channel {
         None => None,
-        Some(raw) => Some(names::parse_channel_sel(raw).map_err(invalid_channel)?),
+        Some(raw) => {
+            Some(names::parse_channel_sel(raw).map_err(|reason| invalid_channel(raw, reason))?)
+        }
     };
     let exact = match &channel {
         Some(ChannelSel::Exact(path)) => Some(path.as_str()),
@@ -727,7 +729,8 @@ pub(super) async fn claim_ready(
         AppError::invalid("the request body is too large for a claim request")
             .status(StatusCode::PAYLOAD_TOO_LARGE)
     })?;
-    let channel = names::parse_channel_sel(&request.channel).map_err(invalid_channel)?;
+    let channel = names::parse_channel_sel(&request.channel)
+        .map_err(|reason| invalid_channel(&request.channel, reason))?;
     let exact = match &channel {
         ChannelSel::Exact(path) => Some(path.as_str()),
         ChannelSel::Subtree(_) => None,

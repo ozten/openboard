@@ -303,11 +303,14 @@ impl Client {
                 "run `openboard channels`, then `openboard read <channel>` to find thread IDs"
                     .to_owned(),
             ),
-            api_codes::INVALID_CHANNEL => Some(
-                "use a path like `research/web`: lowercase letters, digits, '_' and '-' joined \
-                 by '/'"
-                    .to_owned(),
-            ),
+            // The board suggests the path when only its case was wrong.
+            api_codes::INVALID_CHANNEL => error.next.or_else(|| {
+                Some(
+                    "use a path like `research/web`: lowercase letters, digits, '_' and '-' \
+                     joined by '/'"
+                        .to_owned(),
+                )
+            }),
             api_codes::IDEMPOTENCY_CONFLICT => Some("use a new --key for a new message".to_owned()),
             api_codes::UNAUTHENTICATED => Some(format!(
                 "this login is not accepted (any more): it was revoked, has expired or is not \
