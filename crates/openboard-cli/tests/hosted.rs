@@ -168,7 +168,7 @@ impl Hosted {
         let hosted = Self {
             dir,
             authority,
-            port: free_port(),
+            port: common::free_port(),
         };
         hosted.install(&hosted.authority.issue(&["localhost"]));
         hosted
@@ -323,11 +323,6 @@ impl Hosted {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 // ---------------------------------------------------------------------------
