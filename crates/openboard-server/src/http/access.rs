@@ -132,6 +132,15 @@ impl Authority {
             },
         }
     }
+
+    /// The verbs `action` needs in `channel` and the caller lacks there.
+    /// `None` when the caller cannot read the channel, so that an error
+    /// made from this never tells it more than "forbidden".
+    pub(crate) fn missing(&self, action: Action, board: &str, channel: &str) -> Option<Verbs> {
+        let held = self.access(board, channel).verbs;
+        let missing = needed(action)?.minus(held);
+        (held.contains(Verb::Read) && !missing.is_empty()).then_some(missing)
+    }
 }
 
 /// The verbs an action needs in its channel. Every action on a channel

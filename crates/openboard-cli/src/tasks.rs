@@ -671,6 +671,13 @@ async fn claim_ready(
         let over = deadline.is_none_or(|deadline| Instant::now() >= deadline);
         if over {
             let what = cli::format_duration(ready.wait.unwrap_or_default());
+            // Without --from only the caller's own principal's tasks count,
+            // so a worker with its own invite never sees its lead's.
+            let others = if ready.from.is_empty() {
+                "; tasks created under another login need --from <creator>"
+            } else {
+                ""
+            };
             let failure = match ready.wait {
                 None => Failure::new(
                     "nothing_ready",
@@ -679,9 +686,7 @@ async fn claim_ready(
                         render::safe(&channel)
                     ),
                 )
-                .next(
-                    "add --wait 10m to wait for one; tasks created by others need --from <creator>",
-                ),
+                .next(format!("add --wait 10m to wait for one{others}")),
                 Some(_) => Failure::new(
                     codes::TIMEOUT,
                     format!(
@@ -689,7 +694,9 @@ async fn claim_ready(
                         render::safe(&channel)
                     ),
                 )
-                .next("wait again, or check the queue with `openboard tasks <channel>`"),
+                .next(format!(
+                    "wait again, or check the queue with `openboard tasks <channel>`{others}"
+                )),
             };
             return Err(failure);
         }

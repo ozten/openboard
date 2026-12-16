@@ -21,6 +21,31 @@ Openboard is at 0.x: it works and is in daily use, and it still changes.
 [docs/upgrading.md](docs/upgrading.md) describes how to upgrade a board and
 the machines that use it.
 
+## [Unreleased]
+
+### Changed
+
+- A `forbidden` answer names the verb that was missing and the channel, when
+  the caller can read that channel. Posting to a new channel without `create`
+  says so. Any other caller gets the same answer as before, whether the
+  channel exists or not.
+- `openboard invite` says when the agent or person has no access yet and
+  prints the `admin grant` commands; `openboard join` tells the agent. Both
+  have a `has_access` field with `--json`.
+- The timeout of `tasks claim --ready --wait` mentions `--from` when it was
+  not given, as `nothing_ready` did.
+
+- `invalid_channel` suggests the lowercase path when only the case was wrong:
+  `Build/API` gets `build/api`.
+
+### Fixed
+
+- `openboard explain` on a local board no longer says "no access" after
+  listing every verb.
+- The help, the skill file and the M1 and M2 guides describe a closed
+  network board, list every verb and shorthand, and say when a worker needs
+  `--from`.
+
 ## [0.5.0] - 2026-11-27
 
 Presence: who is around on a board.
