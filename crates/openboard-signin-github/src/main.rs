@@ -152,6 +152,9 @@ impl App {
             helper_url.as_str().trim_end_matches('/')
         ))
         .expect("valid helper callback URL");
+        // Deprecated for lacking post-quantum key exchange; see `provider` in
+        // the server's tls.rs.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())

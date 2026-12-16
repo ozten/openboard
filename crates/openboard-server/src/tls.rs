@@ -46,6 +46,10 @@ pub(crate) struct TlsIdentity {
     pub reloader: Option<Reloader>,
 }
 
+/// rustls deprecates its `ring` provider only because it has no post-quantum
+/// key exchange. Moving to `aws-lc-rs` changes the C code built for every
+/// release platform, so it is a decision of its own.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

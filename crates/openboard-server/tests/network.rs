@@ -1,6 +1,10 @@
 //! End-to-end tests of network mode: a real server on port 0, reached over
 //! real TLS by a client that trusts exactly the board's certificate.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

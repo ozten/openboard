@@ -4,6 +4,10 @@
 //! port 0, reached over TLS by a client that pins the board's certificate
 //! and sends the `Cookie` header itself, as a browser would.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 #[path = "web/agents.rs"]
 mod agents;
 

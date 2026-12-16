@@ -35,6 +35,9 @@ use sha2::{Digest, Sha256};
 /// up whenever it builds a client, and panics if there is none.
 pub fn install_provider() {
     // An error only means a provider is already installed.
+    // Deprecated for lacking post-quantum key exchange; see `provider` in the
+    // server's tls.rs.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -283,6 +286,7 @@ fn client_config_with(
     trust: Trust,
     roots: Option<RootCertStore>,
 ) -> Result<(ClientConfig, Arc<Verdict>), String> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verdict = Arc::new(Verdict::default());
     let pin = |digest| Pin {

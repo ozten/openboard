@@ -3,6 +3,12 @@
 //! subprocess. Every command gets its own `OPENBOARD_CONFIG_DIR` in a
 //! temporary directory, so the real user configuration is never touched.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -61,7 +67,7 @@ impl NetBoard {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let server = openboard_server::bind(config).await.unwrap();
+                let server = common::bind(config).await.unwrap();
                 ready
                     .send((
                         server.url().to_owned(),
@@ -1718,7 +1724,7 @@ fn operator_commands_explain_a_board_that_is_not_networked_yet() {
             .build()
             .unwrap()
             .block_on(async move {
-                let server = openboard_server::bind(config).await.unwrap();
+                let server = common::bind(config).await.unwrap();
                 ready.send(server.url().to_owned()).unwrap();
                 server
                     .run(async {

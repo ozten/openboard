@@ -2,6 +2,10 @@
 //! labels, reactions, mentions, the event filters, rendered HTML, the board
 //! list and the static pages. A real server on port 0, exercised over HTTP.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
