@@ -1,7 +1,7 @@
 use super::{error_of, Browser, Net, MESSAGES};
 use openboard_api::auth::WhoAmI;
 use openboard_api::tasks::ClaimReadyResponse;
-use openboard_api::tokens::{token_path, TokenList, TokenMinted, MAX_TOKEN_TTL_SECS, TOKENS_PATH};
+use openboard_api::tokens::{token_path, TokenList, TokenMinted, TOKENS_PATH};
 use openboard_api::{codes, ActorKind, Message, PostMessageResponse, Thread, PROFILE_HEADER};
 use openboard_server::{operator, DB_FILE_NAME};
 use reqwest::{Method, Response, StatusCode};
@@ -247,10 +247,17 @@ async fn an_agent_never_has_more_than_its_owner() {
     let (board, _) = Net::agent_board().await;
     let ada = board.sign_in(ADA).await;
     board.allow("build/", ADA, "read,post");
-    let agent: TokenMinted = board.connect(&ada, json!({
-        "board": "general", "can": ["*=all"], "profile": "worker", "ttl_secs": MAX_TOKEN_TTL_SECS
-    })).await.json().await.unwrap();
-    assert_eq!(agent.info.credential.expires_at, ada.credential.expires_at);
+    let agent: TokenMinted = board
+        .connect(
+            &ada,
+            json!({
+                "board": "general", "can": ["*=all"], "profile": "worker"
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
     board
         .post_with_token(
             &agent.token,
@@ -309,4 +316,245 @@ async fn an_agent_claims_ready_tasks_as_its_owner() {
         .await
         .unwrap();
     assert_eq!(task.text, "from ada's agent");
+}
+
+impl Net {
+    /// Runs SQL on the board's database, for a state that takes time to reach.
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(self.data_dir().join(DB_FILE_NAME))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    async fn sign_out(&self, browser: &Browser) {
+        let response = self
+            .browser(Method::POST, "/v1/logout", browser)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+    }
+
+    /// A setup code from **Connect CLI**.
+    async fn cli_code(&self, browser: &Browser) -> String {
+        let text: String = self
+            .browser(Method::POST, "/v1/web/cli-invite", browser)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        openboard_api::auth::Invite::decode(&text).unwrap().code
+    }
+
+    async fn cli_login(&self, browser: &Browser) -> String {
+        let response = self.join_raw(&self.cli_code(browser).await).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let joined: openboard_api::auth::JoinResponse = response.json().await.unwrap();
+        joined.token
+    }
+
+    async fn token_status(&self, token: &str) -> StatusCode {
+        self.http
+            .get(self.at("/v1/whoami"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn mint_with(&self, token: &str, request: Value) -> Response {
+        self.http
+            .post(self.at(TOKENS_PATH))
+            .bearer_auth(token)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+fn worker() -> Value {
+    json!({ "board": "general", "can": ["build/=read,post"], "profile": "worker" })
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_cli_login_and_keeps_the_agents() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("build/", ADA, "read,post");
+    let cli = board.cli_login(&ada).await;
+    let unused = board.cli_code(&ada).await;
+    let from_web = board.connected(&ada, "build/=read,post").await;
+    let from_cli: TokenMinted = board.mint_with(&cli, worker()).await.json().await.unwrap();
+
+    board.sign_out(&ada).await;
+    assert_eq!(board.token_status(&cli).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        board.mint_with(&cli, worker()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_ne!(board.join_raw(&unused).await.status(), StatusCode::OK);
+    for agent in [&from_web, &from_cli] {
+        board
+            .post_with_token(
+                &agent.token,
+                json!({ "channel": CHANNEL, "text": "still here" }),
+            )
+            .await;
+    }
+
+    // Signed in again, the person sees both agents and can end them.
+    let ada = board.sign_in(ADA).await;
+    assert_eq!(board.agent_ids(&ada).await.len(), 2);
+    assert_eq!(
+        board.revoke_agent(&ada, &from_cli).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        board.token_status(&from_cli.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    operator::revoke_principal(&board.data_dir(), ADA).unwrap();
+    assert_eq!(
+        board.token_status(&from_web.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_agent_outlives_the_session_and_ends_at_its_own_expiry() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("build/", ADA, "read,post");
+    let agent = board.connected(&ada, "build/=read,post").await;
+    let child: TokenMinted = board
+        .mint_with(&agent.token, worker())
+        .await
+        .json()
+        .await
+        .unwrap();
+    board.sql(&format!(
+        "UPDATE credentials SET expires_ms = 1 WHERE id = '{}'",
+        ada.credential.id
+    ));
+    assert_eq!(board.token_status(&agent.token).await, StatusCode::OK);
+    assert_eq!(board.token_status(&child.token).await, StatusCode::OK);
+    // What the agent minted follows the ordinary rule: it ends with the agent.
+    board.sql(&format!(
+        "UPDATE credentials SET expires_ms = 1 WHERE id = '{}'",
+        agent.info.credential.id
+    ));
+    assert_eq!(
+        board.token_status(&agent.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        board.token_status(&child.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_token_minted_before_the_upgrade_still_ends_with_its_session() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("build/", ADA, "read,post");
+    let earlier = board.connected(&ada, "build/=read,post").await;
+    // What the migration leaves on every row that was there.
+    board.sql("UPDATE credentials SET owned = 0");
+    assert_eq!(board.token_status(&earlier.token).await, StatusCode::OK);
+    board.sign_out(&ada).await;
+    assert_eq!(
+        board.token_status(&earlier.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn the_operator_limits_how_long_a_persons_agent_lasts() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    let mut request = worker();
+    request["ttl_secs"] = json!(30 * 86_400);
+    assert_eq!(
+        board.connect(&ada, request.clone()).await.status(),
+        StatusCode::CREATED
+    );
+    operator::set_people_settings(&board.data_dir(), Some(3600), None).unwrap();
+    error_of(
+        board.connect(&ada, request).await,
+        StatusCode::BAD_REQUEST,
+        codes::INVALID_REQUEST,
+    )
+    .await;
+    // Without a lifetime it gets the most it may have, not an error.
+    assert_eq!(
+        board.connect(&ada, worker()).await.status(),
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn an_operator_can_limit_cli_logins_to_managing_agents() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("*", ADA, "all");
+    let cli = board.cli_login(&ada).await;
+    let post = |token: String, channel: &'static str| {
+        board
+            .http
+            .post(board.at(MESSAGES))
+            .bearer_auth(token)
+            .json(&json!({ "channel": channel, "text": "hello" }))
+            .send()
+    };
+    assert!(post(cli.clone(), CHANNEL)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+
+    operator::set_people_settings(&board.data_dir(), None, Some(true)).unwrap();
+    for channel in [CHANNEL, "new/channel"] {
+        error_of(
+            post(cli.clone(), channel).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            codes::FORBIDDEN,
+        )
+        .await;
+    }
+    let grant = board
+        .http
+        .post(board.at("/v1/boards/general/grants"))
+        .bearer_auth(&cli)
+        .json(&json!({ "pattern": "*", "grantee": "lead", "verbs": ["read"] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(grant.status().is_client_error(), "{}", grant.status());
+    assert_eq!(
+        board
+            .http
+            .get(board.at("/v1/boards/general/channels"))
+            .bearer_auth(&cli)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // The agent it mints, and the person in the browser, are not limited.
+    let agent: TokenMinted = board.mint_with(&cli, worker()).await.json().await.unwrap();
+    assert!(post(agent.token, CHANNEL)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    board
+        .post_as(&ada, json!({ "channel": CHANNEL, "text": "from ada" }))
+        .await;
 }

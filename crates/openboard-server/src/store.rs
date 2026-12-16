@@ -46,7 +46,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 7;
+pub(crate) const SCHEMA_VERSION: i64 = 8;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -59,6 +59,35 @@ CREATE TABLE github_nonces (
 );
 ";
 
+/// From `user_version` 7 to 8: sign-in identities of any issuer, agents
+/// that belong to a person, and the browser session a CLI login came from.
+///
+/// `owned` marks a token whose life does not depend on the credential it was
+/// minted from. Tokens that exist already keep the rule they were minted
+/// under, so one that ended with its session stays ended.
+const MIGRATE_V7_TO_V8: &str = "
+CREATE TABLE person_identities (
+    issuer    TEXT NOT NULL,
+    subject   TEXT NOT NULL,
+    person_id TEXT NOT NULL REFERENCES principals(id),
+    disabled  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (issuer, subject),
+    UNIQUE (issuer, person_id)
+) WITHOUT ROWID;
+INSERT INTO person_identities (issuer, subject, person_id, disabled)
+    SELECT 'https://github.com', subject, person_id, disabled FROM github_people;
+DROP TABLE github_people;
+ALTER TABLE github_nonces RENAME TO signin_nonces;
+ALTER TABLE credentials ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE credentials ADD COLUMN session_id TEXT REFERENCES credentials(id);
+CREATE INDEX credentials_by_session ON credentials(session_id) WHERE session_id IS NOT NULL;
+ALTER TABLE invites ADD COLUMN session_id TEXT REFERENCES credentials(id);
+CREATE INDEX invites_by_session ON invites(session_id) WHERE session_id IS NOT NULL;
+";
+
+/// A sign-in took the place of an earlier session in the same browser. The
+/// person did not sign out, so the CLI logins of the earlier session go on
+/// and belong to the new one.
 fn replace_session(
     conn: &Connection,
     credential: &Credential,
@@ -73,6 +102,7 @@ fn replace_session(
             && earlier.usable_at(now)
     });
     if let Some(earlier) = earlier {
+        identity::move_cli_logins(conn, &earlier.id, &credential.id)?;
         identity::revoke_credential(conn, &earlier.id, now)?;
         identity::log(
             conn,
@@ -639,11 +669,14 @@ impl Store {
             }
             // Milestones M4 and M5 (v0.4.0).
             5 => tx.execute_batch(presence::MIGRATE_V5_TO_V6)?,
-            6 | SCHEMA_VERSION => {}
+            6 | 7 | SCHEMA_VERSION => {}
             other => return Err(StoreError::Other(unsupported_schema(&tx, other))),
         }
         if version < 7 {
             tx.execute_batch(MIGRATE_V6_TO_V7)?;
+        }
+        if version < 8 {
+            tx.execute_batch(MIGRATE_V7_TO_V8)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -897,6 +930,11 @@ impl Store {
             now,
         )
         .map_err(StoreError::Other)?;
+        // Signing out of the session ends the code and the login made from it.
+        tx.execute(
+            "UPDATE invites SET session_id = ?1 WHERE id = ?2",
+            params![session.id, invite.row.id],
+        )?;
         tx.commit()?;
         Ok(Some(Invite {
             url,
@@ -937,6 +975,7 @@ impl Store {
         client: Option<IpAddr>,
         replaces: Option<&str>,
     ) -> Result<Option<(String, Credential)>> {
+        use crate::github_signin::ISSUER;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
@@ -945,8 +984,9 @@ impl Store {
         }
         let linked: Option<(String, bool)> = tx
             .query_row(
-                "SELECT person_id, disabled FROM github_people WHERE subject = ?1",
-                [&sign_in.subject],
+                "SELECT person_id, disabled FROM person_identities
+                 WHERE issuer = ?1 AND subject = ?2",
+                [ISSUER, &sign_in.subject],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -973,7 +1013,8 @@ impl Store {
                         "SELECT id FROM principals
                          WHERE handle_key = ?1 AND kind = 'person'
                            AND NOT EXISTS (
-                               SELECT 1 FROM github_people WHERE person_id = principals.id
+                               SELECT 1 FROM person_identities
+                                WHERE person_id = principals.id AND issuer = ?3
                            )
                            AND (
                                EXISTS (SELECT 1 FROM invites WHERE principal_id = principals.id
@@ -981,21 +1022,21 @@ impl Store {
                                OR EXISTS (SELECT 1 FROM credentials WHERE principal_id = principals.id
                                           AND parent_id IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
                            )",
-                        params![handle, now],
+                        params![handle, now, ISSUER],
                         |row| row.get(0),
                     )
                     .optional()?;
                 let Some(id) = id else { return Ok(None) };
                 tx.execute(
-                    "INSERT INTO github_people (person_id, subject) VALUES (?1, ?2)",
-                    params![id, sign_in.subject],
+                    "INSERT INTO person_identities (issuer, subject, person_id) VALUES (?1, ?2, ?3)",
+                    params![ISSUER, sign_in.subject, id],
                 )?;
                 id
             }
         };
-        tx.execute("DELETE FROM github_nonces WHERE expires_ms <= ?1", [now])?;
+        tx.execute("DELETE FROM signin_nonces WHERE expires_ms <= ?1", [now])?;
         if tx.execute(
-            "INSERT INTO github_nonces (nonce, expires_ms) VALUES (?1, ?2)
+            "INSERT INTO signin_nonces (nonce, expires_ms) VALUES (?1, ?2)
              ON CONFLICT (nonce) DO NOTHING",
             params![
                 sign_in.nonce,
@@ -1089,6 +1130,11 @@ impl Store {
         }
         tx.commit()?;
         Ok(minted)
+    }
+
+    /// What the operator decided about people's agents and CLI logins.
+    pub(crate) fn people_settings(&self) -> Result<identity::PeopleSettings> {
+        Ok(identity::people_settings(&self.conn())?)
     }
 
     /// The live derived tokens `caller` may revoke, with board and scope.

@@ -215,6 +215,49 @@ pub(crate) fn meta_get(conn: &Connection, key: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// The `meta` key of [`PeopleSettings::agent_max_ttl_secs`].
+const META_AGENT_MAX_TTL: &str = "person_agent_max_ttl_secs";
+/// The `meta` key of [`PeopleSettings::cli_agents_only`].
+const META_CLI_AGENTS_ONLY: &str = "person_cli_agents_only";
+
+/// The operator's policy for people's agents and CLI logins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeopleSettings {
+    /// The longest a token a person mints for an agent may last, in seconds.
+    pub agent_max_ttl_secs: u64,
+    /// A person's CLI login may read and manage the person's agents, and
+    /// nothing else.
+    pub cli_agents_only: bool,
+}
+
+/// [`PeopleSettings::agent_max_ttl_secs`] until the operator sets it.
+pub const DEFAULT_AGENT_MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+pub(crate) fn people_settings(conn: &Connection) -> rusqlite::Result<PeopleSettings> {
+    Ok(PeopleSettings {
+        agent_max_ttl_secs: meta_get(conn, META_AGENT_MAX_TTL)?
+            .and_then(|secs| secs.parse().ok())
+            .unwrap_or(DEFAULT_AGENT_MAX_TTL_SECS),
+        cli_agents_only: meta_get(conn, META_CLI_AGENTS_ONLY)?.as_deref() == Some("1"),
+    })
+}
+
+pub(crate) fn set_people_settings(
+    conn: &Connection,
+    settings: PeopleSettings,
+) -> rusqlite::Result<()> {
+    meta_set(
+        conn,
+        META_AGENT_MAX_TTL,
+        &settings.agent_max_ttl_secs.to_string(),
+    )?;
+    meta_set(
+        conn,
+        META_CLI_AGENTS_ONLY,
+        if settings.cli_agents_only { "1" } else { "0" },
+    )
+}
+
 pub(crate) fn meta_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -434,7 +477,9 @@ fn credential_from_row(row: &Row<'_>) -> rusqlite::Result<Credential> {
 /// The deepest a chain of derived tokens goes.
 pub(crate) const MAX_TOKEN_DEPTH: i64 = 8;
 
-/// A credential and every credential above it, nearest first.
+/// A credential and every credential its life and scope depend on, nearest
+/// first. It ends at a person's agent: that belongs to the person, not to
+/// the login that minted it.
 struct Link {
     revoked_ms: Option<i64>,
     expires_ms: i64,
@@ -444,14 +489,14 @@ struct Link {
 
 fn chain(conn: &Connection, credential_id: &str) -> rusqlite::Result<Vec<Link>> {
     conn.prepare_cached(
-        "WITH RECURSIVE chain(id, parent_id, revoked_ms, expires_ms, board, scope, depth) AS (
-             SELECT id, parent_id, revoked_ms, expires_ms, board, scope, 0
+        "WITH RECURSIVE chain(id, parent_id, revoked_ms, expires_ms, board, scope, owned, depth) AS (
+             SELECT id, parent_id, revoked_ms, expires_ms, board, scope, owned, 0
                FROM credentials WHERE id = ?1
              UNION ALL
              SELECT c.id, c.parent_id, c.revoked_ms, c.expires_ms, c.board, c.scope,
-                    chain.depth + 1
+                    c.owned, chain.depth + 1
                FROM credentials c JOIN chain ON c.id = chain.parent_id
-              WHERE chain.depth < ?2)
+              WHERE chain.depth < ?2 AND NOT chain.owned)
          SELECT revoked_ms, expires_ms, board, scope FROM chain ORDER BY depth",
     )?
     .query_map(params![credential_id, MAX_TOKEN_DEPTH + 1], |row| {
@@ -520,6 +565,63 @@ pub(crate) fn authenticate(
         )?;
     }
     Ok(AuthOutcome::Valid(credential))
+}
+
+/// Whether this database records which session a CLI login came from. The
+/// offline operator tools can open one that has not been migrated yet.
+fn records_sessions(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('credentials') WHERE name = 'session_id')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Ends the CLI logins made from a browser session and withdraws its unused
+/// setup codes. The person's agents are not touched.
+fn end_cli_logins(conn: &Connection, session_id: &str, now_ms: i64) -> rusqlite::Result<()> {
+    if !records_sessions(conn)? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE invites SET revoked_ms = ?1
+         WHERE session_id = ?2 AND used_ms IS NULL AND revoked_ms IS NULL",
+        params![now_ms, session_id],
+    )?;
+    let logins: Vec<(String, String)> = conn
+        .prepare(
+            "UPDATE credentials SET revoked_ms = ?1
+             WHERE session_id = ?2 AND revoked_ms IS NULL
+             RETURNING id, (SELECT handle FROM principals WHERE id = principal_id)",
+        )?
+        .query_map(params![now_ms, session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, handle) in &logins {
+        log(
+            conn,
+            &LogEntry {
+                kind: log_kinds::CREDENTIAL_REVOKED,
+                principal: Some(handle),
+                credential_id: Some(id),
+                detail: Some("CLI login, with its browser session"),
+                ..LogEntry::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Hands the CLI logins and setup codes of one session to another.
+pub(crate) fn move_cli_logins(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+    for table in ["credentials", "invites"] {
+        conn.execute(
+            &format!("UPDATE {table} SET session_id = ?1 WHERE session_id = ?2"),
+            [to, from],
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether the credential exists, is not revoked and has not expired. Read
@@ -595,7 +697,9 @@ pub(crate) struct Derivation<'a> {
 
 /// Mints a token derived from `parent` (A9): the same principal, its own
 /// credential ID, the scope given, and an expiry no later than the
-/// parent's. `None` when the chain would be deeper than
+/// parent's. One a person mints from their own login is the person's agent
+/// instead: it ends when it expires, or it or the person is revoked, and not
+/// with the login. `None` when the chain would be deeper than
 /// [`MAX_TOKEN_DEPTH`]. The caller runs this inside a write transaction.
 pub(crate) fn derive(
     conn: &Connection,
@@ -608,26 +712,32 @@ pub(crate) fn derive(
     if depth >= MAX_TOKEN_DEPTH {
         return Ok(None);
     }
+    let owned = parent.kind == ActorKind::Person && !parent.derived();
+    let wanted = now_ms.saturating_add(derivation.ttl_ms);
+    let expires_ms = if owned {
+        wanted
+    } else {
+        wanted.min(parent.expires_ms)
+    };
     // Always a bearer token, even from a person's browser session: it is
     // for handing to an agent.
     let token = format!("{TOKEN_PREFIX}{}", random_hex(SECRET_BYTES)?);
     let credential_id = format!("crd_{}", random_hex(8)?);
     conn.execute(
         "INSERT INTO credentials (id, principal_id, token_hash, created_ms, expires_ms,
-                                  parent_id, board, scope, profile)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                  parent_id, board, scope, profile, owned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             credential_id,
             parent.principal_id,
             sha256_hex(&token),
             now_ms,
-            now_ms
-                .saturating_add(derivation.ttl_ms)
-                .min(parent.expires_ms),
+            expires_ms,
             parent.id,
             derivation.board,
             derivation.scope.join(" "),
             derivation.profile.or(parent.profile.as_deref()),
+            owned,
         ],
     )
     .map_err(sql)?;
@@ -660,7 +770,8 @@ pub(crate) fn list_credentials(conn: &Connection) -> rusqlite::Result<Vec<Creden
 }
 
 /// Revokes one credential. Returns it as it now stands and whether this call
-/// is what revoked it, or `None` when there is no such credential.
+/// is what revoked it, or `None` when there is no such credential. Revoking a
+/// browser session also ends the CLI logins made from it.
 pub(crate) fn revoke_credential(
     conn: &Connection,
     credential_id: &str,
@@ -670,6 +781,9 @@ pub(crate) fn revoke_credential(
         "UPDATE credentials SET revoked_ms = ?1 WHERE id = ?2 AND revoked_ms IS NULL",
         params![now_ms, credential_id],
     )?;
+    if changed == 1 {
+        end_cli_logins(conn, credential_id, now_ms)?;
+    }
     Ok(find_credential(conn, credential_id)?.map(|credential| (credential, changed == 1)))
 }
 
@@ -951,7 +1065,17 @@ pub(crate) fn redeem(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(sql)?;
-    issue_credential(conn, kind, &principal_id, now_ms, token_ttl_ms).map(Some)
+    let (secret, credential) = issue_credential(conn, kind, &principal_id, now_ms, token_ttl_ms)?;
+    if kind == InviteKind::PersonCli {
+        conn.execute(
+            "UPDATE credentials
+                SET session_id = (SELECT session_id FROM invites WHERE code_hash = ?1)
+              WHERE id = ?2",
+            params![code_hash, credential.id],
+        )
+        .map_err(sql)?;
+    }
+    Ok(Some((secret, credential)))
 }
 
 pub(crate) fn issue_credential(
@@ -1021,15 +1145,17 @@ pub(crate) fn revoke_principal(
         params![now_ms, principal_id],
     )?;
     // Offline operator commands can open databases before migration.
-    if conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'github_people')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        conn.execute(
-            "UPDATE github_people SET disabled = 1 WHERE person_id = ?1",
-            [&principal_id],
-        )?;
+    for table in ["person_identities", "github_people"] {
+        if conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute(
+                &format!("UPDATE {table} SET disabled = 1 WHERE person_id = ?1"),
+                [&principal_id],
+            )?;
+        }
     }
     for id in &credentials {
         log(

@@ -16,7 +16,8 @@ pub fn token_path(id: &str) -> String {
 /// How long a derived token lasts when the request does not say.
 pub const DEFAULT_TOKEN_TTL_SECS: u64 = 8 * 60 * 60;
 
-/// The longest a derived token may last. It never outlives its parent.
+/// The longest a derived token may last. It never outlives its parent, unless
+/// a person minted it from their own login: then it is the person's agent.
 pub const MAX_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
 
 /// The most `pattern=verbs` entries one token's scope may hold.

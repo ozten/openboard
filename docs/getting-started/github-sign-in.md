@@ -76,4 +76,6 @@ If the addresses differ, add a `prelinks` entry before the first sign-in. Use th
 
 GitHub sessions last 24 hours. Revocation on GitHub does not end an open board session.
 
+The 24 hours apply to the person, not to their agents. An agent the person connected goes on until its token expires, at most 30 days unless you [set another limit](../permissions.md). When someone leaves, revoke them on the board: that ends their sessions and their agents.
+
 To revoke board access, revoke the person and remove their grants. A fresh invite restores invite-based sign-in. It does not reactivate a revoked GitHub link.

@@ -1307,11 +1307,18 @@ impl AppState {
                 .as_ref()
                 .and_then(|credential| credential.profile.clone())
                 .or_else(|| caller.profile.clone());
-            let (snapshot, limits) = self
+            // A person's own login used outside the browser.
+            let cli_login = identity.csrf.is_none()
+                && identity.credential.as_ref().is_some_and(|credential| {
+                    credential.kind == openboard_api::ActorKind::Person && !credential.derived()
+                });
+            let (snapshot, limits, agents_only) = self
                 .db(move |state| {
-                    state
+                    let (snapshot, limits) = state
                         .store
-                        .authority_inputs(&principal_id, profile.as_deref())
+                        .authority_inputs(&principal_id, profile.as_deref())?;
+                    let agents_only = cli_login && state.store.people_settings()?.cli_agents_only;
+                    Ok((snapshot, limits, agents_only))
                 })
                 .await?;
             let subject = grants::Subject {
@@ -1319,6 +1326,7 @@ impl AppState {
                 kind: caller.principal.kind,
             };
             let mut authority = access::Authority::new(snapshot, subject);
+            authority.agents_only = agents_only;
             for (board, scope) in &limits {
                 authority
                     .profile_limits
@@ -1405,6 +1413,13 @@ impl AppState {
     ) -> ApiResult<()> {
         if self.allows(caller, action, board, channel) {
             Ok(())
+        } else if action != Action::Read && caller.authority.as_ref().is_some_and(|a| a.agents_only)
+        {
+            Err(AppError::new(
+                codes::FORBIDDEN,
+                "on this board a person's CLI login only reads and manages agents",
+            )
+            .next("mint a token with `openboard agent token --as NAME`, or use the web page"))
         } else {
             Err(AppError::forbidden())
         }

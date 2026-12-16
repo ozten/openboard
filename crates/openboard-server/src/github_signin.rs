@@ -12,6 +12,9 @@ use url::Url;
 use crate::identity::{constant_time_eq, sha256_hex};
 use crate::names::{handle_key, validate_email};
 
+/// The issuer GitHub accounts are recorded under. It comes from here and not
+/// from the assertion: a helper speaks only for the provider it is set up for.
+pub(crate) const ISSUER: &str = "https://github.com";
 const ASSERTION_LIFETIME: i64 = 60;
 pub(crate) const CHALLENGE_LIFETIME: i64 = 600;
 pub(crate) const SESSION_LIFETIME_MS: i64 = 86_400_000;
