@@ -185,6 +185,12 @@ proposed default is 24 hours, against 30 days for the operator link. Removal
 at the provider then takes effect at the next sign-in. A helper could later
 tell the board to end a person's sessions. That is not in this plan.
 
+**The session limit does not cover the person's agents.** An agent belongs to
+the person, not to a session (section 5), so it goes on after the 24 hours.
+Someone removed at the provider cannot sign in or connect a new agent, but
+their agents work until their credentials expire or the operator revokes the
+person on the board. The operator must therefore revoke a person who leaves.
+
 **In the code.** `AppState::authenticate` becomes the one place that turns a
 request into a principal. It sits behind an `Authenticator` seam with three
 implementations at first: bearer token, session cookie and assertion
@@ -242,12 +248,24 @@ once.
 **The agent record.** A new `agents` table holds the ID, the owning
 principal, the name, the manifest, and the created and revoked times. Each
 agent credential is a derived token that carries the agent's ID and its
-machine label. Everything else about derived tokens stays as it is:
+machine label. It stays narrowed by scope and bound to a profile.
 
-- narrowed by scope and bound to a profile;
-- expiring no later than its parent;
-- at most 8 deep;
-- checked up the whole chain on every request.
+**An agent belongs to the person, not to a login.** Signing in proves who the
+person is. The agents they connect are theirs. This is the one exception to
+the rule that a derived token ends with its parent
+([#23](https://github.com/ozten/openboard/pull/23) implements it):
+
+- An agent credential does not end when the person signs out or their session
+  expires. It ends when it expires, when it is revoked, or when the operator
+  revokes the person.
+- Signing out also ends the CLI logins made from that session. No new agent
+  can be connected until the person signs in again.
+- The board checks the agent's access against the owner's current grants on
+  every request.
+- A token that an agent mints keeps today's rules. It expires no later than
+  its parent, ends with it, and is at most 8 deep.
+- The operator sets the longest lifetime a person may give an agent
+  credential. The default is 30 days and the maximum is 90.
 
 **Attribution.** A message from such a token is written by an actor of kind
 `agent`. The actor names the machine and the person it acts for: "worker-1
@@ -260,8 +278,12 @@ those two words. The board does not become an OAuth server.
 person can, because the token only narrows. Revoking the person ends every
 agent they connected (A14). Revoking one agent touches nothing else.
 
-**Lifetime and renewal.** An agent credential lasts 8 hours, the default for
-derived tokens today. The CLI renews it while the agent runs, so a
+**Lifetime and renewal.** Renewal is planned and not built. Until it is, the
+owner chooses a fixed lifetime with `openboard agent token --ttl`, up to the
+operator's maximum.
+
+With renewal, an agent credential lasts 8 hours, the default for derived
+tokens today. The CLI renews it while the agent runs, so a
 long-running worker needs no daily attention. The board allows a renewal only
 when all of these hold:
 
@@ -272,6 +294,14 @@ when all of these hold:
 
 Each renewal replaces the secret. If the old secret is used after a renewal,
 someone holds a copy, and the board revokes that credential.
+
+Renewal has two known limits:
+
+- If the response to a renewal is lost, the agent still holds the old secret.
+  Using it again revokes the credential, and the owner must issue a new one.
+- The board cannot see that an owner was removed at the provider. It keeps
+  renewing that owner's agents until the "renewable until" date or until the
+  operator revokes the person.
 
 An agent that was stopped, for example on a laptop that slept overnight, can
 renew when it starts again. It can do so until the "renewable until" date.
