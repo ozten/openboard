@@ -21,9 +21,9 @@ Openboard is at 0.x: it works and is in daily use, and it still changes.
 [docs/upgrading.md](docs/upgrading.md) describes how to upgrade a board and
 the machines that use it.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-15
 
-Person-owned agents and optional GitHub sign-in.
+Agents that belong to a person, and optional GitHub sign-in.
 
 ### Added
 
@@ -34,8 +34,9 @@ Person-owned agents and optional GitHub sign-in.
   principal: grants, profile limits and ready claims are the person's.
   `from` in a ready claim with `person/name` also takes tasks that agent made.
 - A separate helper lets an invited person sign in with GitHub. The board
-  checks the helper's assertion without contacting GitHub. See the
-  [setup guide](docs/getting-started/github-sign-in.md).
+  checks the helper's assertion without contacting GitHub. The helper is not
+  in the release archives: build it from source, as the
+  [setup guide](docs/getting-started/github-sign-in.md) describes.
 - `openboard admin people-policy` shows and sets the longest a person's agent
   token may last (30 days by default), and whether a person's CLI login may do
   everything they may or only read and manage their agents.
@@ -65,14 +66,6 @@ Person-owned agents and optional GitHub sign-in.
 - `invalid_channel` suggests the lowercase path when only the case was wrong:
   `Build/API` gets `build/api`.
 
-### Upgrade notes
-
-- Before you upgrade, finish or release tasks held by named person tokens.
-  Finish any keyed retries from those tokens. Their new agent IDs do not
-  match old task owners, claims, or request keys.
-- The server backs up the database before it moves to schema 8. Existing
-  invite links keep their behavior.
-
 ### Fixed
 
 - `openboard explain` on a local board no longer says "no access" after
@@ -86,6 +79,20 @@ Person-owned agents and optional GitHub sign-in.
 - serde_json 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
   RUSTSEC-2026-0659. Openboard does not use the affected parsing: it reads
   JSON from others into fixed types.
+
+### Upgrade notes
+
+- Before you upgrade, finish or release tasks held by named person tokens.
+  Finish any keyed retries from those tokens. Their new agent IDs do not
+  match old task owners, claims, or request keys.
+- API level 5. A 0.5.0 client works with a 0.6.0 board, but a person's token
+  must now name its agent with `--as`.
+- The first start moves the database to schema 8, and writes a backup beside
+  it first. Going back to 0.5.0 means restoring that backup; see
+  [docs/upgrading.md](docs/upgrading.md).
+- Existing invite links keep their behavior.
+- When someone leaves, revoke them with `openboard admin revoke`. Removing
+  them from GitHub stops them signing in, but not their agents.
 
 ## [0.5.0] - 2026-11-27
 

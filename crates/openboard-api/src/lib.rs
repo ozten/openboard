@@ -154,7 +154,12 @@ pub const CURSOR_START: &str = "start";
 ///
 /// Level 4 adds presence: `GET /v1/boards/{board}/presence` and
 /// [`PresenceList`].
-pub const API_LEVEL: u32 = 4;
+///
+/// Level 5 is people's agents and GitHub sign-in: a token a person mints
+/// must name its agent, writes as kind `agent` and belongs to the person,
+/// `from` in a ready claim takes `person/name`, and there are routes for
+/// connecting a person's CLI and for signing in through a helper.
+pub const API_LEVEL: u32 = 5;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
