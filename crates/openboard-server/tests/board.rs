@@ -1,5 +1,9 @@
 //! End-to-end tests: a real server on port 0, exercised over HTTP.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

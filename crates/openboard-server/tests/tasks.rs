@@ -4,6 +4,10 @@
 //! (T2): many competing claims on one task. A real server on port 0,
 //! exercised over HTTP.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

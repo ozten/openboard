@@ -3,6 +3,10 @@
 //! certificate authority and the host name, pins nothing, and sends the
 //! `Cookie` and `Origin` headers itself.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 mod common;
 
 use std::sync::Arc;

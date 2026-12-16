@@ -4,6 +4,10 @@
 //! `openboard` binary. The binary is told about that authority the way an
 //! operator would tell it about a private one, with `SSL_CERT_FILE`.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

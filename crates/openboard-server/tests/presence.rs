@@ -1,6 +1,10 @@
 //! Presence: `GET /v1/boards/{board}/presence`, the roster of who is around.
 //! `docs/plans/2026-11-27-presence-roster-design.md` is the design.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 mod common;
 
 use std::net::SocketAddr;

@@ -1,5 +1,8 @@
 //! A network board over HTTPS for the integration tests of grants and
 //! isolation, and the helpers they share.
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
 #![allow(dead_code)]
 use std::net::SocketAddr;
 use std::path::PathBuf;

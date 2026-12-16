@@ -3,6 +3,10 @@
 //! subprocess. Every command gets its own `OPENBOARD_CONFIG_DIR` in a
 //! temporary directory, so the real user configuration is never touched.
 
+// The tests use the same TLS provider as the binaries; see `provider` in the
+// server's tls.rs.
+#![allow(deprecated)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
