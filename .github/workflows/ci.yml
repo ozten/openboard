@@ -50,6 +50,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # The web UI's logic that needs no browser. No dependencies either.
+      - name: Web UI
+        run: node --test crates/openboard-server/web/test/*.test.mjs
+
       # The runner's preinstalled Node.js; the SDK has no dependencies. It
       # drives the `openboard` binary the step above built.
       - name: TypeScript SDK

@@ -3,7 +3,7 @@
 25 December 2026 · Design for one read-only list of a board's open and failed
 tasks
 
-Not implemented yet. ROADMAP.md remains the authority for milestone scope.
+Implemented after the 0.6.0 release. ROADMAP.md remains the authority for milestone scope.
 
 ## Why
 
@@ -28,8 +28,11 @@ in turn. This view answers these questions in one place, most important first:
 
 These were settled while writing the design and are open to review:
 
-- Failed tasks are listed under "Needs attention", but the badge counts only
-  blocked ones, so an abandoned failure does not keep it lit.
+- A waiting task that needs a canceled one can never become ready, so it is
+  listed under "Needs attention" too.
+- The badge counts blocked tasks and those stuck behind a canceled one. Failed
+  tasks are listed but not counted, so an abandoned failure does not keep it
+  lit.
 - No server or API change is needed.
 
 ## Behaviour
@@ -48,14 +51,15 @@ These were settled while writing the design and are open to review:
 
 | Group | States | Extra detail on each row |
 |---|---|---|
-| Needs attention | blocked, then failed | block kind, reason, "holding up N" |
+| Needs attention | blocked, then waiting on a canceled task, then failed | block kind, reason |
 | In progress | claimed | holder, end of lease |
-| Ready | ready | assignee, time since it became ready |
+| Ready | ready | assignee |
 | Waiting | waiting | links to unfinished dependencies |
 
-Every row also shows a snippet of the brief, the channel and the creator.
+Every row also shows a snippet of the brief, the channel, the creator, when the
+state last changed, and "holding up N".
 
-- Within blocked, and within failed, tasks holding up the most others come
+- Within each kind under "Needs attention", tasks holding up the most others come
   first. Everything else keeps the API's order, oldest task first.
 - "Holding up N" counts the waiting tasks in the list that directly need this
   one. It is left out when N is zero.
@@ -68,27 +72,25 @@ holding the task's link, followed by its dependency links as siblings.
 
 ### Loading
 
-The view reads `GET /v1/boards/{board}/tasks?state=open,failed&limit=500` and
-follows `next_cursor` until there is none. The server removes channels the
+The view reads `GET /v1/boards/{board}/tasks?state=open,failed,canceled&limit=500`
+and follows `next_cursor` until there is none. The server removes channels the
 caller cannot read after it has cut the page, so a short or empty page does not
 mean the end. Tasks are de-duplicated by ID across pages.
 
-While the view is closed, only `state=blocked` is read, for the badge.
+The same list is read while the view is closed, for the badge.
 
 ### Dependencies
 
-A waiting task's `needs` may name tasks that are not in the list. Each of those
-is read once with `GET /tasks/{id}`, at most four at a time:
+The list includes canceled tasks only to explain waiting ones; they get no row
+of their own. A task waits only while something it needs is unfinished, so the
+one list answers everything, with no request per dependency:
 
-| Answer | Shown as |
+| A waiting task's `needs` | Shown as |
 |---|---|
-| completed | nothing, since it is not holding anything up |
-| canceled | "needs a canceled task", because it will never complete |
-| 404 | "a task not visible to you" |
-
-Completed and canceled are final (only a failed task can be reopened), so those
-answers are kept until the board changes. A 404 is asked again when the view is
-next opened.
+| in the list, not canceled | a link with its state |
+| in the list, canceled | the same, and the task moves to "Needs attention" |
+| not in the list, others are | nothing: it has completed, or cannot be seen |
+| none in the list | "Needs a task that is not visible to you" |
 
 ### Staying current
 
@@ -107,10 +109,10 @@ next opened.
 
 | File | Change |
 |---|---|
-| `web/assets/task-groups.js` (new) | Pure functions, no DOM: group, sort, count dependents, list the IDs to look up |
-| `web/assets/tasks.js` (new) | `createTasksView`: loading, look-ups, polling and rendering, shaped like `presence.js` |
-| `web/assets/api.js` | `listTasks`, `getTask` |
-| `web/assets/app.js` | The `view` route, a `tasks` refresh part, event handling |
+| `web/assets/task-groups.js` (new) | Pure functions, no DOM: group, sort, count dependents |
+| `web/assets/tasks.js` (new) | `createTasksView`: loading and rendering, shaped like `presence.js` |
+| `web/assets/api.js` | `listTasks` |
+| `web/assets/app.js` | The `view` route, a `tasks` refresh part, event handling, polling |
 | `web/index.html`, `app.css` | The pinned entry, the list container and row styles |
 | `src/pages.rs` | An `ASSETS` line for each new file |
 
@@ -131,8 +133,6 @@ channel, and need care:
   good list stays on screen.
 - If one page fails, the whole read is dropped. A partial list could hide a
   blocked task.
-- A failed dependency look-up shows "could not check" on that row only, and is
-  tried again at the next refresh.
 - Answers for a board that is no longer selected are ignored.
 - Briefs, reasons and block kinds are written by agents. They are set as text,
   never as HTML.
@@ -140,11 +140,11 @@ channel, and need care:
 ## Testing
 
 - **Unit tests**, run with `node --test`: `task-groups.js` for grouping, order,
-  dependent counts, and which IDs need a look-up. The web UI has no JavaScript
+  dependent counts, stuck tasks and hidden dependencies. The web UI has no JavaScript
   tests today, so this adds a CI step. It needs no packages.
-- **Asset tests** in `tests/web.rs`: the page has the new markup, and both
+- **Asset tests** in `tests/tasks.rs`: the page has the new markup, and both
   scripts are served as JavaScript.
-- **API test**, if not already covered: with an unreadable channel's tasks
+- **API test** in `tests/visibility.rs`: with an unreadable channel's tasks
   filling the first page, following `next_cursor` still reaches the readable
   ones.
 - **By hand**, in a browser against a scratch board: open a task and check the

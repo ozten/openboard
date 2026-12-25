@@ -94,6 +94,14 @@ export function taskBadge(state) {
   return h("span", { class: `task-state task-${name}`, text: `task: ${name}` });
 }
 
+const SNIPPET_CHARS = 200;
+
+/** The start of a message's Markdown source, on one line. */
+export function snippet(text) {
+  const line = text.slice(0, SNIPPET_CHARS * 4).replace(/\s+/g, " ").trim();
+  return line.length > SNIPPET_CHARS ? `${line.slice(0, SNIPPET_CHARS)}…` : line;
+}
+
 // ----- Time --------------------------------------------------------------
 
 const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });

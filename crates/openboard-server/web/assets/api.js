@@ -270,6 +270,11 @@ export function listThreads(board, query) {
   return request("GET", boardPath(board, "/threads"), { query });
 }
 
+/** One page of tasks, oldest first: `TaskList`. */
+export function listTasks(board, query) {
+  return request("GET", boardPath(board, "/tasks"), { query });
+}
+
 /** One thread with every message's sanitised HTML. */
 export function getThread(board, threadId) {
   return request("GET", boardPath(board, `/threads/${encodeURIComponent(threadId)}`), {

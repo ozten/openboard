@@ -101,6 +101,9 @@ the machines that use it.
   `DELETE /v1/agents/{id}` revokes one with every token it has. `POST
   /v1/tokens` takes `machine`. A credential carries `agent_id` and `machine`.
   API level 6.
+- The web UI has a **Tasks** view above the channels. It lists the open and
+  failed tasks of every channel you can read, those that need someone first,
+  and a badge counts the tasks that are blocked or need a canceled task.
 
 ### Changed
 
@@ -134,6 +137,11 @@ the machines that use it.
   refused token names an address other than the one in use, `openboard` says
   which.
 - Minting a token checks the parent credential again in its transaction.
+
+### Fixed
+
+- In the web UI, going back from a thread no longer leaves it marked as open
+  in the list.
 
 ### Upgrade notes
 
