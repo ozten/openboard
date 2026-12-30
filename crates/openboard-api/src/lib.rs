@@ -177,7 +177,9 @@ pub const CURSOR_START: &str = "start";
 /// Level 8 is agent manifests: `PUT /v1/manifest`, the agents listed on a
 /// board with their cards (see [`agents`]), and the manifest of a token and
 /// of an agent.
-pub const API_LEVEL: u32 = 8;
+///
+/// Level 9 adds [`tasks::Claim::warnings`], with [`codes::NO_MANIFEST`].
+pub const API_LEVEL: u32 = 9;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
@@ -277,6 +279,8 @@ pub mod codes {
     /// A derived token cannot do this (A10): change grants, create private
     /// channels or boards, or mint a token deeper than the limit.
     pub const DERIVED_TOKEN: &str = "derived_token";
+    /// A warning on a claim: the agent has no manifest.
+    pub const NO_MANIFEST: &str = "no_manifest";
     /// Tasks cannot be created or claimed in an intake channel (S4).
     pub const INTAKE_CHANNEL: &str = "intake_channel";
     /// The channel, or a channel under it, exists, or a grant already

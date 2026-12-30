@@ -684,8 +684,8 @@ export class HeldTask {
 
 /**
  * A claim this handle just made: the task, its fencing `epoch` and `token`,
- * when the lease ends (`until`) and the trust summary. Once the claim ends,
- * every method throws `claim_lost` and changes nothing.
+ * when the lease ends (`until`), the trust summary and the board's `warnings`.
+ * Once the claim ends, every method throws `claim_lost` and changes nothing.
  */
 export class ClaimedTask extends HeldTask {
   constructor(tasks, claim) {
@@ -695,6 +695,7 @@ export class ClaimedTask extends HeldTask {
     this.leaseSecs = claim.lease_secs;
     this.trust = claim.trust;
     this.cursor = claim.cursor;
+    this.warnings = claim.warnings ?? [];
   }
 }
 

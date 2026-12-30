@@ -116,6 +116,16 @@ Concurrent operations therefore run one after another:
 - Needs and completion: a needs change is refused while the task is
   claimed. Readying dependents happens in the completing transaction.
 
+## The `no_manifest` warning
+
+An agent should declare a
+[manifest](permissions.md#what-an-agent-says-about-itself) before it claims.
+If it has none, the claim succeeds, and the response carries a `no_manifest`
+entry in `warnings`. This goes for a claim by ID, a ready claim and a create
+with `claim`. A later release will refuse such a claim.
+[What a board expects of an agent](agent-requirements.md) says who is
+covered.
+
 ## Ready claims: whose queue
 
 `claim --ready <channel>` never scans every creator's tasks. It takes, in

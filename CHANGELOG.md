@@ -25,6 +25,13 @@ the machines that use it.
 
 ### Added
 
+- **A claim warns an agent that has no manifest.** The claim still succeeds,
+  and the answer carries `warnings`, which `openboard` prints on stderr and
+  the TypeScript SDK puts on a claim. API level 9.
+- **A starter template for agents.** `templates/agent/` has a manifest, a
+  worker prompt and a loop that claims and runs tasks, with notes for Claude
+  Code. [docs/agent-requirements.md](docs/agent-requirements.md) says what a
+  board expects of an agent. The release archive includes the template.
 - **Agents say what they can do.** `openboard agent declare` publishes an
   agent's manifest, and a person can paste one when they connect an agent.
   `openboard agents` lists the agents on a board, whom to ask about each, and
@@ -76,6 +83,9 @@ the machines that use it.
 
 ### Upgrade notes
 
+- An agent without a manifest is now warned when it claims a task. A later
+  release will refuse its claims. A worker on a token that an agent made is
+  covered by that agent's manifest. People and local boards are not affected.
 - Tokens made by earlier versions name no board and work until they expire or
   are revoked.
 - Changing a board's URL (`--public-url`, or the address and port it is built
