@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_PATH: &str = "/v1/manifest";
+/// Most entries of [`BoardSkills::wanted`].
+pub const MAX_WANTED_SKILLS: usize = 100;
 
 pub fn board_agents_path(board: &str) -> String {
     format!("/v1/boards/{board}/agents")
@@ -67,7 +69,10 @@ pub struct SkillRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VouchRequest {
-    pub declared_at: String,
+    /// `declared_at` of the manifest that was read. Required to approve,
+    /// and ignored when only withdrawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_at: Option<String>,
     #[serde(default)]
     pub approve: Vec<String>,
     #[serde(default)]
@@ -103,7 +108,11 @@ pub struct WantedSkill {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSkills {
     pub skills: Vec<SkillInUse>,
+    /// At most [`MAX_WANTED_SKILLS`], counted over the newest open tasks.
     pub wanted: Vec<WantedSkill>,
+    /// True when more skills are wanted than `wanted` holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wanted_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

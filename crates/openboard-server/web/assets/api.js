@@ -246,7 +246,7 @@ export function revokeAgent(id) {
   return request("DELETE", `/v1/agents/${encodeURIComponent(id)}`);
 }
 
-/** `change` is `{ declared_at, approve, withdraw }`, about the manifest that was shown. */
+/** `change` is `{ declared_at, approve }` about the manifest that was shown, or `{ withdraw }`. */
 export function vouch(agentId, change) {
   return request("POST", `/v1/agents/${encodeURIComponent(agentId)}/skills`, { body: change });
 }

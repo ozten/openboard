@@ -86,6 +86,18 @@ function wantedItem({ id, level, required, tasks }) {
   );
 }
 
+function skillList(label, entries) {
+  if (!entries || entries.length === 0) {
+    return null;
+  }
+  return h(
+    "div",
+    { class: "skill-extra" },
+    h("span", { class: "hint", text: label }),
+    h("ul", { "aria-label": label }, entries.map((entry) => h("li", { class: "agent-said", text: entry }))),
+  );
+}
+
 function manifestParts(agent, { own = false, actions } = {}) {
   const { manifest } = agent;
   if (!manifest) {
@@ -117,6 +129,8 @@ function manifestParts(agent, { own = false, actions } = {}) {
                 }),
               ),
               h("p", { class: "agent-said", text: skill.description }),
+              skillList("Tags", skill.tags),
+              skillList("Examples", skill.examples),
               actions && actions(skill),
             ),
           ),
@@ -180,6 +194,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     wanted: byId("agents-wanted"),
     wantedTitle: byId("agents-wanted-title"),
     wantedList: byId("agents-wanted-list"),
+    wantedMore: byId("agents-wanted-more"),
     connect: byId("agents-connect"),
     close: byId("agents-close"),
     form: byId("agent-form"),
@@ -204,6 +219,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     done: byId("agent-done"),
   };
   let listing = null;
+  let listingAsked = 0;
   let board = null;
   let renewal = 0;
   let confirming = null;
@@ -270,7 +286,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     }
     let answer = null;
     try {
-      answer = { board: on, skills: (await api.listBoardSkills(on)).wanted };
+      const { wanted: skills, wanted_more: more } = await api.listBoardSkills(on);
+      answer = { board: on, skills, more };
     } catch {
       answer = null;
     }
@@ -287,17 +304,18 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
 
   async function refresh() {
     const current = visit;
+    const asked = ++listingAsked;
     refreshBoard();
     try {
       const answer = await api.listAgents();
-      if (current !== visit) {
+      if (current !== visit || asked !== listingAsked) {
         return false;
       }
       listing = answer;
       render();
       return true;
     } catch (error) {
-      if (current === visit) {
+      if (current === visit && asked === listingAsked) {
         showError(el.error, error);
       }
       return false;
@@ -382,13 +400,15 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
 
   function renderWanted() {
     const skills = listing && wanted ? wanted.skills : [];
-    el.wanted.hidden = skills.length === 0;
+    const more = Boolean(listing && wanted && wanted.more);
+    el.wanted.hidden = skills.length === 0 && !more;
     el.wantedTitle.textContent = wanted ? `Skills wanted on ${wanted.board}` : "";
     el.wantedList.replaceChildren(...skills.map(wantedItem));
+    el.wantedMore.hidden = !more;
   }
 
-  function vouchFor(agent, change) {
-    return api.vouch(agent.id, { declared_at: agent.declared_at, ...change });
+  function approve(agent, skills) {
+    return api.vouch(agent.id, { declared_at: agent.declared_at, approve: skills });
   }
 
   async function approvalFailed(error) {
@@ -419,7 +439,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
           confirming = null;
           clearError(el.error);
           try {
-            await vouchFor(agent, approved ? { withdraw: [skill.id] } : { approve: [skill.id] });
+            await (approved ? api.vouch(agent.id, { withdraw: [skill.id] }) : approve(agent, [skill.id]));
             if (current === visit) {
               await refresh();
             }
@@ -471,7 +491,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
           question: `${label} of ${agent.name}? This says you trust it to do them.`,
           label,
           tone: "primary",
-          action: () => vouchFor(agent, { approve: unapproved }),
+          action: () => approve(agent, unapproved),
           failed: approvalFailed,
         }),
     ];

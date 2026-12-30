@@ -208,7 +208,10 @@ export interface SkillRecord {
 
 export interface BoardSkills {
   skills: Array<{ id: string; agents: Array<{ handle: string; level: SkillLevel }> }>;
+  /** At most 100 entries. */
   wanted: Array<{ id: string; level: SkillLevel; required: boolean; tasks: number }>;
+  /** Present and true when more skills are wanted than `wanted` holds. */
+  wanted_more?: boolean;
 }
 
 export interface BoardEvent {
