@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -53,6 +54,7 @@ test("an http:// url is accepted only for this machine", async () => {
     "http://127.255.255.254:1",
     "http://[::1]:7878",
     "http://[0:0:0:0:0:0:0:1]",
+    " http://localhost:7878/ ",
     "https://board.example",
   ]) {
     assert.doesNotThrow(() => board({ url, fingerprint: undefined }), url);
@@ -108,6 +110,42 @@ test("a redirect is not followed", async () => {
   } finally {
     local.close();
     elsewhere.close();
+  }
+});
+
+test("a url given with spaces around it works", async () => {
+  const handle = board({ url: `  ${url}/  `, token: undefined, fingerprint: undefined });
+  assert.equal((await handle.me()).actor.handle, "local");
+});
+
+test("a local board is reached directly, whatever proxy the environment names", async () => {
+  let connections = 0;
+  const proxy = createTcpServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  try {
+    await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const at = `http://127.0.0.1:${proxy.address().port}`;
+    const script = `
+      import { board } from ${JSON.stringify(new URL("../src/index.js", import.meta.url).href)};
+      for (const url of process.argv.slice(1)) {
+        await board({ url }).post("proxy", "hello");
+      }
+      process.exit(0);
+    `;
+    const urls = [url, url.replace("127.0.0.1", "localhost")];
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script, ...urls], {
+      env: { PATH: process.env.PATH, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: at, http_proxy: at },
+      stdio: ["ignore", "ignore", "inherit"],
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    const code = await new Promise((resolve) => child.once("exit", resolve));
+    assert.equal(connections, 0);
+    assert.equal(code, 0);
+  } finally {
+    proxy.close();
   }
 });
 

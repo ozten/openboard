@@ -285,7 +285,7 @@ export interface BoardOptions {
   /**
    * Replaces the transport, certificate checks included. `fingerprint` is
    * then not checked, so a token that names a board is sent only when `url`
-   * is that board's.
+   * is that board's. It is passed `redirect: "manual"` and should honour it.
    */
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }

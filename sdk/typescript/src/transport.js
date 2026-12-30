@@ -1,4 +1,5 @@
-// How requests reach a board. A local board is plain HTTP on loopback. A
+// How requests reach a board. A local board is plain HTTP on loopback,
+// connected to directly, never through a proxy from the environment. A
 // network board is HTTPS over TLS 1.3, checked one of two ways, fixed by
 // whether a fingerprint was given and never by what the server presents:
 //
@@ -17,6 +18,8 @@ import net from "node:net";
 import tls from "node:tls";
 
 const PREFIX = "sha256:";
+// As `fetch` has it, and well above the longest long-poll.
+const IDLE_TIMEOUT_MS = 300_000;
 
 /** Parses `sha256:<64 hex>`. Returns the lowercase hex, or null. */
 export function parseFingerprint(text) {
@@ -34,7 +37,7 @@ export function parseFingerprint(text) {
  * certificate matches the pin, and an `http://` URL is refused. Without one,
  * an `https://` request goes over a TLS 1.3 connection verified against the
  * certificate authorities and the hostname, and an `http://` request goes
- * through the global `fetch`.
+ * over a direct TCP connection.
  *
  * `internal.ca` is for this package's tests only: it replaces Node's
  * certificate authorities with the given ones, so a test can trust its own
@@ -46,10 +49,7 @@ export function boardFetch(fingerprint, internal = {}) {
     const ca = internal.ca;
     return (url, init = {}) => {
       const target = new URL(url);
-      if (target.protocol === "https:") {
-        return tlsRequest(target, init, { ca });
-      }
-      return globalThis.fetch(url, init);
+      return directRequest(target, init, { ca });
     };
   }
   const pin = parseFingerprint(fingerprint);
@@ -61,7 +61,7 @@ export function boardFetch(fingerprint, internal = {}) {
     if (target.protocol !== "https:") {
       return Promise.reject(new TypeError("a pinned board is reached over https://"));
     }
-    return tlsRequest(target, init, { pin });
+    return directRequest(target, init, { pin });
   };
 }
 
@@ -80,12 +80,14 @@ function checkPin(socket, pin) {
 }
 
 /**
- * One request over a fresh TLS 1.3 connection, handed to `http.request` only
- * once the certificate has passed: `{ pin }` checks the pin, `{ ca }` (or
- * nothing) has Node verify the chain and the hostname.
+ * One request over a fresh connection, handed to `http.request` once it is
+ * ready. For `https://` that is after the certificate has passed: `{ pin }`
+ * checks the pin, `{ ca }` (or nothing) has Node verify the chain and the
+ * hostname.
  */
-function tlsRequest(url, init, { pin, ca }) {
-  const port = Number(url.port || 443);
+function directRequest(url, init, { pin, ca }) {
+  const secure = url.protocol === "https:";
+  const port = Number(url.port || (secure ? 443 : 80));
   const host = url.hostname.replace(/^\[|\]$/g, "");
   return new Promise((resolve, reject) => {
     const signal = init.signal;
@@ -101,6 +103,14 @@ function tlsRequest(url, init, { pin, ca }) {
           done(error, socket);
         }
       };
+      if (!secure) {
+        // Tries every address of `localhost`, ::1 and 127.0.0.1 alike.
+        const socket = net.connect({ host, port, autoSelectFamily: true });
+        socket.once("connect", () => finish(null, socket));
+        // With several addresses the error is an AggregateError without a message.
+        socket.once("error", (error) => finish(error.errors?.[0] ?? error));
+        return;
+      }
       const socket = tls.connect({
         host,
         port,
@@ -150,19 +160,30 @@ function tlsRequest(url, init, { pin, ca }) {
           for (const [name, value] of Object.entries(response.headers)) {
             flat[name] = Array.isArray(value) ? value.join(", ") : value;
           }
-          resolve(new Response(body.length ? body : null, { status: response.statusCode, headers: flat }));
+          try {
+            resolve(new Response(body.length ? body : null, { status: response.statusCode, headers: flat }));
+          } catch (error) {
+            reject(error);
+          }
         });
         response.on("error", reject);
       },
     );
-    const onAbort = () => request.destroy(signal.reason ?? new DOMException("aborted", "AbortError"));
+    const onAbort = () => {
+      const reason = signal.reason ?? new DOMException("aborted", "AbortError");
+      // Rejected here: before the connection is up, or while the body is
+      // arriving, the request reports something else or nothing yet.
+      reject(reason);
+      request.destroy(reason);
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
     request.on("close", () => signal?.removeEventListener("abort", onAbort));
     request.on("error", reject);
-    if (init.body != null) {
-      request.write(init.body);
+    if (!secure) {
+      request.setTimeout(IDLE_TIMEOUT_MS, () => request.destroy(new Error("the board did not answer in time")));
     }
-    request.end();
+    // Given to `end`, the body is sent with its length, not chunked.
+    request.end(init.body ?? undefined);
   });
 }
 

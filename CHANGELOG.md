@@ -109,6 +109,8 @@ the machines that use it.
   in 127.0.0.0/8, or `[::1]`, and refuse any other with `usage`. The SDK also
   throws `usage` for a `url` that does not parse.
 - The SDK does not follow redirects, like `openboard`.
+- The SDK connects to a local board directly, without a proxy from the
+  environment.
 - **A token goes only to the board it names.** `openboard` and the
   TypeScript SDK refuse, before connecting, to send a `BOARD_TOKEN` (or the
   SDK's `token`) that names one board to a `BOARD_URL` with another origin,
@@ -154,7 +156,9 @@ the machines that use it.
 - An `http://` `BOARD_URL`, `--url` or SDK `url` must name this machine. For a
   network board, set its `https://` URL or run `openboard join <invite>`. For a
   forwarded port, set `http://127.0.0.1:<port>`. A proxy or forward reached
-  under another host name over `http://` no longer works.
+  under another host name or address over `http://` no longer works. A
+  forwarded network board needs `https://127.0.0.1:<port>` and its
+  fingerprint.
 - Tokens made by earlier versions name no board and work until they expire or
   are revoked.
 - Changing a board's URL (`--public-url`, or the address and port it is built

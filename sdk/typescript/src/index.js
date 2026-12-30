@@ -179,7 +179,7 @@ function sleep(ms, signal) {
  * - `fetch`, to replace the transport entirely
  */
 export function board(options = {}) {
-  const url = (options.url ?? env("BOARD_URL") ?? DEFAULT_URL).replace(/\/+$/, "");
+  const url = (options.url ?? env("BOARD_URL") ?? DEFAULT_URL).trim().replace(/\/+$/, "");
   const fingerprint = options.fingerprint ?? env("BOARD_FINGERPRINT");
   const scheme = /^(https?):\/\//i.exec(url)?.[1].toLowerCase();
   if (!scheme) {
