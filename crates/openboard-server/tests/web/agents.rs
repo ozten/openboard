@@ -611,7 +611,6 @@ async fn one_agent_has_a_token_for_each_machine() {
 
     let laptop = board.connected_on(&ada, "laptop").await;
     let server = board.connected_on(&ada, "build server").await;
-    // What an agent mints is the same agent, on the same machine.
     let child: TokenMinted = board
         .mint_with(&laptop.token, worker())
         .await
@@ -636,7 +635,6 @@ async fn one_agent_has_a_token_for_each_machine() {
         assert_eq!(me.actor.handle, "ada@example.com/worker");
     }
 
-    // One machine ends without the other, and with what it minted.
     assert_eq!(
         board.revoke_agent(&ada, &laptop).await.status(),
         StatusCode::OK
@@ -667,7 +665,6 @@ async fn revoking_an_agent_ends_every_machine_and_frees_its_name() {
     };
     let id = laptop.info.credential.agent_id.clone().unwrap();
 
-    // Neither another person nor the agent itself can.
     error_of(
         board.revoke_whole(&bob, &id).await,
         StatusCode::NOT_FOUND,
@@ -746,7 +743,6 @@ async fn an_agent_with_no_live_token_is_still_listed() {
         )
         .await;
     }
-    // An enrolled agent's tokens are its own, not a person's agents.
     let response = board
         .http
         .get(board.at(AGENTS_PATH))
@@ -773,7 +769,6 @@ async fn upgrading_records_the_agents_that_have_tokens() {
     assert_eq!(leads.info.credential.agent_id, None);
 
     let dir = board.stop().await;
-    // Back to schema 8, before agents had records.
     rusqlite::Connection::open(super::data_dir_of(&dir).join(DB_FILE_NAME))
         .unwrap()
         .execute_batch(
@@ -784,7 +779,6 @@ async fn upgrading_records_the_agents_that_have_tokens() {
              PRAGMA user_version = 8;",
         )
         .unwrap();
-    // The operator's offline commands read it as it is.
     assert!(!operator::list_credentials(&super::data_dir_of(&dir))
         .unwrap()
         .is_empty());
@@ -812,7 +806,6 @@ async fn a_live_token_with_no_agent_is_listed_apart() {
     board.allow("build/", ADA, "read,post");
     let legacy = board.connected(&ada, "build/=read,post").await;
     let id = &legacy.info.credential.id;
-    // The shape of a token minted before a person's token named an agent.
     board.sql(&format!(
         "UPDATE credentials SET profile = NULL, agent_id = NULL WHERE id = '{id}'"
     ));

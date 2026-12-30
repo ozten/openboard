@@ -227,7 +227,6 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                     machine: args.machine.clone(),
                 })
                 .await?;
-            // A board older than API level 6 ignores the label.
             if args.machine.is_some() && minted.info.credential.machine.is_none() {
                 eprintln!(
                     "openboard: the board is too old to keep a machine label, so this token has \
