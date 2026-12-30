@@ -46,7 +46,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -83,6 +83,36 @@ ALTER TABLE credentials ADD COLUMN session_id TEXT REFERENCES credentials(id);
 CREATE INDEX credentials_by_session ON credentials(session_id) WHERE session_id IS NOT NULL;
 ALTER TABLE invites ADD COLUMN session_id TEXT REFERENCES credentials(id);
 CREATE INDEX invites_by_session ON invites(session_id) WHERE session_id IS NOT NULL;
+";
+
+/// From `user_version` 8 to 9: a record for each person's agent, and the
+/// machine a token is for.
+///
+/// Every named token a person holds becomes a credential of the agent with
+/// that name. An agent whose tokens were all revoked is recorded as revoked.
+/// A revoked agent keeps its record, and its name can be used again.
+const MIGRATE_V8_TO_V9: &str = "
+CREATE TABLE agents (
+    id         TEXT NOT NULL PRIMARY KEY,
+    owner_id   TEXT NOT NULL REFERENCES principals(id),
+    name       TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    revoked_ms INTEGER
+);
+CREATE UNIQUE INDEX agents_by_name ON agents(owner_id, name) WHERE revoked_ms IS NULL;
+ALTER TABLE credentials ADD COLUMN agent_id TEXT REFERENCES agents(id);
+ALTER TABLE credentials ADD COLUMN machine TEXT;
+INSERT INTO agents (id, owner_id, name, created_ms, revoked_ms)
+    SELECT 'agt_' || lower(hex(randomblob(8))), c.principal_id, c.profile, min(c.created_ms),
+           CASE WHEN count(*) = count(c.revoked_ms) THEN max(c.revoked_ms) END
+      FROM credentials c JOIN principals p ON p.id = c.principal_id
+     WHERE p.kind = 'person' AND c.parent_id IS NOT NULL AND c.profile IS NOT NULL
+     GROUP BY c.principal_id, c.profile;
+UPDATE credentials SET agent_id =
+    (SELECT a.id FROM agents a
+      WHERE a.owner_id = credentials.principal_id AND a.name = credentials.profile)
+ WHERE parent_id IS NOT NULL AND profile IS NOT NULL;
+CREATE INDEX credentials_by_agent ON credentials(agent_id) WHERE agent_id IS NOT NULL;
 ";
 
 /// A sign-in took the place of an earlier session in the same browser. The
@@ -587,6 +617,16 @@ pub(crate) struct Store {
     _lock: File,
 }
 
+/// What [`Store::agents`] found.
+pub(crate) struct AgentListing {
+    pub agents: Vec<identity::AgentRow>,
+    /// Every live derived token of the person, with its board and scope.
+    pub tokens: Vec<(Credential, String, String)>,
+    pub max_ttl_secs: u64,
+    pub url: String,
+    pub fingerprint: Option<String>,
+}
+
 impl Store {
     /// Opens the database in `data_dir` for a server, creating the
     /// directory and the schema when they do not exist.
@@ -669,7 +709,7 @@ impl Store {
             }
             // Milestones M4 and M5 (v0.4.0).
             5 => tx.execute_batch(presence::MIGRATE_V5_TO_V6)?,
-            6 | 7 | SCHEMA_VERSION => {}
+            6..=SCHEMA_VERSION => {}
             other => return Err(StoreError::Other(unsupported_schema(&tx, other))),
         }
         if version < 7 {
@@ -677,6 +717,9 @@ impl Store {
         }
         if version < 8 {
             tx.execute_batch(MIGRATE_V7_TO_V8)?;
+        }
+        if version < 9 {
+            tx.execute_batch(MIGRATE_V8_TO_V9)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1135,6 +1178,36 @@ impl Store {
     /// What the operator decided about people's agents and CLI logins.
     pub(crate) fn people_settings(&self) -> Result<identity::PeopleSettings> {
         Ok(identity::people_settings(&self.conn())?)
+    }
+
+    /// The agents of the person `caller` signed in as, and what connecting
+    /// another one takes.
+    pub(crate) fn agents(&self, caller: &Credential) -> Result<AgentListing> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Ok(AgentListing {
+            agents: identity::agents(&tx, &caller.principal_id)?,
+            tokens: identity::derived_tokens(&tx, caller, now_ms())?,
+            max_ttl_secs: identity::people_settings(&tx)?.agent_max_ttl_secs,
+            url: identity::meta_get(&tx, identity::META_URL)?
+                .ok_or_else(|| StoreError::Other("the network board has no recorded URL".into()))?,
+            fingerprint: identity::meta_get(&tx, identity::META_FINGERPRINT)?,
+        })
+    }
+
+    /// Revokes an agent of the person `caller` signed in as, with every
+    /// token it has. False when the person has no such agent.
+    pub(crate) fn revoke_agent(
+        &self,
+        caller: &Credential,
+        id: &str,
+        client: Option<IpAddr>,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revoked = identity::revoke_agent(&tx, caller, id, client, now_ms())?;
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// The live derived tokens `caller` may revoke, with board and scope.

@@ -215,6 +215,13 @@ pub struct CredentialInfo {
     /// The profile a derived token is bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The person's agent this token is a credential of; see
+    /// [`crate::tokens::Agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The label of the machine the token is for, such as `laptop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Response of `GET /v1/whoami`.

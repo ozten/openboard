@@ -159,8 +159,16 @@ impl Net {
     }
 
     async fn start_as(network: bool, tweak: impl FnOnce(&mut Config)) -> Self {
+        Self::start_on(TempDir::new().unwrap(), network, tweak).await
+    }
+
+    /// A network board on a data directory that may hold one already.
+    async fn start_in(dir: TempDir) -> Self {
+        Self::start_on(dir, true, |config| config.open = false).await
+    }
+
+    async fn start_on(dir: TempDir, network: bool, tweak: impl FnOnce(&mut Config)) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let dir = TempDir::new().unwrap();
         let mut config = Config::new(data_dir_of(&dir));
         config.port = 0;
         config.network = network;

@@ -202,6 +202,9 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
         if let Some(profile) = &credential.profile {
             line.push_str(&format!("  as {}", render::safe(profile)));
         }
+        if let Some(machine) = &credential.machine {
+            line.push_str(&format!("  on {}", render::safe(machine)));
+        }
         line
     }
 
@@ -221,8 +224,16 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                     can: args.can.clone(),
                     ttl_secs: args.ttl.map(|ttl| ttl.as_secs().max(1)),
                     profile: ctx.global.profile.clone().filter(|p| !p.is_empty()),
+                    machine: args.machine.clone(),
                 })
                 .await?;
+            // A board older than API level 6 ignores the label.
+            if args.machine.is_some() && minted.info.credential.machine.is_none() {
+                eprintln!(
+                    "openboard: the board is too old to keep a machine label, so this token has \
+                     none"
+                );
+            }
             #[derive(serde::Serialize)]
             struct Out<'a> {
                 #[serde(flatten)]

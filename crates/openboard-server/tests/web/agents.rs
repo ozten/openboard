@@ -1,7 +1,9 @@
 use super::{error_of, Browser, Net, MESSAGES};
 use openboard_api::auth::WhoAmI;
 use openboard_api::tasks::ClaimReadyResponse;
-use openboard_api::tokens::{token_path, TokenList, TokenMinted, TOKENS_PATH};
+use openboard_api::tokens::{
+    agent_path, token_path, AgentList, TokenList, TokenMinted, AGENTS_PATH, TOKENS_PATH,
+};
 use openboard_api::{codes, ActorKind, Message, PostMessageResponse, Thread, PROFILE_HEADER};
 use openboard_server::{operator, DB_FILE_NAME};
 use reqwest::{Method, Response, StatusCode};
@@ -557,4 +559,248 @@ async fn an_operator_can_limit_cli_logins_to_managing_agents() {
     board
         .post_as(&ada, json!({ "channel": CHANNEL, "text": "from ada" }))
         .await;
+}
+
+impl Net {
+    async fn agents(&self, browser: &Browser) -> AgentList {
+        let response = self
+            .browser(Method::GET, AGENTS_PATH, browser)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+
+    async fn connected_on(&self, browser: &Browser, machine: &str) -> TokenMinted {
+        let mut request = worker();
+        request["machine"] = json!(machine);
+        let response = self.connect(browser, request).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json().await.unwrap()
+    }
+
+    async fn revoke_whole(&self, browser: &Browser, id: &str) -> Response {
+        self.browser(Method::DELETE, &agent_path(id), browser)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+fn machines(list: &AgentList, at: usize) -> Vec<Option<&str>> {
+    list.agents[at]
+        .tokens
+        .iter()
+        .map(|token| token.credential.machine.as_deref())
+        .collect()
+}
+
+#[tokio::test]
+async fn one_agent_has_a_token_for_each_machine() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    let bob = board.sign_in(BOB).await;
+    board.allow("build/", ADA, "read,post");
+    board.allow("build/", BOB, "read,post");
+    let empty = board.agents(&ada).await;
+    assert!(empty.agents.is_empty());
+    assert_eq!(empty.max_ttl_secs, 30 * 86_400);
+    assert!(empty.url.starts_with("https://"), "{}", empty.url);
+    assert!(empty.fingerprint.is_some());
+
+    let laptop = board.connected_on(&ada, "laptop").await;
+    let server = board.connected_on(&ada, "build server").await;
+    // What an agent mints is the same agent, on the same machine.
+    let child: TokenMinted = board
+        .mint_with(&laptop.token, worker())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(child.info.credential.machine.as_deref(), Some("laptop"));
+    board.connected_on(&bob, "laptop").await;
+
+    let list = board.agents(&ada).await;
+    assert_eq!(list.agents.len(), 1);
+    let agent = &list.agents[0];
+    assert_eq!(agent.name, "worker");
+    assert_eq!(agent.handle, "ada@example.com/worker");
+    assert_eq!(
+        machines(&list, 0),
+        [Some("laptop"), Some("build server"), Some("laptop")]
+    );
+    for token in [&laptop, &server, &child] {
+        assert_eq!(token.info.credential.agent_id.as_ref(), Some(&agent.id));
+        let me: WhoAmI = board.whoami_with_token(token).await.json().await.unwrap();
+        assert_eq!(me.actor.handle, "ada@example.com/worker");
+    }
+
+    // One machine ends without the other, and with what it minted.
+    assert_eq!(
+        board.revoke_agent(&ada, &laptop).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        board.token_status(&child.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(board.token_status(&server.token).await, StatusCode::OK);
+    assert_eq!(
+        machines(&board.agents(&ada).await, 0),
+        [Some("build server")]
+    );
+}
+
+#[tokio::test]
+async fn revoking_an_agent_ends_every_machine_and_frees_its_name() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    let bob = board.sign_in(BOB).await;
+    board.allow("build/", ADA, "read,post");
+    let laptop = board.connected_on(&ada, "laptop").await;
+    let server = board.connected_on(&ada, "server").await;
+    let other: TokenMinted = {
+        let mut request = worker();
+        request["profile"] = json!("helper");
+        board.connect(&ada, request).await.json().await.unwrap()
+    };
+    let id = laptop.info.credential.agent_id.clone().unwrap();
+
+    // Neither another person nor the agent itself can.
+    error_of(
+        board.revoke_whole(&bob, &id).await,
+        StatusCode::NOT_FOUND,
+        codes::NOT_FOUND,
+    )
+    .await;
+    for (method, path) in [
+        (Method::GET, AGENTS_PATH.to_owned()),
+        (Method::DELETE, agent_path(&id)),
+    ] {
+        let response = board
+            .http
+            .request(method, board.at(&path))
+            .bearer_auth(&laptop.token)
+            .send()
+            .await
+            .unwrap();
+        error_of(response, StatusCode::FORBIDDEN, codes::DERIVED_TOKEN).await;
+    }
+    let without_csrf = board
+        .cookie_only(Method::DELETE, &agent_path(&id), &ada)
+        .send()
+        .await
+        .unwrap();
+    error_of(without_csrf, StatusCode::FORBIDDEN, codes::CSRF_FAILED).await;
+    assert_eq!(board.token_status(&laptop.token).await, StatusCode::OK);
+
+    assert_eq!(
+        board.revoke_whole(&ada, &id).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    for token in [&laptop, &server] {
+        assert_eq!(
+            board.token_status(&token.token).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(board.token_status(&other.token).await, StatusCode::OK);
+    error_of(
+        board.revoke_whole(&ada, &id).await,
+        StatusCode::NOT_FOUND,
+        codes::NOT_FOUND,
+    )
+    .await;
+    let list = board.agents(&ada).await;
+    assert_eq!(list.agents.len(), 1);
+    assert_eq!(list.agents[0].name, "helper");
+
+    let again = board.connected_on(&ada, "laptop").await;
+    assert_ne!(again.info.credential.agent_id.as_ref(), Some(&id));
+
+    operator::revoke_principal(&board.data_dir(), ADA).unwrap();
+    board.person(ADA);
+    let ada = board.sign_in(ADA).await;
+    assert!(board.agents(&ada).await.agents.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_with_no_live_token_is_still_listed() {
+    let (board, lead) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("build/", ADA, "read,post");
+    let token = board.connected_on(&ada, "laptop").await;
+    board.revoke_agent(&ada, &token).await;
+    let list = board.agents(&ada).await;
+    assert_eq!(list.agents.len(), 1);
+    assert!(list.agents[0].tokens.is_empty());
+
+    for bad in ["", " laptop", "two\nlines", &"x".repeat(65)] {
+        let mut request = worker();
+        request["machine"] = json!(bad);
+        error_of(
+            board.connect(&ada, request).await,
+            StatusCode::BAD_REQUEST,
+            codes::INVALID_REQUEST,
+        )
+        .await;
+    }
+    // An enrolled agent's tokens are its own, not a person's agents.
+    let response = board
+        .http
+        .get(board.at(AGENTS_PATH))
+        .bearer_auth(&lead)
+        .send()
+        .await
+        .unwrap();
+    error_of(response, StatusCode::BAD_REQUEST, codes::INVALID_REQUEST).await;
+}
+
+#[tokio::test]
+async fn upgrading_records_the_agents_that_have_tokens() {
+    let (board, lead) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("build/", ADA, "read,post");
+    let kept = board.connected(&ada, "build/=read,post").await;
+    let gone = board.connected(&ada, "build/=read").await;
+    board.revoke_agent(&ada, &gone).await;
+    let mut request = worker();
+    request["profile"] = json!("retired");
+    let retired: TokenMinted = board.connect(&ada, request).await.json().await.unwrap();
+    board.revoke_agent(&ada, &retired).await;
+    let leads: TokenMinted = board.mint_with(&lead, worker()).await.json().await.unwrap();
+    assert_eq!(leads.info.credential.agent_id, None);
+
+    let dir = board.stop().await;
+    // Back to schema 8, before agents had records.
+    rusqlite::Connection::open(super::data_dir_of(&dir).join(DB_FILE_NAME))
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX credentials_by_agent;
+             ALTER TABLE credentials DROP COLUMN agent_id;
+             ALTER TABLE credentials DROP COLUMN machine;
+             DROP TABLE agents;
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    // The operator's offline commands read it as it is.
+    assert!(!operator::list_credentials(&super::data_dir_of(&dir))
+        .unwrap()
+        .is_empty());
+    let board = Net::start_in(dir).await;
+    let ada = board.sign_in(ADA).await;
+    let list = board.agents(&ada).await;
+    assert_eq!(list.agents.len(), 1, "{list:?}");
+    assert_eq!(list.agents[0].name, "worker");
+    assert_eq!(list.agents[0].tokens.len(), 1);
+    assert_eq!(
+        list.agents[0].tokens[0].credential.id,
+        kept.info.credential.id
+    );
+    let more = board.connected_on(&ada, "laptop").await;
+    assert_eq!(
+        more.info.credential.agent_id.as_ref(),
+        Some(&list.agents[0].id)
+    );
 }

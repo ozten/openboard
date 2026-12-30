@@ -380,6 +380,10 @@ pub(crate) struct Credential {
     pub parent_id: Option<String>,
     /// The profile a derived token is bound to.
     pub profile: Option<String>,
+    /// The person's agent this is a token of.
+    pub agent_id: Option<String>,
+    /// The label of the machine it is for.
+    pub machine: Option<String>,
     /// The scopes of this credential and every credential above it, as
     /// (board, `pattern=verbs` entries separated by spaces). Filled in by
     /// [`authenticate`]; empty from the other lookups.
@@ -411,6 +415,8 @@ impl Credential {
             last_used_at: self.last_used_ms.map(rfc3339_from_ms),
             parent: self.parent_id.clone(),
             profile: self.profile.clone(),
+            agent_id: self.agent_id.clone(),
+            machine: self.machine.clone(),
         }
     }
 
@@ -436,26 +442,38 @@ pub(crate) fn find_credential_by_hash(
 
 const CREDENTIAL_COLUMNS: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                   c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
-                                  c.profile";
+                                  c.profile, c.agent_id, c.machine";
 
-/// The same columns from a database older than schema 5, which the offline
-/// operator tools read without migrating: no credential is derived there.
+/// The same columns from a database older than schema 9, which the offline
+/// operator tools read without migrating: it has no agent records.
+const CREDENTIAL_COLUMNS_V8: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
+                                     c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
+                                     c.profile, NULL, NULL";
+
+/// The same from a database older than schema 5: no credential is derived
+/// there.
 const CREDENTIAL_COLUMNS_V4: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
-                                     c.expires_ms, c.revoked_ms, c.last_used_ms, NULL, NULL";
+                                     c.expires_ms, c.revoked_ms, c.last_used_ms, NULL, NULL, \
+                                     NULL, NULL";
 
 /// The credential columns this database has.
 fn credential_columns(conn: &Connection) -> rusqlite::Result<&'static str> {
-    let derived: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('credentials') WHERE name = 'parent_id')",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(if derived {
+    let has = |column: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('credentials') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )
+    };
+    Ok(if has("agent_id")? {
         CREDENTIAL_COLUMNS
+    } else if has("parent_id")? {
+        CREDENTIAL_COLUMNS_V8
     } else {
         CREDENTIAL_COLUMNS_V4
     })
 }
+
 const CREDENTIAL_FROM: &str = "credentials c JOIN principals p ON p.id = c.principal_id";
 
 fn credential_from_row(row: &Row<'_>) -> rusqlite::Result<Credential> {
@@ -470,6 +488,8 @@ fn credential_from_row(row: &Row<'_>) -> rusqlite::Result<Credential> {
         last_used_ms: row.get(7)?,
         parent_id: row.get(8)?,
         profile: row.get(9)?,
+        agent_id: row.get(10)?,
+        machine: row.get(11)?,
         scopes: Vec::new(),
     })
 }
@@ -670,8 +690,8 @@ pub(crate) fn derived_tokens(
             |row| {
                 Ok((
                     credential_from_row(row)?,
-                    row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(13)?.unwrap_or_default(),
                 ))
             },
         )?
@@ -693,6 +713,101 @@ pub(crate) struct Derivation<'a> {
     pub scope: &'a [String],
     pub ttl_ms: i64,
     pub profile: Option<&'a str>,
+    /// The label of the machine it is for. The parent's when `None`.
+    pub machine: Option<&'a str>,
+}
+
+/// One row of `agents`.
+pub(crate) struct AgentRow {
+    pub id: String,
+    pub name: String,
+    pub created_ms: i64,
+}
+
+/// The agents of the person `owner_id` that are not revoked, by name.
+pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<AgentRow>> {
+    conn.prepare(
+        "SELECT id, name, created_ms FROM agents
+          WHERE owner_id = ?1 AND revoked_ms IS NULL ORDER BY lower(name), name",
+    )?
+    .query_map([owner_id], |row| {
+        Ok(AgentRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            created_ms: row.get(2)?,
+        })
+    })?
+    .collect()
+}
+
+/// The ID of the person's agent called `name`, recorded now if the person
+/// has none.
+fn ensure_agent(
+    conn: &Connection,
+    owner_id: &str,
+    name: &str,
+    now_ms: i64,
+) -> Result<String, String> {
+    let sql = |error: rusqlite::Error| error.to_string();
+    let known = conn
+        .query_row(
+            "SELECT id FROM agents WHERE owner_id = ?1 AND name = ?2 AND revoked_ms IS NULL",
+            [owner_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some(id) = known {
+        return Ok(id);
+    }
+    let id = format!("agt_{}", random_hex(8)?);
+    conn.execute(
+        "INSERT INTO agents (id, owner_id, name, created_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![id, owner_id, name, now_ms],
+    )
+    .map_err(sql)?;
+    Ok(id)
+}
+
+/// Revokes one agent of `caller`'s principal and every live token it has,
+/// each logged. False when there is no such agent. The caller runs this
+/// inside a write transaction.
+pub(crate) fn revoke_agent(
+    conn: &Connection,
+    caller: &Credential,
+    agent_id: &str,
+    client: Option<IpAddr>,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE agents SET revoked_ms = ?1
+          WHERE id = ?2 AND owner_id = ?3 AND revoked_ms IS NULL",
+        params![now_ms, agent_id, caller.principal_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let tokens: Vec<String> = conn
+        .prepare(
+            "UPDATE credentials SET revoked_ms = ?1
+              WHERE agent_id = ?2 AND revoked_ms IS NULL RETURNING id",
+        )?
+        .query_map(params![now_ms, agent_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let detail = format!("by {}, with its agent {agent_id}", caller.id);
+    for id in &tokens {
+        log(
+            conn,
+            &LogEntry {
+                kind: log_kinds::CREDENTIAL_REVOKED,
+                principal: Some(&caller.handle),
+                credential_id: Some(id),
+                client,
+                detail: Some(&detail),
+            },
+        )?;
+    }
+    Ok(true)
 }
 
 /// Mints a token derived from `parent` (A9): the same principal, its own
@@ -722,11 +837,17 @@ pub(crate) fn derive(
     // Always a bearer token, even from a person's browser session: it is
     // for handing to an agent.
     let token = format!("{TOKEN_PREFIX}{}", random_hex(SECRET_BYTES)?);
+    let profile = derivation.profile.or(parent.profile.as_deref());
+    // What an agent mints is a token of the same agent.
+    let agent_id = match profile {
+        Some(name) if owned => Some(ensure_agent(conn, &parent.principal_id, name, now_ms)?),
+        _ => parent.agent_id.clone(),
+    };
     let credential_id = format!("crd_{}", random_hex(8)?);
     conn.execute(
         "INSERT INTO credentials (id, principal_id, token_hash, created_ms, expires_ms,
-                                  parent_id, board, scope, profile, owned)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                  parent_id, board, scope, profile, owned, agent_id, machine)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             credential_id,
             parent.principal_id,
@@ -736,8 +857,10 @@ pub(crate) fn derive(
             parent.id,
             derivation.board,
             derivation.scope.join(" "),
-            derivation.profile.or(parent.profile.as_deref()),
+            profile,
             owned,
+            agent_id,
+            derivation.machine.or(parent.machine.as_deref()),
         ],
     )
     .map_err(sql)?;
@@ -1156,6 +1279,16 @@ pub(crate) fn revoke_principal(
                 [&principal_id],
             )?;
         }
+    }
+    if conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'agents')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute(
+            "UPDATE agents SET revoked_ms = ?1 WHERE owner_id = ?2 AND revoked_ms IS NULL",
+            params![now_ms, principal_id],
+        )?;
     }
     for id in &credentials {
         log(
