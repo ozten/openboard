@@ -95,12 +95,20 @@ Invite the person and set their grants as usual:
 openboard invite ada@example.com --data-dir ./board-data
 ```
 
-They do not have to open the link. While the invite is pending, they can open the board and select **Sign in with Okta**. The board matches the email address that Okta has verified to the invited address, and records their Okta account. From then on it recognises the account, not the address, so an address that Okta gives to someone else does not carry over board access.
+They do not have to open the link. While the invite is pending, they can open the board and select **Sign in with Okta**. The board matches the email address that Okta has verified to the invited address, and records their Okta account. From then on it recognises the account, not the address, so an address that Okta gives to someone else does not carry over board access. For the first sign-in, though, you trust Okta to say whose address it is.
 
 If their address in Okta is not the one you invited, link the two before the first sign-in:
 
 ```sh
 openboard admin signin link ada@example.com okta ada.lovelace@corp.example --data-dir ./board-data
+```
+
+Someone who is already linked at another provider, such as GitHub, also needs this command before they can sign in with Okta, even when the address is the same. An address alone links only a person who has no account linked anywhere.
+
+If a person gets a new account in Okta, unlink the old one. That ends the sessions they signed in to through Okta. The next sign-in is treated as a first one, so they need a pending invite or an active session. If the wrong account was linked, run `openboard admin signin link` with the right one straight after this:
+
+```sh
+openboard admin signin unlink ada@example.com okta --data-dir ./board-data
 ```
 
 ## When someone leaves
@@ -111,25 +119,25 @@ The board is not told when someone is removed from Okta. They cannot sign in aga
 openboard admin revoke ada@example.com --data-dir ./board-data
 ```
 
-A new invite lets them back in with a sign-in link. It does not turn their Okta account on again.
+A new invite lets them back in with a sign-in link. It does not turn an Okta account on again that was linked before. A link that was still waiting for its first sign-in stays, and works with a new invite. To drop it, use `openboard admin signin unlink`.
 
 ## Change or remove the provider
 
 - `openboard admin signin list` shows each provider, its session lifetime, and how many people are linked.
 - `openboard admin signin set okta --session-ttl 8h` changes the lifetime of later sign-ins.
 - To replace the helper's key, create a new one, run `openboard admin signin set okta --public-key okta-signin.pub`, and restart the helper with it.
-- `openboard admin signin remove okta` ends the browser sessions signed in through Okta and the CLI logins made from them. Agents go on. Linked accounts stay recorded, so adding Okta again restores them, but not for people you revoked.
+- `openboard admin signin remove okta` ends the browser sessions signed in through Okta and the CLI logins made from them. Agents go on. Linked accounts and waiting links stay recorded, so adding Okta again restores them, but not for people you revoked. To drop one of them after the removal, give `openboard admin signin unlink` the issuer in place of the name.
 
-If the helper's private key leaks, remove the provider first and add it again with a new key. Then look in `openboard admin security-log` for `signin.person.linked` and `web.login.succeeded` entries you do not expect, and revoke those people.
+If the helper's private key leaks, remove the provider first and add it again with a new key. Then look in `openboard admin security-log` for `signin.person.linked` and `web.login.succeeded` entries you do not expect. Unlink those people with `openboard admin signin unlink`, check their agents and messages, and invite them again if they have no session.
 
 ## If it does not work
 
 | What you see | What to check |
 | --- | --- |
-| No button on the sign-in page | Open the board at its `--public-url`, not at another address. Check `openboard admin signin list`. |
+| No button on the sign-in page | Start the board with `--public-url` and open it at that address, not at another one. Check `openboard admin signin list`. |
 | "Could not complete company sign-in." | The helper prints the step that failed. `discovery`: the issuer differs from the one Okta reports, or the helper cannot reach Okta. `token exchange`: the client ID, the secret or the callback URL. |
 | "Your company sign-in did not confirm an email address." | The person's email address is not verified in Okta. |
-| "The board did not accept this sign-in." | The person has no pending invite or active session, their address differs, or they were revoked. Otherwise the name, issuer, board URL or public key differs between the helper and the board, or their clocks do. `openboard admin security-log` shows the attempt. |
+| "The board did not accept this sign-in." | The person has no pending invite or active session, their address differs, they were revoked, or they are already linked at another provider and need `openboard admin signin link`. Otherwise the name, issuer, board URL or public key differs between the helper and the board, or their clocks do. `openboard admin security-log` shows the attempt. |
 
 ## Other providers
 

@@ -641,6 +641,8 @@ pub(crate) struct Endpoint<'a> {
     /// The pin of a self-signed certificate. `None` when the certificate
     /// was supplied.
     pub fingerprint: Option<&'a str>,
+    /// Whether the URL was given at start rather than derived.
+    pub url_configured: bool,
 }
 
 pub(crate) struct Store {
@@ -899,6 +901,11 @@ impl Store {
         }
         if let Some(endpoint) = endpoint {
             identity::meta_set(&tx, identity::META_URL, endpoint.url)?;
+            identity::meta_set(
+                &tx,
+                identity::META_URL_CONFIGURED,
+                if endpoint.url_configured { "1" } else { "0" },
+            )?;
             match endpoint.fingerprint {
                 Some(fingerprint) => {
                     identity::meta_set(&tx, identity::META_FINGERPRINT, fingerprint)?;
@@ -1026,7 +1033,9 @@ impl Store {
         .map_err(StoreError::Other)?;
         // Signing out of the session ends the code and the login made from it.
         tx.execute(
-            "UPDATE invites SET session_id = ?1 WHERE id = ?2",
+            "UPDATE invites SET session_id = ?1,
+                    signin_issuer = (SELECT signin_issuer FROM credentials WHERE id = ?1)
+              WHERE id = ?2",
             params![session.id, invite.row.id],
         )?;
         tx.commit()?;

@@ -785,6 +785,7 @@ async fn upgrading_records_the_agents_that_have_tokens() {
              DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
+             ALTER TABLE invites DROP COLUMN signin_issuer;
              PRAGMA user_version = 8;",
         )
         .unwrap();

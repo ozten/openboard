@@ -434,6 +434,7 @@ fn data_dir_of(command: &AdminCommand) -> PathBuf {
             SigninCommand::Set(args) => args.data.data_dir.clone(),
             SigninCommand::List(args) => args.data_dir.clone(),
             SigninCommand::Link(args) => args.data.data_dir.clone(),
+            SigninCommand::Unlink(args) => args.data.data_dir.clone(),
             SigninCommand::Remove(args) => args.data.data_dir.clone(),
         },
     }
@@ -839,6 +840,13 @@ fn session_ttl(secs: u64) -> String {
     cli::format_duration(Duration::from_secs(secs))
 }
 
+fn session_count(count: usize) -> String {
+    match count {
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    }
+}
+
 async fn signin(json_output: bool, dir: &Path, command: &SigninCommand) -> Result<(), Failure> {
     let print = |document: serde_json::Value, human: String| {
         write_stdout(&if json_output {
@@ -947,14 +955,30 @@ async fn signin(json_output: bool, dir: &Path, command: &SigninCommand) -> Resul
                 ),
             )
         }
+        SigninCommand::Unlink(args) => {
+            let (person, provider) = (args.person.clone(), args.provider.clone());
+            let unlinked = operate(dir, move |dir| {
+                operator::unlink_signin(dir, &person, &provider)
+            })
+            .await?;
+            let ended = session_count(unlinked.sessions.len());
+            print(
+                json!({
+                    "person": unlinked.person,
+                    "provider": unlinked.provider,
+                    "sessions": unlinked.sessions,
+                }),
+                format!(
+                    "unlinked {} from {} and ended {ended}",
+                    unlinked.person, unlinked.provider
+                ),
+            )
+        }
         SigninCommand::Remove(args) => {
             let name = args.name.clone();
             let removed =
                 operate(dir, move |dir| operator::remove_signin_provider(dir, &name)).await?;
-            let ended = match removed.sessions.len() {
-                1 => "1 session".to_owned(),
-                n => format!("{n} sessions"),
-            };
+            let ended = session_count(removed.sessions.len());
             print(
                 json!({ "name": removed.name, "sessions": removed.sessions }),
                 format!(

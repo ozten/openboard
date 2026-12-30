@@ -26,6 +26,14 @@ use tempfile::TempDir;
 // A running network board
 // ---------------------------------------------------------------------------
 
+const PUBLIC_URL: &str = "https://board.example";
+
+/// A valid helper public key: the generator of P-384, uncompressed.
+const P384_GENERATOR: &str = concat!(
+    "BKqHyiK-iwU3jrHHHvMgrXRuHTtii6ebmFn3QeCCVCo4VQLyXb9VKWw6VF44cnYK",
+    "tzYX3kqWJixvXZ6Yv5KS3Cn49B29KJoUfOnaMRO18LjACmCxzh1-gZ16Qx18kOoOXw"
+);
+
 struct NetBoard {
     dir: TempDir,
     url: String,
@@ -83,7 +91,10 @@ impl NetBoard {
             });
         });
         let (url, fingerprint) = started.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert!(url.starts_with("https://127.0.0.1:"), "{url}");
+        assert!(
+            url.starts_with("https://127.0.0.1:") || url == PUBLIC_URL,
+            "{url}"
+        );
         Self {
             dir,
             url,
@@ -4193,8 +4204,24 @@ fn an_invite_records_whom_to_ask_about_an_agent() {
 }
 
 #[test]
-fn admin_signin_adds_changes_lists_links_and_removes_providers() {
+fn admin_signin_add_needs_a_board_started_with_its_public_url() {
     let board = NetBoard::start();
+    let key = board.dir.path().join("helper.pub");
+    std::fs::write(&key, P384_GENERATOR).unwrap();
+    let refused = run(openboard()
+        .args(["--json", "admin", "signin", "add", "github", "--helper-url"])
+        .arg("https://signin.example")
+        .arg("--public-key")
+        .arg(&key)
+        .arg("--data-dir")
+        .arg(board.data_dir()));
+    let message = refused.error(2, "usage").message;
+    assert!(message.contains("--public-url"), "{message}");
+}
+
+#[test]
+fn admin_signin_adds_changes_lists_links_and_removes_providers() {
+    let board = NetBoard::start_with(|config| config.public_url = Some(PUBLIC_URL.into()));
     let data_dir = board.data_dir();
     let admin = |args: &[&str]| -> Output {
         run(openboard()
@@ -4204,8 +4231,7 @@ fn admin_signin_adds_changes_lists_links_and_removes_providers() {
             .arg(&data_dir))
     };
     let key = board.dir.path().join("helper.pub");
-    // Base64url of an uncompressed point: 0x04, then 96 bytes of 0x01.
-    std::fs::write(&key, format!("BAEB{}AQ\n", "AQEB".repeat(31))).unwrap();
+    std::fs::write(&key, format!("{P384_GENERATOR}\n")).unwrap();
     let key = key.to_str().unwrap();
     let add = |name: &str, more: &[&str]| {
         let mut args = vec![
@@ -4281,6 +4307,21 @@ fn admin_signin_adds_changes_lists_links_and_removes_providers() {
     admin(&["link", "ada@example.com", "corp", "old@corp.example"]).ok();
     admin(&["link", "ada@example.com", "corp", "Ada@corp.example"]).ok();
     admin(&["link", "bob@example.com", "corp", "ada@corp.example"]).error(2, "usage");
+
+    let waiting =
+        operator::create_person_invite(&data_dir, "ada@corp.example", &InviteOptions::default());
+    let refused = waiting.unwrap_err().to_string();
+    assert!(
+        refused.contains("admin signin unlink ada@example.com corp"),
+        "{refused}"
+    );
+
+    admin(&["link", "bob@example.com", "corp", "bob@corp.example"]).ok();
+    let unlinked: Value = admin(&["unlink", "bob@example.com", "corp"]).ok().json();
+    assert_eq!(unlinked["person"], "bob@example.com");
+    assert_eq!(unlinked["sessions"], serde_json::json!([]));
+    admin(&["unlink", "bob@example.com", "corp"]).error(2, "usage");
+    admin(&["unlink", "bob@example.com", "nobody"]).error(1, "not_found");
 
     let list: Value = admin(&["list"]).ok().json();
     assert_eq!(list["providers"][0]["name"], "corp");

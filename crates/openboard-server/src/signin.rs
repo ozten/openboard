@@ -5,6 +5,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ring::agreement::{self, EphemeralPrivateKey, ECDH_P384};
+use ring::rand::SystemRandom;
 use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
 use serde::Deserialize;
 use url::Url;
@@ -206,8 +208,17 @@ fn decode_public_key(public_key: &str) -> Option<[u8; 97]> {
         .filter(|bytes: &[u8; 97]| bytes[0] == 0x04)
 }
 
+/// ring checks that a peer's point is on the curve only when it is used.
+fn on_p384(point: &[u8]) -> bool {
+    EphemeralPrivateKey::generate(&ECDH_P384, &SystemRandom::new()).is_ok_and(|key| {
+        let peer = agreement::UnparsedPublicKey::new(&ECDH_P384, point);
+        agreement::agree_ephemeral(key, &peer, |_| ()).is_ok()
+    })
+}
+
 pub(crate) fn validate_public_key(public_key: &str) -> Result<String, &'static str> {
     decode_public_key(public_key)
+        .filter(|bytes| on_p384(bytes))
         .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
         .ok_or("public_key must be a base64url uncompressed P-384 public key")
 }
@@ -267,4 +278,27 @@ pub(crate) fn read_import(dir: &Path, public_url: Option<&str>) -> Result<Option
         public_key,
         prelinks,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
+
+    #[test]
+    fn a_public_key_is_a_point_on_p384() {
+        let random = SystemRandom::new();
+        let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &random).unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, der.as_ref(), &random)
+                .unwrap();
+        let mut point = pair.public_key().as_ref().to_vec();
+        assert!(validate_public_key(&URL_SAFE_NO_PAD.encode(&point)).is_ok());
+        point[96] ^= 1;
+        let off_curve = URL_SAFE_NO_PAD.encode(&point);
+        let zeros = URL_SAFE_NO_PAD.encode([&[4u8][..], &[0; 96]].concat());
+        for bad in [off_curve, zeros] {
+            assert!(validate_public_key(&bad).is_err(), "{bad}");
+        }
+    }
 }

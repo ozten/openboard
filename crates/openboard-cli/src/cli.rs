@@ -1709,6 +1709,7 @@ pub enum SigninCommand {
 The name `github` is GitHub. Any other name is an OIDC provider and needs its
 issuer, typed exactly as the provider writes it: a trailing slash matters.
 --public-key is a file holding what the helper prints with --print-public-key.
+The board's last start must have had --public-url.
 A running board offers the provider from its next request.
 
 Examples:
@@ -1742,18 +1743,33 @@ Example:
 For a person the provider knows by another address than the one you invited.
 <ACCOUNT> is the numeric account ID for GitHub, and the email address for an
 OIDC provider. Invite the person first. Linking again replaces a link that is
-still waiting.
+still waiting. Someone already linked at another provider signs in here only
+after this.
 
 Examples:
   openboard admin signin link ada@example.com github 12345678 --data-dir ./board-data
   openboard admin signin link ada@example.com corp ada.l@corp.example --data-dir ./board-data")]
     Link(SigninLinkArgs),
 
+    /// Remove a person's account at a provider
+    #[command(after_help = "\
+Forgets the linked account, also a revoked one, and any waiting link, and ends
+the browser sessions and CLI logins that came through them. Agents go on. It
+gives no access by itself: a later sign-in is treated as a first one.
+<PROVIDER> is its name, or its issuer URL once it has been removed. A waiting
+link can also be removed for an address that was never invited.
+
+Examples:
+  openboard admin signin unlink ada@example.com corp --data-dir ./board-data
+  openboard admin signin unlink ada@example.com https://id.example.com --data-dir ./board-data")]
+    Unlink(SigninUnlinkArgs),
+
     /// Remove a sign-in provider and end the sessions signed in through it
     #[command(after_help = "\
 Ends the browser sessions signed in through the provider and the CLI logins
-made from them. Agents go on. Linked accounts stay recorded, so adding the
-provider again restores them and does not revive a revoked person.
+made from them. Agents go on. Linked accounts and waiting links stay recorded,
+so adding the provider again restores them and does not revive a revoked
+person.
 
 Example:
   openboard admin signin remove corp --data-dir ./board-data")]
@@ -1810,6 +1826,16 @@ pub struct SigninLinkArgs {
     pub provider: String,
     /// GitHub: the numeric account ID. OIDC: the email address
     pub account: String,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SigninUnlinkArgs {
+    /// The email address the person was invited by, or the link waits for
+    pub person: String,
+    /// The provider's name, or the issuer URL of a removed provider
+    pub provider: String,
     #[command(flatten)]
     pub data: DataDirArgs,
 }

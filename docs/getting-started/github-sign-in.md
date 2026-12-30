@@ -67,13 +67,13 @@ The board shows **Sign in with GitHub** at its configured URL from the next page
 
 `openboard admin signin set github` changes the helper URL, the public key, the button's label (`--label`) or the session lifetime (`--session-ttl`, from 5 minutes to 30 days). `openboard admin signin list` shows the providers.
 
-A board that has a `github-signin.json` from an earlier version moves its settings into the database at the next start and renames the file to `github-signin.json.imported`.
+A board that has a `github-signin.json` from an earlier version moves its settings into the database at the next start and renames the file to `github-signin.json.imported`. The data directory and the file must allow the rename, or the board does not start.
 
 ## Give a person access
 
 Invite the person and set their grants as usual. For the first GitHub sign-in, the person needs a pending invite or an active invite-based session. The board matches the verified primary email to their board address. After that, it uses their GitHub account ID.
 
-If the addresses differ, name the account before the first sign-in, by its numeric GitHub account ID. The board does not use a GitHub username as an account ID.
+If the addresses differ, or the person is already linked at another provider, name the account before the first sign-in, by its numeric GitHub account ID. The board does not use a GitHub username as an account ID.
 
 ```sh
 openboard admin signin link ada@example.com github 12345678 --data-dir ./board-data
@@ -83,6 +83,6 @@ GitHub sessions last 24 hours unless you set another lifetime. Revocation on Git
 
 The lifetime applies to the person, not to their agents. An agent the person connected goes on until its token expires, at most 30 days unless you [set another limit](../permissions.md). When someone leaves, revoke them on the board: that ends their sessions and their agents.
 
-To revoke board access, revoke the person and remove their grants. A fresh invite restores invite-based sign-in. It does not reactivate a revoked GitHub link.
+To revoke board access, revoke the person and remove their grants. A fresh invite restores invite-based sign-in. It does not reactivate a revoked GitHub link. To let the person link a GitHub account again, run `openboard admin signin unlink ada@example.com github` first.
 
-To stop offering GitHub sign-in, run `openboard admin signin remove github`. It ends the browser sessions signed in through it and the CLI logins made from them. Agents go on. Linked accounts stay recorded, so adding GitHub again restores them.
+To stop offering GitHub sign-in, run `openboard admin signin remove github`. It ends the browser sessions signed in through it and the CLI logins made from them. Agents go on. Linked accounts and waiting links stay recorded, so adding GitHub again restores them.

@@ -62,8 +62,8 @@ mod signin;
 
 pub use signin::{
     add_signin_provider, link_signin, list_signin_providers, remove_signin_provider,
-    set_signin_provider, NewSignInProvider, SignInLink, SignInProviderChange, SignInProviderInfo,
-    SignInRemoved,
+    set_signin_provider, unlink_signin, NewSignInProvider, SignInLink, SignInProviderChange,
+    SignInProviderInfo, SignInRemoved, SignInUnlinked,
 };
 
 /// Why an operator function failed.
@@ -552,6 +552,9 @@ fn new_invite(
     let records_contacts = version >= FIRST_CONTACT_SCHEMA;
     if contact.is_some() && !records_contacts {
         return Err(OperatorError::ContactNeedsMigration);
+    }
+    if kind == InviteKind::Person {
+        signin::refuse_waiting_address(&tx, name)?;
     }
     let created = identity::create_invite(
         &tx,

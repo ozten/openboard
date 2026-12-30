@@ -598,6 +598,7 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
              DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
+             ALTER TABLE invites DROP COLUMN signin_issuer;
              PRAGMA user_version = 9;",
         )
         .unwrap();

@@ -30,6 +30,7 @@ CREATE TABLE signin_prelinks (
     UNIQUE (issuer, person_key)
 );
 ALTER TABLE credentials ADD COLUMN signin_issuer TEXT;
+ALTER TABLE invites ADD COLUMN signin_issuer TEXT;
 ";
 
 const COLUMNS: &str =
@@ -240,13 +241,14 @@ impl Store {
                 };
                 // A principal can outlive revocation or expiry of all its
                 // credentials and invites, including on older schemas.
+                // An address alone links only someone with no account anywhere.
                 let person: Option<(String, String)> = tx
                     .query_row(
                         "SELECT id, handle FROM principals
                          WHERE handle_key = ?1 AND kind = 'person'
                            AND NOT EXISTS (
                                SELECT 1 FROM person_identities
-                                WHERE person_id = principals.id AND issuer = ?3
+                                WHERE person_id = principals.id AND (issuer = ?3 OR ?4)
                            )
                            AND (
                                EXISTS (SELECT 1 FROM invites WHERE principal_id = principals.id
@@ -254,7 +256,7 @@ impl Store {
                                OR EXISTS (SELECT 1 FROM credentials WHERE principal_id = principals.id
                                           AND parent_id IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
                            )",
-                        params![handle, now, issuer],
+                        params![handle, now, issuer, prelinked.is_none()],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;

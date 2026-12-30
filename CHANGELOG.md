@@ -27,9 +27,9 @@ the machines that use it.
 
 - **Company sign-in.** `openboard admin signin` adds GitHub or an OIDC
   provider, changes it, lists them, links a person's account before their first
-  sign-in, and removes it. The sign-in page shows one button per provider, and
-  a change applies without a restart. Each provider has its own session
-  lifetime. Removing one ends the browser sessions signed in through it and the
+  sign-in, unlinks it, and removes the provider. The sign-in page shows one
+  button per provider, and a change applies without a restart. Each provider
+  has its own session lifetime. Removing one ends the browser sessions signed in through it and the
   CLI logins made from them; agents go on. The helper for OIDC providers such
   as Okta, Microsoft Entra and Google is `openboard-signin-oidc`. It is not in
   the release archives. See
@@ -91,10 +91,11 @@ the machines that use it.
 ### Upgrade notes
 
 - The database moves to schema 12. The server writes a backup first.
-- A `github-signin.json` in the data directory is moved into the database at
-  the first start, as the provider `github`, and renamed to
-  `github-signin.json.imported`. Change the settings with `openboard admin
-  signin` from then on. The GitHub helper needs no change.
+- If the board has a `github-signin.json`, its settings move into the database
+  at the first start, as the provider `github`, and the file is renamed to
+  `github-signin.json.imported`. The board does not start if it cannot rename
+  the file. Change the settings with `openboard admin signin` from then on. The
+  GitHub helper needs no change.
 - The board's sign-in challenge cookie is now `__Host-openboard-signin-<port>`.
   A sign-in that is under way during the upgrade has to be started again. The
   helper's `__Host-openboard-github-flow` cookie keeps its name, so the proxy

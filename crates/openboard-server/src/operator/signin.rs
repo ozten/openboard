@@ -60,6 +60,14 @@ pub struct SignInRemoved {
     pub sessions: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInUnlinked {
+    pub person: String,
+    pub provider: String,
+    /// IDs of the browser sessions this ended.
+    pub sessions: Vec<String>,
+}
+
 fn refused(reason: impl Into<String>) -> OperatorError {
     OperatorError::SignIn(reason.into())
 }
@@ -120,6 +128,40 @@ fn info(conn: &Connection, provider: Provider) -> Result<SignInProviderInfo> {
     })
 }
 
+/// Refuses to invite an address that someone else's first OIDC sign-in is
+/// waiting under: that sign-in could otherwise have been the invited person's.
+pub(super) fn refuse_waiting_address(conn: &Connection, email: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'signin_prelinks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let waiting: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT coalesce(p.handle, w.person_key), w.issuer, s.name
+               FROM signin_prelinks w
+               LEFT JOIN principals p ON p.handle_key = w.person_key
+               LEFT JOIN signin_providers s ON s.issuer = w.issuer
+              WHERE w.account = ?1 AND w.person_key <> ?1",
+            [handle_key(email)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((person, issuer, provider)) = waiting else {
+        return Ok(());
+    };
+    let remedy = match provider {
+        Some(name) => format!("remove that with `openboard admin signin unlink {person} {name}`"),
+        None => format!("remove that with `openboard admin signin unlink {person} {issuer}`"),
+    };
+    Err(refused(format!(
+        "{email} is the account that {person} is waiting to sign in with; {remedy}"
+    )))
+}
+
 /// Adds a sign-in provider. A running server offers it from its next request.
 pub fn add_signin_provider(data_dir: &Path, new: &NewSignInProvider) -> Result<SignInProviderInfo> {
     signin::validate_name(&new.name).map_err(refused)?;
@@ -151,6 +193,11 @@ pub fn add_signin_provider(data_dir: &Path, new: &NewSignInProvider) -> Result<S
     };
     require_current(&open(data_dir, false)?.0)?;
     let (mut conn, url, _) = open_network(data_dir)?;
+    if identity::meta_get(&conn, identity::META_URL_CONFIGURED)?.as_deref() != Some("1") {
+        return Err(refused(
+            "Sign-in providers need the board to be started with --public-url",
+        ));
+    }
     if !signin::is_canonical_origin(&url) {
         return Err(refused(format!(
             "Sign-in providers need a canonical HTTPS board URL without a path or explicit \
@@ -273,8 +320,9 @@ pub fn link_signin(
             ""
         };
         return Err(refused(format!(
-            "{handle} already has an account linked at {}{revoked}",
-            provider.name
+            "{handle} already has an account linked at {name}{revoked}; remove it with \
+             `openboard admin signin unlink {handle} {name}`",
+            name = provider.name
         )));
     }
     let taken: bool = tx.query_row(
@@ -314,45 +362,166 @@ pub fn link_signin(
     })
 }
 
-/// Removes a provider and its waiting links, and ends the browser sessions
-/// signed in through it, with the CLI logins made from them. Linked accounts
-/// stay recorded, so a revoked person stays revoked if it is added again.
-pub fn remove_signin_provider(data_dir: &Path, name: &str) -> Result<SignInRemoved> {
-    let mut conn = open_current(data_dir, true)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let provider = existing(&tx, name)?;
-    let now = now_ms();
-    let sessions: Vec<String> = tx
-        .prepare(
+/// Ends every live browser session and CLI login that came through `issuer`,
+/// for one person or for all, and withdraws unused CLI setup codes. Returns
+/// the IDs of the browser sessions.
+fn end_signins(
+    conn: &Connection,
+    issuer: &str,
+    person_id: Option<&str>,
+    detail: &str,
+    now: i64,
+) -> Result<Vec<String>> {
+    let live = |sessions_only: bool| -> rusqlite::Result<Vec<String>> {
+        conn.prepare(
             "SELECT id FROM credentials
              WHERE signin_issuer = ?1 AND revoked_ms IS NULL AND expires_ms > ?2
+               AND (?3 IS NULL OR principal_id = ?3) AND (NOT ?4 OR session_id IS NULL)
              ORDER BY created_ms, id",
         )?
-        .query_map(params![provider.issuer, now], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for id in &sessions {
-        if let Some((credential, true)) = identity::revoke_credential(&tx, id, now)? {
+        .query_map(params![issuer, now, person_id, sessions_only], |row| {
+            row.get(0)
+        })?
+        .collect()
+    };
+    let revoke = |id: &str| -> rusqlite::Result<()> {
+        if let Some((credential, true)) = identity::revoke_credential(conn, id, now)? {
             identity::log(
-                &tx,
+                conn,
                 &LogEntry {
                     kind: log_kinds::CREDENTIAL_REVOKED,
                     principal: Some(&credential.handle),
                     credential_id: Some(&credential.id),
-                    detail: Some("by operator, with its sign-in provider"),
+                    detail: Some(detail),
                     ..LogEntry::default()
                 },
             )?;
         }
+        Ok(())
+    };
+    let sessions = live(true)?;
+    for id in &sessions {
+        revoke(id)?;
     }
-    tx.execute(
-        "DELETE FROM signin_prelinks WHERE issuer = ?1",
-        [&provider.issuer],
+    // A CLI login can have moved to a session that did not come from here.
+    for id in live(false)? {
+        revoke(&id)?;
+    }
+    conn.execute(
+        "UPDATE invites SET revoked_ms = ?1
+         WHERE signin_issuer = ?2 AND used_ms IS NULL AND revoked_ms IS NULL
+           AND (?3 IS NULL OR principal_id = ?3)",
+        params![now, issuer, person_id],
+    )?;
+    Ok(sessions)
+}
+
+/// Removes a provider, and ends the browser sessions and CLI logins that came
+/// through it. Agents go on. Linked accounts stay recorded, so a revoked
+/// person stays revoked if it is added again, and waiting links apply again.
+pub fn remove_signin_provider(data_dir: &Path, name: &str) -> Result<SignInRemoved> {
+    let mut conn = open_current(data_dir, true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let provider = existing(&tx, name)?;
+    let sessions = end_signins(
+        &tx,
+        &provider.issuer,
+        None,
+        "by operator, with its sign-in provider",
+        now_ms(),
     )?;
     tx.execute("DELETE FROM signin_providers WHERE name = ?1", [name])?;
     queries::log_provider(&tx, log_kinds::SIGNIN_PROVIDER_REMOVED, name)?;
     tx.commit()?;
     Ok(SignInRemoved {
         name: name.to_owned(),
+        sessions,
+    })
+}
+
+/// Forgets the account a person has, or is waiting to have, at a provider,
+/// and ends what they signed in to with it. A later sign-in is a first one.
+pub fn unlink_signin(data_dir: &Path, person: &str, provider: &str) -> Result<SignInUnlinked> {
+    let person_key = handle_key(person);
+    let mut conn = open_current(data_dir, true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A removed provider is known only by the issuer its links still name.
+    let (issuer, provider) = match queries::find_provider(&tx, provider)? {
+        Some(found) => (found.issuer, found.name),
+        None => match queries::providers(&tx)?
+            .into_iter()
+            .find(|other| other.issuer == provider)
+        {
+            Some(found) => (found.issuer, found.name),
+            None => {
+                let known: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM person_identities WHERE issuer = ?1)
+                         OR EXISTS (SELECT 1 FROM signin_prelinks WHERE issuer = ?1)",
+                    [provider],
+                    |row| row.get(0),
+                )?;
+                if !known {
+                    return Err(OperatorError::NoSuchSignInProvider(provider.to_owned()));
+                }
+                (provider.to_owned(), provider.to_owned())
+            }
+        },
+    };
+    let found: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, handle FROM principals WHERE handle_key = ?1 AND kind = 'person'",
+            [&person_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    // A waiting link can name an address that was never invited.
+    let (person_id, handle) = match found {
+        Some((id, handle)) => (Some(id), handle),
+        None => {
+            let email = validate_email(person)
+                .map_err(|reason| refused(format!("invalid person email: {reason}")))?;
+            (None, email)
+        }
+    };
+    let linked = match &person_id {
+        Some(person_id) => tx.execute(
+            "DELETE FROM person_identities WHERE issuer = ?1 AND person_id = ?2",
+            [&issuer, person_id],
+        )?,
+        None => 0,
+    };
+    let waiting = tx.execute(
+        "DELETE FROM signin_prelinks WHERE issuer = ?1 AND person_key = ?2",
+        [&issuer, &person_key],
+    )?;
+    if linked + waiting == 0 {
+        return Err(refused(format!(
+            "{handle} has no account linked or waiting at {provider}"
+        )));
+    }
+    let sessions = match &person_id {
+        Some(person_id) => end_signins(
+            &tx,
+            &issuer,
+            Some(person_id),
+            "by operator, with its sign-in link",
+            now_ms(),
+        )?,
+        None => Vec::new(),
+    };
+    identity::log(
+        &tx,
+        &LogEntry {
+            kind: log_kinds::SIGNIN_UNLINKED,
+            principal: Some(&handle),
+            detail: Some(&provider),
+            ..LogEntry::default()
+        },
+    )?;
+    tx.commit()?;
+    Ok(SignInUnlinked {
+        person: handle,
+        provider,
         sessions,
     })
 }

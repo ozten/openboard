@@ -675,6 +675,7 @@ async fn bind_inner(
                 tls::load_or_create(&data_dir, bind_ip, plan.pinned).map_err(ServeError::Tls)?,
             ),
         };
+        let url_configured = public_url.is_some();
         let url = match &identity {
             None => format!("http://{local_addr}"),
             Some(_) => public_url.unwrap_or_else(|| format!("https://{local_addr}")),
@@ -682,6 +683,7 @@ async fn bind_inner(
         let endpoint = identity.as_ref().map(|identity| store::Endpoint {
             url: &url,
             fingerprint: identity.fingerprint.as_deref(),
+            url_configured,
         });
         if plan.pinned && is_supplied {
             eprintln!(

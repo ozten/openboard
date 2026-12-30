@@ -375,6 +375,7 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
          ALTER TABLE invites DROP COLUMN session_id;
          DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
+         ALTER TABLE invites DROP COLUMN signin_issuer;
          PRAGMA user_version = 6;",
     )
     .unwrap();
@@ -449,6 +450,7 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
           WHERE handle_key = 'revoked@example.com';
          DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
+         ALTER TABLE invites DROP COLUMN signin_issuer;
          PRAGMA user_version = 7;",
     )
     .unwrap();
@@ -960,6 +962,274 @@ async fn another_host_is_offered_nothing() {
     }
 }
 
+/// A CLI login made from the browser session `signed_in` answered with.
+async fn cli_login(board: &TestBoard, signed_in: reqwest::Response) -> (String, String, String) {
+    let session = cookie_of(&signed_in);
+    let body: Value = signed_in.json().await.unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_owned();
+    let code = setup_code(board, &session, &csrf).await;
+    (session, csrf, join(board, &code).await.unwrap())
+}
+
+async fn setup_code(board: &TestBoard, session: &str, csrf: &str) -> String {
+    let encoded: String = board
+        .post("/v1/web/cli-invite")
+        .header(header::COOKIE, session)
+        .header("x-openboard-csrf", csrf)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    openboard_api::auth::Invite::decode(&encoded).unwrap().code
+}
+
+/// The bearer header the setup code turns into.
+async fn join(board: &TestBoard, code: &str) -> Option<String> {
+    let response = board
+        .post("/v1/join")
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    let joined: Value = response.json().await.unwrap();
+    Some(format!("Bearer {}", joined["token"].as_str().unwrap()))
+}
+
+async fn code_login(board: &TestBoard, person: &str, replaces: &str) -> reqwest::Response {
+    let code = board.invite(person);
+    board
+        .post("/v1/web/login")
+        .header(header::COOKIE, replaces)
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn status_of(board: &TestBoard, name: header::HeaderName, value: &str) -> StatusCode {
+    board.get("/v1/whoami", name, value).await.status()
+}
+
+#[tokio::test]
+async fn a_cli_login_remembers_its_provider_after_moving_to_another_session() {
+    let board = TestBoard::start().await;
+    let corp = board.add_oidc("corp", None);
+    board.invite("ada@example.com");
+    let signed_in = board
+        .oidc_sign_in("corp", &corp, "s", "ada@example.com")
+        .await;
+    let (session, csrf, cli) = cli_login(&board, signed_in).await;
+    let pending = setup_code(&board, &session, &csrf).await;
+    let by_code = code_login(&board, "ada@example.com", &session).await;
+    let by_code = cookie_of(&by_code);
+    assert_eq!(
+        status_of(&board, header::AUTHORIZATION, &cli).await,
+        StatusCode::OK
+    );
+
+    let removed = operator::remove_signin_provider(board.dir.path(), "corp").unwrap();
+    assert!(removed.sessions.is_empty());
+    assert_eq!(
+        status_of(&board, header::AUTHORIZATION, &cli).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(join(&board, &pending).await, None);
+    assert_eq!(
+        status_of(&board, header::COOKIE, &by_code).await,
+        StatusCode::OK
+    );
+    let conn =
+        rusqlite::Connection::open(board.dir.path().join(openboard_server::DB_FILE_NAME)).unwrap();
+    let twice: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (SELECT credential_id FROM security_log
+              WHERE kind = 'credential.revoked' GROUP BY credential_id HAVING count(*) > 1)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(twice, 0);
+}
+
+#[tokio::test]
+async fn an_address_alone_links_only_someone_linked_nowhere() {
+    let board = TestBoard::start().await;
+    let corp = board.add_oidc("corp", None);
+    let lab = board.add_oidc("lab", None);
+    board.invite("ada@example.com");
+    let first = board
+        .oidc_sign_in("corp", &corp, "s", "ada@example.com")
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = board
+        .oidc_sign_in("lab", &lab, "s", "ada@example.com")
+        .await;
+    assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+
+    let error = operator::link_signin(
+        board.dir.path(),
+        "ada@example.com",
+        "corp",
+        "ada@example.com",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("admin signin unlink"), "{error}");
+    operator::link_signin(
+        board.dir.path(),
+        "ada@example.com",
+        "lab",
+        "ada@example.com",
+    )
+    .unwrap();
+    let linked = board
+        .oidc_sign_in("lab", &lab, "s", "ada@example.com")
+        .await;
+    assert_eq!(linked.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn waiting_links_outlive_their_provider() {
+    let board = TestBoard::start().await;
+    board.add_oidc("corp", None);
+    board.invite("dev@example.com");
+    operator::link_signin(
+        board.dir.path(),
+        "dev@example.com",
+        "corp",
+        "alias@corp.example",
+    )
+    .unwrap();
+    operator::remove_signin_provider(board.dir.path(), "corp").unwrap();
+
+    let invite = || {
+        operator::create_person_invite(
+            board.dir.path(),
+            "Alias@corp.example",
+            &InviteOptions::default(),
+        )
+    };
+    let error = invite().unwrap_err().to_string();
+    assert!(error.contains("signin unlink"), "{error}");
+
+    let corp = board.add_oidc("corp", None);
+    let linked: Value = board
+        .oidc_sign_in("corp", &corp, "s", "alias@corp.example")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(linked["actor"]["handle"], "dev@example.com");
+    invite().unwrap();
+}
+
+#[tokio::test]
+async fn unlinking_forgets_the_account_and_ends_what_came_through_it() {
+    let board = TestBoard::start().await;
+    let corp = board.add_oidc("corp", None);
+    board.invite("ada@example.com");
+    board.invite("bob@example.com");
+    let bob = board
+        .oidc_sign_in("corp", &corp, "bob", "bob@example.com")
+        .await;
+    let bob = cookie_of(&bob);
+    let signed_in = board
+        .oidc_sign_in("corp", &corp, "s", "ada@example.com")
+        .await;
+    let (session, csrf, cli) = cli_login(&board, signed_in).await;
+    let pending = setup_code(&board, &session, &csrf).await;
+    let by_code = code_login(&board, "ada@example.com", "").await;
+    let by_code = cookie_of(&by_code);
+    let unlink = || operator::unlink_signin(board.dir.path(), "Ada@example.com", "corp");
+
+    assert_eq!(unlink().unwrap().sessions.len(), 1);
+    for (name, value, status) in [
+        (header::COOKIE, &session, StatusCode::UNAUTHORIZED),
+        (header::AUTHORIZATION, &cli, StatusCode::UNAUTHORIZED),
+        (header::COOKIE, &by_code, StatusCode::OK),
+        (header::COOKIE, &bob, StatusCode::OK),
+    ] {
+        assert_eq!(status_of(&board, name, value).await, status, "{value}");
+    }
+    assert_eq!(join(&board, &pending).await, None);
+    let error = unlink().unwrap_err().to_string();
+    assert!(error.contains("no account"), "{error}");
+    let again = board
+        .oidc_sign_in("corp", &corp, "new", "ada@example.com")
+        .await;
+    assert_eq!(again.status(), StatusCode::OK);
+
+    operator::revoke_principal(board.dir.path(), "ada@example.com").unwrap();
+    unlink().unwrap();
+    board.invite("ada@example.com");
+    let after_revocation = board
+        .oidc_sign_in("corp", &corp, "new", "ada@example.com")
+        .await;
+    assert_eq!(after_revocation.status(), StatusCode::OK);
+    let logged = operator::security_log(board.dir.path(), None);
+    assert!(format!("{logged:?}").contains("signin.person.unlinked"));
+}
+
+#[tokio::test]
+async fn unlinking_removes_a_waiting_link_for_someone_never_invited() {
+    let board = TestBoard::start().await;
+    let dir = board.dir.path();
+    let unlink = || operator::unlink_signin(dir, "Ops@example.com", "github");
+
+    let unlinked = unlink().unwrap();
+    assert_eq!(unlinked.person, "ops@example.com");
+    assert!(unlinked.sessions.is_empty());
+    let github = &operator::list_signin_providers(dir).unwrap()[0];
+    assert_eq!(github.waiting_links, 0);
+    let error = unlink().unwrap_err().to_string();
+    assert!(error.contains("no account"), "{error}");
+}
+
+#[tokio::test]
+async fn unlinking_takes_the_issuer_of_a_removed_provider() {
+    let board = TestBoard::start().await;
+    let dir = board.dir.path();
+    board.add_oidc("corp", None);
+    let issuer = operator::list_signin_providers(dir)
+        .unwrap()
+        .into_iter()
+        .find(|provider| provider.name == "corp")
+        .unwrap()
+        .issuer;
+    board.invite("dev@example.com");
+    operator::link_signin(dir, "dev@example.com", "corp", "alias@corp.example").unwrap();
+    operator::remove_signin_provider(dir, "corp").unwrap();
+    let invite =
+        || operator::create_person_invite(dir, "alias@corp.example", &InviteOptions::default());
+
+    let error = invite().unwrap_err().to_string();
+    let command = format!("admin signin unlink dev@example.com {issuer}`");
+    assert!(error.contains(&command), "{error}");
+    let unlinked = operator::unlink_signin(dir, "dev@example.com", &issuer).unwrap();
+    assert_eq!(unlinked.provider, issuer);
+    let logged = operator::security_log(dir, None);
+    assert!(format!("{logged:?}").contains(&issuer), "{logged:?}");
+    invite().unwrap();
+}
+
+#[tokio::test]
+async fn providers_are_added_only_to_a_board_given_its_public_url() {
+    let dir = TempDir::new().unwrap();
+    let mut without = config(dir.path());
+    without.public_url = None;
+    drop(openboard_server::bind(without).await.unwrap());
+    let error = operator::add_signin_provider(dir.path(), &oidc("corp", &signer(), None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--public-url"), "{error}");
+}
+
 #[tokio::test]
 async fn upgrading_from_schema_11_adds_providers() {
     let dir = TempDir::new().unwrap();
@@ -968,6 +1238,7 @@ async fn upgrading_from_schema_11_adds_providers() {
     conn.execute_batch(
         "DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
+         ALTER TABLE invites DROP COLUMN signin_issuer;
          PRAGMA user_version = 11;",
     )
     .unwrap();

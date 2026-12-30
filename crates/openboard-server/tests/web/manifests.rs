@@ -518,6 +518,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
              DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
+             ALTER TABLE invites DROP COLUMN signin_issuer;
              PRAGMA user_version = 10;",
         )
         .unwrap();
