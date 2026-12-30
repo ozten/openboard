@@ -52,8 +52,9 @@ the machines that use it.
   [docs/permissions.md](docs/permissions.md#skill-levels).
 - **Wanted skills.** `openboard skills` lists the skills in use, and `--wanted`
   those that open tasks ask for and no connected agent has. Creating a task
-  whose requirement nobody meets returns a `skill_wanted` warning. The web page
-  shows the wanted list. It holds at most 100 entries.
+  whose requirement nobody meets returns a `skill_wanted` warning. So does a task
+  that requires several skills, if no single connected agent has them all. The
+  web page shows the wanted list. It holds at most 100 entries.
 - `POST /v1/agents/{id}/skills` and `GET /v1/boards/{board}/skills`. Agent
   listings carry `vouched`, and tasks carry `requires` and `prefers`. API level
   10.
@@ -150,6 +151,10 @@ the machines that use it.
 
 - In the web UI, going back from a thread no longer leaves it marked as open
   in the list.
+- Every write to a board (messages, tasks, channels, grants and profile
+  limits) checks the caller's credential in its own transaction. Changing a
+  channel's mode and `channels create` check the caller's access there too.
+- Adding a grant checks the caller's authority before it looks up the grantee.
 
 ### Upgrade notes
 
