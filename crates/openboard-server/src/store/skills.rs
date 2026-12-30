@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 
-use openboard_api::agents::{SkillLevel, SkillRecord};
+use openboard_api::agents::{Skill, SkillLevel, SkillRecord, WantedSkill, MAX_WANTED_SKILLS};
 use openboard_api::tasks::states;
 use openboard_api::ActorKind;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -34,13 +34,7 @@ pub(crate) struct Vouched {
     pub withdrawn: Vec<String>,
 }
 
-pub(crate) struct OpenSkill {
-    pub channel: String,
-    pub required: bool,
-    pub skill: String,
-    pub level: SkillLevel,
-    pub tasks: u64,
-}
+const WANTED_FROM_NEWEST: usize = 2_000;
 
 pub(crate) fn written(skill: &str, level: SkillLevel) -> String {
     format!("{skill}:{level}")
@@ -78,7 +72,7 @@ pub(crate) fn level_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<S
     })
 }
 
-fn declared_skills(json: &str) -> rusqlite::Result<Vec<openboard_api::agents::Skill>> {
+fn declared_skills(json: &str) -> rusqlite::Result<Vec<Skill>> {
     manifest::decode(json)
         .map(|manifest| manifest.skills)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
@@ -115,12 +109,12 @@ pub(super) fn sync(
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     let (column, id) = of.key();
-    let before: HashMap<String, (String, String)> = previous
+    let before: HashMap<String, Skill> = previous
         .map(declared_skills)
         .transpose()?
         .unwrap_or_default()
         .into_iter()
-        .map(|skill| (skill.id, (skill.name, skill.description)))
+        .map(|skill| (skill.id.clone(), skill))
         .collect();
     let handle = own_handle(conn, of)?;
     let mut gone: BTreeSet<String> = conn
@@ -131,9 +125,7 @@ pub(super) fn sync(
         .collect::<rusqlite::Result<_>>()?;
     for skill in declared_skills(manifest)? {
         let recorded = gone.remove(&skill.id);
-        let unchanged = before
-            .get(&skill.id)
-            .is_some_and(|(name, text)| *name == skill.name && *text == skill.description);
+        let unchanged = before.get(&skill.id) == Some(&skill);
         if recorded && unchanged {
             continue;
         }
@@ -280,6 +272,8 @@ pub(crate) fn check_names(
     Ok(())
 }
 
+/// An approval must name declared skills. A withdrawal may name any skill,
+/// so that it never fails because the manifest changed.
 pub(crate) fn undeclared(
     manifest_json: Option<&str>,
     approve: &[String],
@@ -292,13 +286,16 @@ pub(crate) fn undeclared(
         .into_iter()
         .map(|skill| skill.id)
         .collect();
-    Ok(approve
-        .iter()
-        .chain(withdraw)
-        .find(|skill| !declared.contains(*skill))
-        .map(|skill| {
-            VouchError::NotDeclared(manifest::is_skill_id(skill).then(|| skill.to_owned()))
-        }))
+    let unapprovable = approve.iter().find(|skill| !declared.contains(*skill));
+    let unnameable = withdraw.iter().find(|skill| !manifest::is_skill_id(skill));
+    Ok(unapprovable.or(unnameable).map(|skill| {
+        VouchError::NotDeclared(manifest::is_skill_id(skill).then(|| skill.to_owned()))
+    }))
+}
+
+/// Whether `declared_at` names the manifest declared at `declared_ms`.
+pub(crate) fn read_current(declared_at: Option<&str>, declared_ms: Option<i64>) -> bool {
+    declared_at.is_some() && declared_at.map(str::to_owned) == declared_ms.map(rfc3339_from_ms)
 }
 
 pub(crate) fn vouch(
@@ -379,7 +376,7 @@ impl Store {
         &self,
         caller: &Credential,
         agent_id: &str,
-        declared_at: &str,
+        declared_at: Option<&str>,
         approve: &[String],
         withdraw: &[String],
         client: Option<IpAddr>,
@@ -399,12 +396,11 @@ impl Store {
             .optional()?
             .ok_or(StoreError::Vouch(VouchError::NoAgent))?;
         let of = Of::Agent(agent_id);
-        let current = latest(&tx, &of)?
-            .filter(|(_, declared_ms)| rfc3339_from_ms(*declared_ms) == declared_at);
-        let Some((manifest, _)) = current else {
+        let (manifest, declared_ms) = latest(&tx, &of)?.unzip();
+        if !approve.is_empty() && !read_current(declared_at, declared_ms) {
             return Err(StoreError::Vouch(VouchError::Changed));
-        };
-        if let Some(error) = undeclared(Some(&manifest), approve, withdraw)? {
+        }
+        if let Some(error) = undeclared(manifest.as_deref(), approve, withdraw)? {
             return Err(StoreError::Vouch(error));
         }
         let vouched = vouch(&tx, &of, approve, withdraw, &caller.handle, now)?;
@@ -419,30 +415,87 @@ impl Store {
                 suffix: "",
             },
         )?;
-        let records = records(&tx, &of, Some(&manifest))?;
+        let records = records(&tx, &of, manifest.as_deref())?;
         tx.commit()?;
         Ok((caller.principal().agent(&name).handle, records))
     }
 
-    pub(crate) fn open_task_skills(&self, board_id: i64) -> Result<Vec<OpenSkill>> {
+    /// The skills that open tasks in channels `can_read` allows ask for and
+    /// `held` does not satisfy, and whether there are more than are given.
+    pub(crate) fn wanted_skills(
+        &self,
+        board_id: i64,
+        held: &BTreeSet<String>,
+        can_read: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<WantedSkill>, bool)> {
+        let json = |values: &[&str]| {
+            serde_json::to_string(values).map_err(|error| StoreError::Other(error.to_string()))
+        };
+        let open = json(&states::OPEN)?;
+        let held: Vec<&str> = held.iter().map(String::as_str).collect();
+        let held = json(&held)?;
         let conn = self.conn();
-        let open = serde_json::to_string(&states::OPEN)
-            .map_err(|error| StoreError::Other(error.to_string()))?;
-        let mut statement = conn.prepare(
-            "SELECT t.channel, s.required, s.skill, s.level, count(*)
-               FROM tasks t JOIN task_skills s ON s.task_id = t.id
-              WHERE t.board_id = ?1 AND t.state IN (SELECT value FROM json_each(?2))
-              GROUP BY t.channel, s.required, s.skill, s.level",
-        )?;
-        let rows = statement.query_map(params![board_id, open], |row| {
-            Ok(OpenSkill {
-                channel: row.get(0)?,
-                required: row.get(1)?,
-                skill: row.get(2)?,
-                level: level_at(row, 3)?,
-                tasks: row.get::<_, i64>(4)?.max(0) as u64,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let channels: Vec<String> = conn
+            .prepare(
+                "SELECT DISTINCT t.channel FROM tasks t
+                  WHERE t.board_id = ?1 AND t.state IN (SELECT value FROM json_each(?2))
+                    AND EXISTS (SELECT 1 FROM task_skills s WHERE s.task_id = t.id)",
+            )?
+            .query_map(params![board_id, open], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let readable: Vec<&str> = channels
+            .iter()
+            .map(String::as_str)
+            .filter(|channel| can_read(channel))
+            .collect();
+        let mut newest: Vec<String> = conn
+            .prepare(
+                "SELECT t.id FROM tasks t
+                  WHERE t.board_id = ?1 AND t.state IN (SELECT value FROM json_each(?2))
+                    AND t.channel IN (SELECT value FROM json_each(?3))
+                    AND EXISTS (SELECT 1 FROM task_skills s WHERE s.task_id = t.id
+                                  AND (s.skill || ':' || s.level)
+                                      NOT IN (SELECT value FROM json_each(?4)))
+                  ORDER BY t.created_seq DESC LIMIT ?5",
+            )?
+            .query_map(
+                params![
+                    board_id,
+                    open,
+                    json(&readable)?,
+                    held,
+                    WANTED_FROM_NEWEST as i64 + 1
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let cut = newest.len() > WANTED_FROM_NEWEST;
+        newest.truncate(WANTED_FROM_NEWEST);
+        let newest: Vec<&str> = newest.iter().map(String::as_str).collect();
+        let mut wanted: Vec<WantedSkill> = conn
+            .prepare(
+                "SELECT s.required, s.skill, s.level, count(*) AS tasks
+                   FROM json_each(?1) n JOIN task_skills s ON s.task_id = n.value
+                  WHERE (s.skill || ':' || s.level) NOT IN (SELECT value FROM json_each(?2))
+                  GROUP BY s.required, s.skill, s.level
+                  ORDER BY s.required DESC, tasks DESC, s.skill,
+                           CASE s.level WHEN 'self' THEN 0 WHEN 'owner' THEN 1 ELSE 2 END
+                  LIMIT ?3",
+            )?
+            .query_map(
+                params![json(&newest)?, held, MAX_WANTED_SKILLS as i64 + 1],
+                |row| {
+                    Ok(WantedSkill {
+                        required: row.get(0)?,
+                        id: row.get(1)?,
+                        level: level_at(row, 2)?,
+                        tasks: row.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let more = cut || wanted.len() > MAX_WANTED_SKILLS;
+        wanted.truncate(MAX_WANTED_SKILLS);
+        Ok((wanted, more))
     }
 }

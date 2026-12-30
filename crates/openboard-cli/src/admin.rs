@@ -21,6 +21,7 @@ use serde_json::json;
 use crate::cli::{AdminCommand, Global, InviteArgs, SigninCommand};
 use crate::error::{codes, Failure};
 use crate::{cli, render, shell_quote, write_stdout};
+use openboard_api::agents::SkillLevel;
 
 /// Every credential ID starts with this, and no agent name can: names have
 /// no underscore. That is how `admin revoke` tells the two apart.
@@ -127,6 +128,12 @@ fn failure_of(error: OperatorError, data_dir: &Path) -> Failure {
         OperatorError::InvalidSkills(_) => Failure::usage(message).next(format!(
             "see the agent's skills with `openboard admin skills <name> --data-dir {dir}`"
         )),
+        OperatorError::SkillsChanged(_) => {
+            Failure::new(openboard_api::codes::REVISION_CONFLICT, message).next(format!(
+                "read the skills again with `openboard admin skills <name> --data-dir {dir}`, \
+                 then retry"
+            ))
+        }
         OperatorError::NotMigrated => Failure::new(codes::OPERATOR_FAILED, message).next(format!(
             "run `openboard admin upgrade-check --data-dir {dir}`, then start the server once"
         )),
@@ -1479,23 +1486,61 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
         }
         AdminCommand::Signin(command) => signin(json_output, &dir, command).await,
         AdminCommand::Skills(args) => {
-            let (name, approve, withdraw) = (
+            if !args.approve.is_empty() && args.declared_at.is_none() {
+                return Err(Failure::usage(
+                    "--approve needs --declared-at, so that it covers only what you read",
+                )
+                .next(format!(
+                    "read `openboard admin skills {} --data-dir {}`; it prints the command",
+                    shell_quote(&args.name),
+                    shell_quote(&dir.display().to_string())
+                )));
+            }
+            let (name, declared_at, approve, withdraw) = (
                 args.name.clone(),
+                args.declared_at.clone(),
                 args.approve.clone(),
                 args.withdraw.clone(),
             );
-            let (handle, manifest, vouched) = operate(&dir, move |dir| {
+            let found = operate(&dir, move |dir| {
                 if approve.is_empty() && withdraw.is_empty() {
                     operator::agent_skills(dir, &name)
                 } else {
-                    operator::vouch(dir, &name, &approve, &withdraw)
+                    operator::vouch(dir, &name, declared_at.as_deref(), &approve, &withdraw)
                 }
             })
             .await?;
-            let human = render::own_skills(&handle, manifest.as_ref(), &vouched);
-            let skills = manifest.map(|manifest| manifest.skills).unwrap_or_default();
+            let mut human =
+                render::own_skills(&found.handle, found.manifest.as_ref(), &found.vouched);
+            if let Some(declared_at) = &found.declared_at {
+                let declared_at = render::safe(declared_at);
+                human.push_str(&format!("\ndeclared {declared_at}"));
+                let unapproved: String = found
+                    .vouched
+                    .iter()
+                    .filter(|record| record.level == SkillLevel::SelfDeclared)
+                    .map(|record| format!(" --approve {}", render::safe(&record.id)))
+                    .collect();
+                if !unapproved.is_empty() {
+                    human.push_str(&format!(
+                        "\nto approve after reading: `openboard admin skills {}{unapproved} \
+                         --declared-at {declared_at} --data-dir {}`",
+                        shell_quote(&found.handle),
+                        shell_quote(&dir.display().to_string())
+                    ));
+                }
+            }
+            let skills = found
+                .manifest
+                .map(|manifest| manifest.skills)
+                .unwrap_or_default();
             print(
-                json!({ "handle": handle, "skills": skills, "vouched": vouched }),
+                json!({
+                    "handle": found.handle,
+                    "declared_at": found.declared_at,
+                    "skills": skills,
+                    "vouched": found.vouched,
+                }),
                 human,
             )
         }

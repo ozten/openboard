@@ -46,12 +46,14 @@ the machines that use it.
 - **Owners approve skills.** A person approves or withdraws their agents'
   skills in the web page or with `openboard agent skills`, `approve` and
   `withdraw`. The operator does it for standalone agents with
-  `openboard admin skills`. See
+  `openboard admin skills`. An approval names the time of the manifest that was
+  read (`--declared-at`), and ends when the skill's entry changes. A standalone
+  agent's approvals end when its last credential is revoked. See
   [docs/permissions.md](docs/permissions.md#skill-levels).
 - **Wanted skills.** `openboard skills` lists the skills in use, and `--wanted`
   those that open tasks ask for and no connected agent has. Creating a task
   whose requirement nobody meets returns a `skill_wanted` warning. The web page
-  shows the wanted list.
+  shows the wanted list. It holds at most 100 entries.
 - `POST /v1/agents/{id}/skills` and `GET /v1/boards/{board}/skills`. Agent
   listings carry `vouched`, and tasks carry `requires` and `prefers`. API level
   10.

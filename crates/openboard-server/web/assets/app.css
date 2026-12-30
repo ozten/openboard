@@ -638,6 +638,16 @@ textarea {
   font-weight: 600;
 }
 
+.skill-extra {
+  margin: 0.25rem 0 0 1rem;
+  overflow-wrap: anywhere;
+}
+
+.skill-extra ul {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
 .skill-actions {
   margin: 0.25rem 0 0.5rem 1rem;
 }

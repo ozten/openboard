@@ -115,6 +115,8 @@ pub enum OperatorError {
     PersonSkills(String),
     /// The skills cannot be vouched for as asked. Holds the reason.
     InvalidSkills(String),
+    /// The named agent declared again since its skills were read.
+    SkillsChanged(String),
     /// The database could not be read or written.
     Storage(String),
 }
@@ -155,6 +157,9 @@ impl fmt::Display for OperatorError {
                 "{name} is a person: people approve their own agents' skills"
             ),
             OperatorError::InvalidSkills(reason) => write!(f, "invalid skills: {reason}"),
+            OperatorError::SkillsChanged(name) => {
+                write!(f, "{name} changed its manifest since you read it")
+            }
             OperatorError::NoSuchCredential(id) => write!(f, "no credential has the ID {id}"),
             OperatorError::NoSuchPrincipal(name) => write!(f, "no agent or person is named {name}"),
             OperatorError::NoSuchGrant(id) => write!(f, "no grant has the ID {id}"),
@@ -615,10 +620,22 @@ fn ttl_ms(secs: u64) -> i64 {
     (secs.min(MAX_SECS) * 1000) as i64
 }
 
+/// A standalone agent's skills, as the operator reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSkills {
+    pub handle: String,
+    pub manifest: Option<Manifest>,
+    /// When `manifest` was declared: what [`vouch`] needs to approve.
+    pub declared_at: Option<String>,
+    /// The skill records, in the manifest's order.
+    pub vouched: Vec<SkillRecord>,
+}
+
 struct Standalone {
     id: String,
     handle: String,
     manifest: Option<String>,
+    declared_ms: Option<i64>,
 }
 
 fn standalone(conn: &Connection, name: &str) -> Result<Standalone> {
@@ -639,34 +656,33 @@ fn standalone(conn: &Connection, name: &str) -> Result<Standalone> {
         Some(ActorKind::Person) => return Err(OperatorError::PersonSkills(handle)),
         _ => return Err(OperatorError::NoSuchPrincipal(name.to_owned())),
     }
-    let manifest = manifests::latest(conn, &Of::Principal(&id))?.map(|(manifest, _)| manifest);
+    let (manifest, declared_ms) = manifests::latest(conn, &Of::Principal(&id))?.unzip();
     Ok(Standalone {
         id,
         handle,
         manifest,
+        declared_ms,
     })
 }
 
-fn skills_of(
-    conn: &Connection,
-    agent: Standalone,
-) -> Result<(String, Option<Manifest>, Vec<SkillRecord>)> {
-    let records = skills::records(conn, &Of::Principal(&agent.id), agent.manifest.as_deref())?;
+fn skills_of(conn: &Connection, agent: Standalone) -> Result<AgentSkills> {
+    let vouched = skills::records(conn, &Of::Principal(&agent.id), agent.manifest.as_deref())?;
     let manifest = agent
         .manifest
         .as_deref()
         .map(crate::manifest::decode)
         .transpose()
         .map_err(|error| OperatorError::Storage(error.to_string()))?;
-    Ok((agent.handle, manifest, records))
+    Ok(AgentSkills {
+        handle: agent.handle,
+        manifest,
+        declared_at: agent.declared_ms.map(rfc3339_from_ms),
+        vouched,
+    })
 }
 
-/// A standalone agent's handle, its manifest and its skill records, in the
-/// manifest's order.
-pub fn agent_skills(
-    data_dir: &Path,
-    name: &str,
-) -> Result<(String, Option<Manifest>, Vec<SkillRecord>)> {
+/// A standalone agent's manifest and skill records.
+pub fn agent_skills(data_dir: &Path, name: &str) -> Result<AgentSkills> {
     let (mut conn, schema) = open(data_dir, false)?;
     if matches!(schema, Schema::Old) {
         return Err(OperatorError::SkillsNeedMigration);
@@ -678,25 +694,34 @@ pub fn agent_skills(
 
 /// Approves skills of a standalone agent, or withdraws the approval, as the
 /// operator. Returns what [`agent_skills`] would afterwards.
+///
+/// Approving needs `declared_at` as [`agent_skills`] gave it, and fails with
+/// [`OperatorError::SkillsChanged`] when the agent declared again since.
+/// Withdrawing ignores it.
 pub fn vouch(
     data_dir: &Path,
     name: &str,
+    declared_at: Option<&str>,
     approve: &[String],
     withdraw: &[String],
-) -> Result<(String, Option<Manifest>, Vec<SkillRecord>)> {
+) -> Result<AgentSkills> {
     skills::check_names(approve, withdraw).map_err(OperatorError::InvalidSkills)?;
     let (mut conn, _, _) = open_network(data_dir)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let agent = standalone(&tx, name)?;
-    let live: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM credentials
-                         WHERE principal_id = ?1 AND parent_id IS NULL AND revoked_ms IS NULL)",
-        [&agent.id],
-        |row| row.get(0),
-    )?;
-    if !live {
+    if !approve.is_empty() {
+        if declared_at.is_none() {
+            return Err(OperatorError::InvalidSkills(
+                "approving needs the time the manifest was declared".to_owned(),
+            ));
+        }
+        if !skills::read_current(declared_at, agent.declared_ms) {
+            return Err(OperatorError::SkillsChanged(agent.handle));
+        }
+    }
+    if !approve.is_empty() && !identity::has_usable_credential(&tx, &agent.id, now_ms())? {
         return Err(OperatorError::InvalidSkills(format!(
-            "{} has no credential that is not revoked",
+            "{} has no credential that can still be used",
             agent.handle
         )));
     }
