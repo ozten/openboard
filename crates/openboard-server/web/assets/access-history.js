@@ -2,12 +2,12 @@
 
 import { patternTitle, presetName, verbsText, whoText } from "./access-groups.js";
 import * as api from "./api.js";
-import { h, timeElement } from "./dom.js";
+import { h, setText, timeElement } from "./dom.js";
 
 /** How many pages a refresh follows to reach what is already shown. */
 const CATCH_UP_PAGES = 5;
 
-function canText(verbs) {
+export function canText(verbs) {
   const preset = presetName(verbs);
   return preset === "Custom" ? `Custom (${verbsText(verbs)})` : preset;
 }
@@ -80,6 +80,7 @@ export function createHistory({ getBoard }) {
   /** Changes only what differs, so that the page stays where it is. */
   function render() {
     el.toggle.setAttribute("aria-expanded", String(open));
+    setText(el.toggle, open ? "Hide history" : "Show history");
     el.body.hidden = !open;
     let status = "";
     if (failed) {
@@ -89,7 +90,7 @@ export function createHistory({ getBoard }) {
     } else if (entries.length === 0) {
       status = "No changes to the grants you manage are recorded.";
     }
-    el.status.textContent = status;
+    setText(el.status, status);
     const have = new Map([...el.list.children].map((node) => [node.dataset.id, node]));
     let next = el.list.firstElementChild;
     for (const entry of entries || []) {
@@ -150,7 +151,18 @@ export function createHistory({ getBoard }) {
       if (!cursor) {
         return;
       }
-      const page = await api.listHistory(getBoard(), cursor);
+      let page;
+      try {
+        page = await api.listHistory(getBoard(), cursor);
+      } catch (error) {
+        if (error.code === "invalid_cursor" && still()) {
+          // Where it stopped is no longer the caller's to see: start over.
+          forget();
+          newest();
+          return;
+        }
+        throw error;
+      }
       if (!still()) {
         return;
       }

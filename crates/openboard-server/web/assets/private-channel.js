@@ -1,22 +1,32 @@
 // The Private choice of the thread form: the channel is made private first,
 // and the message is posted only into a channel known to be private.
 
+import { canText } from "./access-history.js";
+import { patternTitle, verbList, whoText } from "./access-groups.js";
 import * as api from "./api.js";
-import { verbList } from "./access-groups.js";
+import { setText } from "./dom.js";
 
 /**
- * Whether `grants` show that `channel` is closed to everyone and owned by
- * `handle`, as making it private leaves it.
+ * What `grants` show about `channel`. `known`: it is closed to everyone and
+ * owned by `handle`, as making it private leaves it. `others`: the grants
+ * there that give anything to anyone else.
  */
-export function ownsPrivate(grants, channel, handle) {
-  const there = grants.filter((grant) => grant.pattern === `${channel}/` && !grant.expired);
-  return (
-    there.some((grant) => grant.grantee === "everyone" && grant.verbs === "none") &&
-    there.some(
+export function privacy(grants, channel, handle) {
+  const here = grants.filter((grant) => !grant.expired && [channel, `${channel}/`].includes(grant.pattern));
+  const under = here.filter((grant) => grant.pattern === `${channel}/`);
+  const known =
+    under.some((grant) => grant.grantee === "everyone" && grant.verbs === "none") &&
+    under.some(
       (grant) => grant.grantee === handle && grant.created_by === handle && verbList(grant.verbs).includes("grant.manage"),
-    )
-  );
+    );
+  return { known, others: here.filter((grant) => grant.grantee !== handle && grant.verbs !== "none") };
 }
+
+/** Stands for the access of others, to tell whether it is still the same. */
+const signature = (others) =>
+  JSON.stringify(others.map((grant) => [grant.pattern, grant.grantee, grant.verbs, grant.expires_at]).sort());
+
+const accessText = (grant) => `${whoText(grant.grantee)}: ${canText(grant.verbs)} (${patternTitle(grant.pattern)})`;
 
 const failure = (message, next) => Object.assign(new Error(message), { next });
 
@@ -27,45 +37,77 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
     field: byId("new-thread-private-field"),
     box: byId("new-thread-private"),
     note: byId("new-thread-private-note"),
+    anyway: byId("new-thread-private-anyway"),
     drop: byId("new-thread-private-drop"),
   };
-  /** What the person asked for, whatever the box can show. */
+  /** The box as the person last left it, carried to the channel being typed. */
   let wanted = false;
-  /** By board and channel: "made", or "unknown" when the answer was lost. */
-  const attempts = new Map();
+  /**
+   * By board and channel, every channel a private message was meant for.
+   * `attempt` is null before the board was asked to make it, then "unknown",
+   * "made", "open" (others have access) or "gone" (no longer private).
+   */
+  const records = new Map();
 
   const keyOf = (board, channel) => `${board}\n${channel}`;
   const offered = () => getSession()?.mode === "network";
 
+  function recordOf(board, channel) {
+    const key = keyOf(board, channel);
+    if (!records.has(key)) {
+      records.set(key, { attempt: null, others: [], shown: null, accepted: null });
+    }
+    return records.get(key);
+  }
+
   function standing() {
     const channel = el.channel.value.trim();
-    const attempt = attempts.get(keyOf(getBoard(), channel));
+    const record = records.get(keyOf(getBoard(), channel));
+    const attempt = record?.attempt;
     const taken = !attempt && getChannels().some((other) => other.path === channel);
-    return { channel, attempt, taken };
+    return { channel, record, attempt, taken, asked: wanted || Boolean(record) };
+  }
+
+  function noteFor({ channel, record, attempt, taken, asked }) {
+    if (attempt === "made") {
+      return `The private channel ${channel} was created. Post thread sends your message there.`;
+    }
+    if (attempt === "unknown") {
+      return `The board has not confirmed that ${channel} was created private. Post thread checks again.`;
+    }
+    if (attempt === "gone") {
+      return `${channel} is no longer known to be private, so nothing is posted there.`;
+    }
+    if (attempt === "open") {
+      return `Others have access to ${channel} now. ${record.others.map(accessText).join("; ")}.`;
+    }
+    if (taken) {
+      const refused = asked ? " You asked for a private channel, so nothing is posted there." : "";
+      return `${channel} already exists, so it cannot be made private.${refused}`;
+    }
+    return asked
+      ? "Only you and your agents can use it until others are given access. " +
+          "Someone who manages a wider part of the board, or the operator, can do that; " +
+          "the board posts a notice in the channel when a manager lets themselves in."
+      : "";
   }
 
   function render() {
+    const now = standing();
+    const { attempt, taken, asked } = now;
+    const held = document.activeElement;
     el.field.hidden = !offered();
-    const { channel, attempt, taken } = standing();
     el.box.disabled = taken || Boolean(attempt);
-    el.box.checked = Boolean(attempt) || (wanted && !taken);
-    let note = "";
-    if (attempt === "made") {
-      note = `The private channel ${channel} was created. Post thread sends your message there.`;
-    } else if (taken) {
-      note = `${channel} already exists, so it cannot be made private.`;
-      note += wanted ? " You asked for a private channel, so nothing is posted there." : "";
-    } else if (el.box.checked) {
-      note =
-        "Only you and your agents can use it until others are given access. " +
-        "Someone who manages access to a wider part of the board can do that; " +
-        "if they let themselves in, the board posts a notice in the channel.";
+    el.box.checked = Boolean(attempt) || (!taken && asked);
+    setText(el.note, noteFor(now));
+    el.anyway.hidden = attempt !== "open";
+    el.drop.hidden = !((taken && asked) || attempt === "gone");
+    if ([el.box, el.anyway, el.drop].includes(held) && (held.disabled || held.hidden)) {
+      el.channel.focus();
     }
-    el.note.textContent = note;
-    el.drop.hidden = !(taken && wanted);
   }
 
-  async function isPrivate(board, channel) {
+  async function read(board, channel) {
     let grants;
     try {
       ({ grants } = await api.listGrants(board));
@@ -73,63 +115,103 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
       if (error.transient) {
         throw failure(`Could not check that ${channel} is private, so the message was not posted.`, error.message);
       }
-      return false;
+      return { known: false, others: [] };
     }
-    return ownsPrivate(grants, channel, getSession().actor.handle);
+    return privacy(grants, channel, getSession().actor.handle);
   }
 
-  /** Returns once `channel` is known to be private, making it if need be. */
-  async function secure(board, channel) {
-    const key = keyOf(board, channel);
-    const attempt = attempts.get(key);
-    if (attempt && (await isPrivate(board, channel))) {
-      attempts.set(key, "made");
-      return;
+  /** Lets a channel known to be private through, if who else has access was accepted. */
+  function admit(record, { others }, channel) {
+    const shown = signature(others);
+    if (others.length > 0 && record.accepted !== shown) {
+      Object.assign(record, { attempt: "open", others, shown, accepted: null });
+      throw failure(`Others have access to ${channel} now, so the message was not posted.`);
     }
-    if (attempt === "made") {
-      attempts.delete(key);
-      throw failure(`${channel} is no longer known to be private, so the message was not posted.`);
+    record.attempt = "made";
+  }
+
+  /** Returns once `channel` may be posted to as private, making it if need be. */
+  async function secure(board, channel) {
+    const record = recordOf(board, channel);
+    if (record.attempt) {
+      const found = await read(board, channel);
+      if (found.known) {
+        return admit(record, found, channel);
+      }
+      if (record.attempt !== "unknown") {
+        record.attempt = "gone";
+        throw failure(`${channel} is no longer known to be private, so the message was not posted.`);
+      }
     }
     try {
       await api.createChannel(board, { path: channel, private: true });
     } catch (error) {
-      const lost = error.transient && error.status !== 429;
-      if (lost) {
-        attempts.set(key, "unknown");
+      const unsure = error.transient || record.attempt === "unknown";
+      if (error.transient) {
+        record.attempt = "unknown";
       }
-      if (!((lost || attempt) && (await isPrivate(board, channel)))) {
-        if (lost) {
-          throw failure(
-            `The board did not confirm that ${channel} was created private, so the message was not posted.`,
-            "Post thread checks again.",
-          );
+      if (unsure) {
+        const found = await read(board, channel);
+        if (found.known) {
+          return admit(record, found, channel);
         }
-        attempts.delete(key);
-        throw failure(`The private channel was not created: ${error.message}`, error.next);
       }
+      if (error.transient) {
+        throw failure(
+          `The board did not confirm that ${channel} was created private, so the message was not posted.`,
+          error.message,
+        );
+      }
+      record.attempt = null;
+      throw failure(`The private channel was not created: ${error.message}`, error.next);
     }
-    attempts.set(key, "made");
+    // Posted to at once: nobody else has had time to matter.
+    record.attempt = "made";
+  }
+
+  function giveUp() {
+    wanted = false;
+    records.delete(keyOf(getBoard(), el.channel.value.trim()));
+    render();
   }
 
   el.box.addEventListener("change", () => {
-    wanted = el.box.checked;
+    if (!el.box.checked) {
+      return giveUp();
+    }
+    wanted = true;
+    const channel = el.channel.value.trim();
+    if (channel) {
+      recordOf(getBoard(), channel);
+    }
     render();
   });
   el.drop.addEventListener("click", () => {
-    wanted = false;
-    render();
+    giveUp();
     el.channel.focus();
   });
+  el.anyway.addEventListener("click", () => {
+    const { record } = standing();
+    record.accepted = record.shown;
+    el.box.form.requestSubmit();
+  });
   el.channel.addEventListener("input", render);
+  el.channel.addEventListener("change", () => {
+    const { channel, taken } = standing();
+    if (wanted && channel && !taken) {
+      recordOf(getBoard(), channel);
+    }
+  });
 
   return {
     render,
     /** Whether the message is meant for a private channel. */
-    wanted: () => offered() && (wanted || Boolean(standing().attempt)),
+    wanted: () => offered() && standing().asked,
     /** True, with the way out focused, when posting would not be private. */
     refuses() {
       render();
-      if (el.drop.hidden) {
+      const { taken, asked } = standing();
+      if (!(offered() && taken && asked)) {
         return false;
       }
       el.drop.focus();
@@ -140,7 +222,7 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
       try {
         await secure(board, channel);
       } finally {
-        if (attempts.has(keyOf(board, channel))) {
+        if (records.get(keyOf(board, channel))?.attempt) {
           onMade();
         }
         render();
@@ -154,14 +236,14 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
           error.next,
         );
       }
-      attempts.delete(keyOf(board, channel));
+      records.delete(keyOf(board, channel));
       wanted = false;
       render();
       return posted;
     },
     reset() {
       wanted = false;
-      attempts.clear();
+      records.clear();
       render();
     },
   };

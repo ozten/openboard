@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { entryText, merged } from "../assets/access-history.js";
-import { ownsPrivate } from "../assets/private-channel.js";
+import { privacy } from "../assets/private-channel.js";
 
 const date = (iso) => iso.slice(0, 10);
 const grant = (grantee, pattern, verbs, expires_at) => ({ grantee, pattern, verbs, expires_at });
@@ -48,13 +48,30 @@ test("newer entries are put before what is shown, and older pages stay", () => {
   assert.deepEqual(ids(merged([], null, list("b", "a"), "after-a")), ["ba", "after-a"]);
 });
 
-test("a channel is owned and private only with both grants", () => {
-  const closed = grant("everyone", "hr/", "none");
-  const mine = { ...grant("ada", "hr/", "all"), created_by: "ada" };
-  assert.ok(ownsPrivate([closed, mine], "hr", "ada"));
-  assert.ok(!ownsPrivate([mine], "hr", "ada"));
-  assert.ok(!ownsPrivate([closed], "hr", "ada"));
-  assert.ok(!ownsPrivate([closed, { ...mine, created_by: "bob" }], "hr", "ada"));
-  assert.ok(!ownsPrivate([{ ...closed, expired: true }, mine], "hr", "ada"));
-  assert.ok(!ownsPrivate([closed, mine], "hr/pay", "ada"));
+const closed = grant("everyone", "hr/", "none");
+const mine = { ...grant("ada", "hr/", "all"), created_by: "ada" };
+
+test("a channel is known to be private only with both grants", () => {
+  const known = (grants, channel = "hr") => privacy(grants, channel, "ada").known;
+  assert.ok(known([closed, mine]));
+  assert.ok(!known([mine]));
+  assert.ok(!known([closed]));
+  assert.ok(!known([closed, { ...mine, created_by: "bob" }]));
+  assert.ok(!known([{ ...closed, expired: true }, mine]));
+  assert.ok(!known([closed, mine], "hr/pay"));
+});
+
+test("whoever else is given anything at the channel is named", () => {
+  const others = (extra) => privacy([closed, mine, extra], "hr", "ada").others;
+  for (const extra of [grant("agents", "hr", "read"), grant("people", "hr/", "read"), grant("bob", "hr", "post")]) {
+    assert.deepEqual(others(extra), [extra]);
+  }
+  for (const extra of [
+    { ...grant("agents", "hr", "read"), expired: true },
+    grant("agents", "hr", "none"),
+    grant("agents", "hr/pay", "read"),
+    grant("ada", "hr", "read"),
+  ]) {
+    assert.deepEqual(others(extra), []);
+  }
 });

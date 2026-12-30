@@ -4,7 +4,7 @@ const ADA = "ada@example.com";
 const GRACE = "grace@example.com";
 
 const pane = (page) => threadList(page);
-const toggle = (page) => pane(page).getByRole("button", { name: "Show history" });
+const toggle = (page) => pane(page).getByRole("button", { name: /^(Show|Hide) history$/ });
 const history = (page) => pane(page).getByRole("region", { name: "History" });
 const entries = (page) => history(page).getByRole("listitem");
 const older = (page) => history(page).getByRole("button", { name: "Show older" });
@@ -51,7 +51,7 @@ test("the history tells what happened, and follows a change", async ({ page, pag
   await expect(entries(page)).toHaveCount(0);
 
   await toggle(page).click();
-  await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+  await expect(history(page).getByRole("button", { name: "Hide history" })).toHaveAttribute("aria-expanded", "true");
   await expect(entries(page)).toHaveText([
     /^The operator removed access for All agents in build and everything under it \(Read only\)\. /,
     /^The operator gave All agents Read only in build and everything under it\. /,
@@ -267,23 +267,23 @@ test("a lost answer is checked before anything is posted", async ({ page, pageEr
   expect(seen).toEqual(["channels", "messages"]);
 });
 
-test("a creation that never arrived posts nothing until it is made", async ({
-  page,
-  pageErrors,
-  networkBoard,
-}) => {
+for (const status of [503, 429]) {
+  test(`a creation answered ${status} posts nothing until it is made`, async ({ page, pageErrors, networkBoard }) => {
   await signInAs(page, pageErrors, networkBoard, MEMBER);
   const seen = writes(page);
   await page.route(`**${CHANNELS}`, (route) =>
-    route.request().method() === "POST" ? route.fulfill(busy) : route.continue(),
+    route.request().method() === "POST" ? route.fulfill({ ...busy, status }) : route.continue(),
   );
-  pageErrors.allow(503, CHANNELS);
+  pageErrors.allow(status, CHANNELS);
   pageErrors.allow(403, "/v1/boards/general/grants");
   await compose(page, "plans", "Only for us.");
   await post(page).click();
   await expect(problem(page)).toContainText("did not confirm that plans was created private");
   await expect(text(page)).toHaveValue("Only for us.");
   expect(seen).toEqual(["channels"]);
+  await expect(privateBox(page)).toBeChecked();
+  await expect(threadForm(page)).toContainText("has not confirmed that plans was created private");
+  await expect(threadForm(page)).not.toContainText("Only you and your agents");
 
   await page.unroute(`**${CHANNELS}`);
   pageErrors.allow(403, "/v1/boards/general/grants");
@@ -291,6 +291,7 @@ test("a creation that never arrived posts nothing until it is made", async ({
   await expect(sent(page)).toContainText("Only for us.");
   expect(seen).toEqual(["channels", "channels", "messages"]);
 });
+}
 
 for (const answer of ["refused", "lost"]) {
   test(`a channel someone else made meanwhile gets no message when the answer is ${answer}`, async ({
@@ -364,4 +365,120 @@ test("a local board offers no private channel", async ({ page, localBoard }) => 
   await channels(page).getByRole("button", { name: "New channel" }).click();
   await expect(threadForm(page)).toBeVisible();
   await expect(privateBox(page)).toBeHidden();
+});
+
+async function failOnce(page, pageErrors) {
+  await page.route(`**${MESSAGES}`, (route) => route.fulfill(busy));
+  pageErrors.allow(503, MESSAGES);
+  await compose(page, "plans", "Only for us.");
+  await post(page).click();
+  await expect(problem(page)).toContainText("was not posted: The board is busy.");
+  await page.unroute(`**${MESSAGES}`);
+}
+
+test("access given to others meanwhile is shown, and accepted only as shown", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await networkBoard.agent("bot");
+  await signInAs(page, pageErrors, networkBoard, MEMBER);
+  const seen = writes(page);
+  await failOnce(page, pageErrors);
+  await networkBoard.grant("plans", "agents", "read");
+
+  await post(page).click();
+  await expect(problem(page)).toContainText("Others have access to plans now, so the message was not posted.");
+  await expect(threadForm(page)).toContainText("All agents: Read only (plans only).");
+  const anyway = threadForm(page).getByRole("button", { name: "Post anyway" });
+  await expect(anyway).toBeVisible();
+  await shot(page, "private-channel-others");
+  await post(page).click();
+  await expect(problem(page)).toContainText("Others have access to plans now");
+
+  await networkBoard.grant("plans/", "people", "read");
+  await anyway.click();
+  await expect(threadForm(page)).toContainText("All people: Read only (plans and everything under it)");
+  expect(seen).toEqual(["channels", "messages"]);
+
+  await anyway.click();
+  await expect(sent(page)).toContainText("Only for us.");
+  expect(seen).toEqual(["channels", "messages", "messages"]);
+});
+
+test("what was meant to be private stays so while another channel is written to", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await signInAs(page, pageErrors, networkBoard, MEMBER);
+  const seen = writes(page);
+  await failOnce(page, pageErrors);
+  await channelField(page).fill("other");
+  await privateBox(page).uncheck();
+  await channelField(page).fill("plans");
+  await expect(privateBox(page)).toBeChecked();
+
+  const { grants } = await page.evaluate(async () => (await fetch("/v1/boards/general/grants")).json());
+  for (const grant of grants.filter((grant) => grant.pattern === "plans/")) {
+    await networkBoard.ungrant(grant.id);
+  }
+  // Nothing is left that the person manages.
+  pageErrors.allow(403, "/v1/boards/general/grants");
+  pageErrors.allow(403, "/v1/boards/general/grants");
+  pageErrors.allow(403, "/v1/boards/general/grants");
+  for (let press = 0; press < 2; press += 1) {
+    await post(page).click();
+    await expect(problem(page)).toContainText("plans is no longer known to be private");
+    await expect(post(page)).toBeEnabled();
+  }
+  expect(seen).toEqual(["channels", "messages"]);
+  await expect(threadForm(page).getByRole("button", { name: "Give up on private" })).toBeVisible();
+});
+
+test("focus stays in the form when Private is taken from under it", async ({ page, pageErrors, networkBoard }) => {
+  const bot = await networkBoard.agent("bot");
+  await networkBoard.grant("*", "bot", "read,post,create");
+  await signInAs(page, pageErrors, networkBoard, MEMBER);
+  await compose(page, "plans", "Only for us.");
+  await privateBox(page).focus();
+  await bot.post("plans", { text: "Open to all." });
+  await expect(privateBox(page)).toBeDisabled();
+  await expect(channelField(page)).toBeFocused();
+});
+
+test("older entries that cannot be continued start over from the newest", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  const grants = [["*", ADA, "all"]];
+  for (let n = 10; n < 62; n += 1) {
+    grants.push([`c${n}`, "agents", "read"]);
+  }
+  await openAccess(page, pageErrors, networkBoard, grants);
+  await toggle(page).click();
+  await expect(entries(page)).toHaveCount(50);
+  await page.route("**/grants/history?cursor=*", (route) =>
+    route.fulfill({ status: 400, json: { error: { code: "invalid_cursor", message: "No such cursor." } } }),
+  );
+  pageErrors.allow(400, "/v1/boards/general/grants/history");
+  await networkBoard.grant("newer", "agents", "read");
+  await older(page).click();
+  await expect(entries(page).first()).toContainText("in newer only");
+  await expect(entries(page)).toHaveCount(50);
+  await expect(history(page).getByRole("status")).toBeEmpty();
+});
+
+test("the history goes when the person manages nothing any more", async ({ page, pageErrors, networkBoard }) => {
+  const [mine] = await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["*", "people", "read"],
+  ]);
+  await toggle(page).click();
+  await expect(entries(page)).toHaveCount(2);
+  await networkBoard.ungrant(mine);
+  await refresh(page);
+  await expect(pane(page).getByText("You do not manage access on this board.")).toBeVisible();
+  await expect(page.locator("#access-history-list li")).toHaveCount(0);
 });

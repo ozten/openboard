@@ -102,7 +102,9 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     if (changed) {
       render();
     }
-    if (listed.length > 0) {
+    if (listed.length === 0) {
+      history.reset();
+    } else {
       history.refresh(JSON.stringify(ownGrants(listed)));
       refreshAgents(read, board);
     }
