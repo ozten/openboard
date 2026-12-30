@@ -8,10 +8,13 @@ use std::sync::Arc;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::authz::Action;
-use crate::grants::{Grant, Grantee, Group, Pattern, Verbs};
+use crate::grants::{Grant, Grantee, Group, Pattern, Verb, Verbs};
 use crate::identity;
 use crate::names::{self, board_key};
 use crate::time::now_ms;
+
+mod history;
+pub(crate) use history::{Entry as PastEntry, History};
 
 /// From `user_version` 4 to 5: grants. A removed grant keeps its row, with
 /// who removed it and when, so the table is also the log of grant changes.
@@ -43,6 +46,16 @@ CREATE TABLE profile_limits (
     set_ms       INTEGER NOT NULL,
     PRIMARY KEY (principal_id, board_id, profile)
 );
+";
+
+/// From `user_version` 13 to 14: which grant a change replaced, and the
+/// indexes the history is read by. Earlier changes stay a removal and an
+/// addition.
+pub(crate) const MIGRATE_V13_TO_V14: &str = "
+ALTER TABLE grants ADD COLUMN replaces TEXT;
+CREATE INDEX grants_by_creation ON grants(board_id, created_ms);
+CREATE INDEX grants_by_removal ON grants(board_id, removed_ms) WHERE removed_ms IS NOT NULL;
+CREATE INDEX grants_by_replaced ON grants(replaces) WHERE replaces IS NOT NULL;
 ";
 
 /// The `meta` key of the instance's access mode.
@@ -839,6 +852,10 @@ fn apply(
                 .map_err(refused)?;
             remove(tx, board_id, id, &by.actor.handle)?;
             new.id = write(&new)?;
+            tx.execute(
+                "UPDATE grants SET replaces = ?1 WHERE id = ?2",
+                [id, &new.id],
+            )?;
             let grant = read_back(&new.id)?;
             after.retain(|grant| grant.id != *id);
             after.push(new);
@@ -873,6 +890,11 @@ pub(crate) fn grantee_name(stored: &StoredGrant) -> String {
         Grantee::Group(group) => group.name().to_owned(),
         Grantee::Everyone => "everyone".to_owned(),
     }
+}
+
+/// Whether `issuer` may see and manage grants at `pattern`.
+fn manages(held: &[Grant], issuer: &IssuerSpec, pattern: &Pattern, now: i64) -> bool {
+    issuer.check(|iss| crate::grants::authority(held, iss, pattern, Verbs::NONE, now).is_ok())
 }
 
 /// The notice (Z9) for a change that opens channels to the one who made it.
@@ -1095,13 +1117,35 @@ impl super::Store {
         let now = now_ms();
         Ok(stored
             .into_iter()
-            .filter(|stored| {
-                issuer.check(|iss| {
-                    crate::grants::authority(&held, iss, &stored.grant.pattern, Verbs::NONE, now)
-                        .is_ok()
-                })
-            })
+            .filter(|stored| manages(&held, issuer, &stored.grant.pattern, now))
             .collect())
+    }
+
+    /// Up to `limit` entries of the history of `board`'s grants at patterns
+    /// `issuer` may manage now, newest first, those after the entry `after`.
+    /// `None` when `after` names no entry.
+    pub(crate) fn grant_history(
+        &self,
+        board: &super::BoardRef,
+        issuer: &IssuerSpec,
+        after: Option<&str>,
+        limit: u32,
+    ) -> super::Result<Option<History>> {
+        let conn = self.conn();
+        let now = now_ms();
+        // Only a grant with `grant.manage` can give authority, so the others
+        // need not be looked through for every pattern.
+        let held: Vec<Grant> = board_grants(&conn, board.id)?
+            .into_iter()
+            .map(|stored| stored.grant)
+            .filter(|grant| grant.verbs.contains(Verb::GrantManage))
+            .collect();
+        let manages_now = held
+            .iter()
+            .any(|grant| manages(&held, issuer, &grant.pattern, now));
+        history::read(&conn, board.id, after, limit, manages_now, |pattern| {
+            manages(&held, issuer, pattern, now)
+        })
     }
 
     /// The principal with this handle, as a subject of grants, with its

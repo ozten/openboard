@@ -98,6 +98,66 @@ pub struct GrantList {
     pub grants: Vec<Grant>,
 }
 
+/// `GET` tells what happened to the grants: a [`HistoryList`], newest first.
+/// `limit` (default 50, at most 200) and `cursor` page it, and a cursor this
+/// board did not give is refused with
+/// [`codes::INVALID_CURSOR`](crate::codes::INVALID_CURSOR).
+pub fn grant_history_path(board: &str) -> String {
+    format!("/v1/boards/{board}/grants/history")
+}
+
+/// Entries at patterns the caller may manage now, as [`GrantList`] chooses
+/// grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryList {
+    pub entries: Vec<HistoryEntry>,
+    /// Continues with older entries; absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryAction {
+    Added,
+    Changed,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// Stays the same from one reading to the next.
+    pub id: String,
+    pub at: String,
+    /// The handle that did it, or `operator`.
+    pub by: String,
+    /// A change made before the board recorded which grant it replaced shows
+    /// as a removal and an addition.
+    pub action: HistoryAction,
+    /// The grant added or removed, or what it became.
+    pub grant: HistoryGrant,
+    /// For `changed`, what it held until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<HistoryTerms>,
+}
+
+/// A grant as it was at an entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryGrant {
+    pub pattern: String,
+    pub grantee: String,
+    pub verbs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryTerms {
+    pub verbs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
 /// The body of `POST /v1/boards/{board}/grants`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewGrant {

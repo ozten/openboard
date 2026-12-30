@@ -14,20 +14,21 @@ use axum::Json;
 use openboard_api::codes;
 use openboard_api::grants::{
     ChangeGrant, ChannelCreated, Explained, Grant as GrantView, GrantChanged, GrantEffect,
-    GrantList, GrantPreview, NewChannel, NewGrant, PreviewGrant,
+    GrantList, GrantPreview, HistoryAction, HistoryEntry, HistoryGrant, HistoryList, HistoryTerms,
+    NewChannel, NewGrant, PreviewGrant,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
 use super::{
-    bad_path, bad_query, invalid_channel, read_json, ApiResult, AppError, AppState, Caller,
-    Identity, Shared,
+    bad_path, bad_query, invalid_channel, page_size, read_json, ApiResult, AppError, AppState,
+    Caller, Identity, Shared,
 };
 use crate::authz::Action;
 use crate::grants::{self, Grant, GrantError, Pattern, Verbs};
 use crate::names;
 use crate::store::grants::{
-    grantee_name, GrantFailure, GrantRequest, IssuerSpec, StoredGrant, Who,
+    grantee_name, GrantFailure, GrantRequest, IssuerSpec, PastEntry, StoredGrant, Who,
 };
 use crate::store::BoardRef;
 use crate::time::{ms_from_rfc3339, now_ms, rfc3339_from_ms};
@@ -166,6 +167,86 @@ pub(super) async fn list_grants(
     Ok(Json(GrantList {
         grants: grants.iter().map(|stored| view(stored, now)).collect(),
     }))
+}
+
+const DEFAULT_HISTORY_PAGE: u32 = 50;
+const MAX_HISTORY_PAGE: u32 = 200;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct HistoryQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+/// `GET /v1/boards/{board}/grants/history`: what happened to the grants the
+/// caller may manage, answered as [`list_grants`] answers.
+pub(super) async fn grant_history(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    board: Result<Path<String>, PathRejection>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> ApiResult<Json<HistoryList>> {
+    let caller = state.caller(&identity, &headers).await?;
+    if state.mode == Mode::Local {
+        return Err(no_grants_here());
+    }
+    let board = state.board(&caller, board).await?;
+    let Query(query) = query.map_err(bad_query)?;
+    let limit = page_size(query.limit, DEFAULT_HISTORY_PAGE, MAX_HISTORY_PAGE)?;
+    let issuer = issuer(&caller, &board.name)?;
+    let prefix = format!("gh_{}_", board.tag);
+    let after = query
+        .cursor
+        .map(|cursor| {
+            let id = cursor.strip_prefix(&prefix).map(str::to_owned);
+            id.ok_or_else(AppError::invalid_cursor)
+        })
+        .transpose()?;
+    let listed = board.clone();
+    let history = state
+        .db(move |state| {
+            state
+                .store
+                .grant_history(&listed, &issuer, after.as_deref(), limit)
+        })
+        .await?
+        .ok_or_else(AppError::invalid_cursor)?;
+    if history.entries.is_empty() && !history.manages_now {
+        state.require(&caller, Action::Read, &board.name, None)?;
+    }
+    let next_cursor = match history.entries.last() {
+        Some(last) if history.more => Some(format!("{prefix}{}", last.id)),
+        _ => None,
+    };
+    Ok(Json(HistoryList {
+        entries: history.entries.into_iter().map(past).collect(),
+        next_cursor,
+    }))
+}
+
+fn past(entry: PastEntry) -> HistoryEntry {
+    let action = match (entry.removed, &entry.before) {
+        (true, _) => HistoryAction::Removed,
+        (false, Some(_)) => HistoryAction::Changed,
+        (false, None) => HistoryAction::Added,
+    };
+    HistoryEntry {
+        id: entry.id,
+        at: rfc3339_from_ms(entry.at),
+        by: entry.by,
+        action,
+        grant: HistoryGrant {
+            pattern: entry.pattern.to_string(),
+            grantee: entry.grantee,
+            verbs: entry.terms.verbs.to_string(),
+            expires_at: entry.terms.expires_ms.map(rfc3339_from_ms),
+        },
+        before: entry.before.map(|before| HistoryTerms {
+            verbs: before.verbs.to_string(),
+            expires_at: before.expires_ms.map(rfc3339_from_ms),
+        }),
+    }
 }
 
 fn invalid(why: &str) -> AppError {
