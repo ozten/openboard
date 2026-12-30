@@ -575,6 +575,7 @@ test("an end date for the last manager asks for the board's name", async ({ page
   await save(page).click();
 
   await expect(confirmation(page)).toContainText(/From .+, nobody will manage the whole board\./);
+  await expect(boardName(confirmation(page))).toHaveAccessibleDescription(/nobody will manage the whole board/);
   const yes = confirmation(page).getByRole("button", { name: "Yes, save" });
   await expect(yes).toBeDisabled();
   await boardName(confirmation(page)).fill("generally");
@@ -617,6 +618,7 @@ test("a removal's typed name is cleared when its effect changes", async ({ page,
   ]);
   await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
   await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(boardName(removal(page))).toHaveAccessibleDescription(/nobody will manage the whole board/i);
   await boardName(removal(page)).fill("general");
 
   await setHidden(page, true);
@@ -627,3 +629,100 @@ test("a removal's typed name is cleared when its effect changes", async ({ page,
   await expect(boardName(removal(page))).toHaveValue("");
   await expect(removal(page).getByRole("button", { name: "Yes, remove" })).toBeDisabled();
 });
+
+test("a date that moves with the clock is updated under the typed name", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  let later = 0;
+  await page.route("**/grants/preview", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.unmanaged_from = new Date(Date.parse(json.unmanaged_from) + later).toISOString();
+    await route.fulfill({ response, json });
+  });
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Change access/ }).click();
+  await until(page).selectOption("7");
+  await page.clock.runFor(500);
+  await save(page).click();
+  const warning = confirmation(page).getByText(/nobody will manage/);
+  const first = await warning.textContent();
+  await boardName(confirmation(page)).fill("gener");
+
+  later = 86_400_000;
+  await setHidden(page, true);
+  await networkBoard.grant("ops/", "agents", "read");
+  await setHidden(page, false);
+  await expect(group(page, "ops and everything under it")).toBeVisible();
+  await page.clock.runFor(500);
+
+  await expect(warning).not.toHaveText(first);
+  await expect(boardName(confirmation(page))).toHaveValue("gener");
+  await expect(boardName(confirmation(page))).toBeFocused();
+});
+
+test("the caret stays put in the name field when the list is read again", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  const field = boardName(removal(page));
+  await field.fill("genral");
+  await field.evaluate((input) => input.setSelectionRange(3, 3));
+
+  await setHidden(page, true);
+  await networkBoard.grant("ops/", "agents", "read");
+  await setHidden(page, false);
+  await expect(group(page, "ops and everything under it")).toBeVisible();
+  await expect(field).toBeFocused();
+  await field.press("e");
+  await expect(field).toHaveValue("general");
+});
+
+for (const action of ["removal", "change"]) {
+  test(`a ${action} that would now leave nobody managing asks for the board's name`, async ({
+    page,
+    pageErrors,
+    networkBoard,
+  }) => {
+    await networkBoard.signInLink(GRACE);
+    const [mine, other] = await openAccess(page, pageErrors, networkBoard, [
+      ["*", ADA, "all"],
+      ["*", GRACE, "all"],
+      ["*", "people", "read"],
+    ]);
+    const own = row(page, "Whole board", ADA);
+    let confirm;
+    let asked;
+    if (action === "removal") {
+      await own.getByRole("button", { name: /^Remove access/ }).click();
+      await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+      confirm = removal(page).getByRole("button", { name: "Yes, remove" });
+      asked = removal(page);
+    } else {
+      await own.getByRole("button", { name: /^Change access/ }).click();
+      await can(page).selectOption("Read only");
+      await page.clock.runFor(500);
+      await save(page).click();
+      confirm = confirmation(page).getByRole("button", { name: "Yes, save" });
+      asked = confirmation(page);
+    }
+    await expect(confirm).toBeEnabled();
+    await expect(boardName(asked)).toHaveCount(0);
+
+    await networkBoard.ungrant(other);
+    pageErrors.allow(409, `/v1/boards/general/grants/${mine}`);
+    await confirm.click();
+    await expect(row(page, "Whole board", GRACE)).toHaveCount(0);
+    await page.clock.runFor(500);
+
+    await expect(asked).toContainText("Access changed while you were confirming.");
+    await expect(asked).toContainText("Nobody will manage the whole board.");
+    await expect(confirm).toBeDisabled();
+    await expect(own).toContainText("Manage");
+    await boardName(asked).fill("general");
+    await confirm.click();
+    await expect(saved(page)).toBeVisible();
+  });
+}

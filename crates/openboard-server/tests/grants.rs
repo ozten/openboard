@@ -12,7 +12,7 @@ use openboard_api::grants::{
     ChannelCreated, Explained, Grant, GrantChanged, GrantEffect, GrantList, GrantPreview,
 };
 use openboard_api::{codes, Thread};
-use openboard_server::operator;
+use openboard_server::operator::{self, InviteOptions};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
@@ -618,6 +618,74 @@ async fn a_board_left_to_a_manager_who_ends_is_left_unmanaged() {
     .unwrap();
     let told = previewed(&board, &admin, json!({ "remove": { "id": own } })).await;
     assert!(told.leaves_unmanaged && told.loses_manage);
+    let grants = all_grants(&board, &admin).await;
+    let other = grants.iter().find(|g| g.grantee == "other").unwrap();
+    assert_eq!(told.unmanaged_from, other.expires_at);
+}
+
+#[tokio::test]
+async fn a_manager_that_can_no_longer_act_keeps_no_board_managed() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("gone").await;
+    let own = board.grant("*", "admin", "all");
+    board.grant("*", "gone", "all");
+    board.grant("*", "services", "all");
+    board.grant("*", "people", "all");
+    let removal = json!({ "remove": { "id": own } });
+    let alone = || async { previewed(&board, &admin, removal.clone()).await };
+
+    assert!(!alone().await.leaves_unmanaged);
+    operator::revoke_principal(&board.data_dir(), "gone").unwrap();
+    let told = alone().await;
+    assert!(told.leaves_unmanaged && told.unmanaged_from.is_none());
+    // A group counts once it has a member that can act.
+    let email = "eve@example.com";
+    operator::create_person_invite(&board.data_dir(), email, &InviteOptions::default()).unwrap();
+    assert!(!alone().await.leaves_unmanaged);
+    operator::revoke_principal(&board.data_dir(), email).unwrap();
+    assert!(alone().await.leaves_unmanaged);
+}
+
+async fn remove_if_managed(board: &Board, token: &str, id: &str, query: &str) -> reqwest::Response {
+    board
+        .http
+        .delete(board.at(&format!("/v1/boards/general/grants/{id}{query}")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_conditional_change_is_refused_when_nobody_would_manage_the_board() {
+    let board = Board::closed().await;
+    let first = board.enrol("first").await;
+    let second = board.enrol("second").await;
+    let of_first = board.grant("*", "first", "all");
+    let of_second = board.grant("*", "second", "all");
+
+    let removed = remove_if_managed(&board, &first, &of_first, "?keep_managed=true").await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    let before = all_grants(&board, &second).await;
+
+    let removal = remove_if_managed(&board, &second, &of_second, "?keep_managed=true").await;
+    error_of(removal, StatusCode::CONFLICT, codes::LEAVES_UNMANAGED).await;
+    for body in [
+        json!({ "verbs": "read" }),
+        json!({ "expires_in_secs": 3600 }),
+    ] {
+        let url = format!("/v1/boards/general/grants/{of_second}?keep_managed=true");
+        let change = board.http.put(board.at(&url)).bearer_auth(&second);
+        let change = change.json(&body).send().await.unwrap();
+        error_of(change, StatusCode::CONFLICT, codes::LEAVES_UNMANAGED).await;
+    }
+    let unclear = remove_if_managed(&board, &second, &of_second, "?keep_managed=perhaps").await;
+    assert_eq!(unclear.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(all_grants(&board, &second).await, before);
+
+    let anyway = remove_if_managed(&board, &second, &of_second, "").await;
+    assert_eq!(anyway.status(), StatusCode::OK);
 }
 
 #[tokio::test]

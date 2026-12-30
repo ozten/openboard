@@ -1648,6 +1648,7 @@ textarea {
 
 .access-name input {
   display: block;
+  margin-top: 0.25rem;
   width: 100%;
   max-width: 24rem;
 }

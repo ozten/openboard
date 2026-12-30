@@ -115,10 +115,13 @@ the machines that use it.
   ends your own right to manage, leaves nobody managing the board, takes
   `read` from you, or opens channels to you, now or later.
   Where nobody would manage the board, you type its name to confirm.
+  Managers who can no longer act do not count.
 - `PUT /v1/boards/{board}/grants/{id}` changes a grant's verbs or end in one
   step. Bringing an end forward takes what removing the grant takes. `POST
   /v1/boards/{board}/grants/preview` answers what an addition, change or
-  removal would do, without making it. API level 13.
+  removal would do, without making it, with `unmanaged_from` for when nobody
+  would manage the board. `?keep_managed=true` on a change or removal refuses
+  it with `leaves_unmanaged` if nobody would. API level 13.
 - The notice for an administrator's own access (`board.notice=access_granted`)
   is also posted when the access starts later, as a grant ends.
 - **Explaining access in an area you manage.** Explaining someone else's access

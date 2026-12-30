@@ -9,7 +9,6 @@ import {
   endingEffectText,
   endingText,
   granteeOf,
-  lockoutStart,
   namesBoard,
   moreText,
   patternFor,
@@ -139,20 +138,10 @@ test("more later moments than are listed are mentioned", () => {
   assert.equal(moreText("ada"), "More changes follow for ada after that.");
 });
 
-test("a later lockout says from when if the preview does", () => {
-  const grant = (id, more) => ({ id, pattern: "*", grantee: "ada", verbs: "all", expired: false, ...more });
-  const until = { who: "ada", before: "all", after: "all", until: "then" };
-  const start = (operation, effects, grants) => lockoutStart(operation, { effects }, grants, (iso) => `day ${iso}`);
-  const shorten = { change: { id: "g1", verbs: "all", expires_in_secs: 60 } };
-
-  assert.equal(start({ remove: { id: "g1" } }, [], [grant("g1")]), null);
-  assert.equal(start({ change: { id: "g1", verbs: "read" } }, [], [grant("g1")]), null);
-  assert.equal(start({ remove: { id: "g1" } }, [], [grant("g1"), grant("g2", { expired: true })]), null);
-  assert.equal(start(shorten, [until], [grant("g1")]), "From day then");
-  assert.equal(start(shorten, [], [grant("g1")]), "Once the grant ends");
-  assert.equal(start(shorten, [until], [grant("g1"), grant("g2")]), "Once the grant ends");
-  assert.equal(start({ remove: { id: "g1" } }, [], [grant("g1"), grant("g2")]), "Once the grant ends");
-  assert.match(warningTexts({ leaves_unmanaged: true }, "Once the grant ends")[0], /^Once the grant ends, nobody will/);
+test("a board unmanaged later is said from when", () => {
+  const preview = { leaves_unmanaged: true, unmanaged_from: "2027-01-06T00:00:00Z" };
+  const [text] = warningTexts(preview, () => "6 Jan");
+  assert.match(text, /^From 6 Jan, nobody will manage the whole board\./);
 });
 
 test("the board is named exactly, give or take spaces around it", () => {

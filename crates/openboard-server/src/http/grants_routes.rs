@@ -49,6 +49,11 @@ pub(super) fn grant_error(error: GrantFailure) -> AppError {
         .next("check the name; agents and people are enrolled by the board's operator"),
         GrantFailure::NoSuchGrant => AppError::new(codes::NOT_FOUND, "no such grant on this board")
             .next("list the grants you manage with `openboard grants`"),
+        GrantFailure::LeavesUnmanaged => AppError::new(
+            codes::LEAVES_UNMANAGED,
+            "nobody would manage the whole board after this change, so it was not made",
+        )
+        .next("repeat the request without keep_managed to make it anyway"),
         GrantFailure::ChannelExists => AppError::new(
             codes::CHANNEL_EXISTS,
             "the channel or a channel under it exists, or a grant already reaches it",
@@ -225,14 +230,16 @@ async fn make_change(
     caller: &Caller,
     board: BoardRef,
     request: GrantRequest,
+    keep_managed: bool,
 ) -> ApiResult<GrantChanged> {
     let issuer = changing_issuer(caller, &board.name)?;
     let writer = caller.writer();
     let made = state
         .db(move |state| {
-            let made = state
-                .store
-                .change_grants(&board, &writer, &issuer, &request)?;
+            let made =
+                state
+                    .store
+                    .change_grants(&board, &writer, &issuer, &request, keep_managed)?;
             if let Some(seq) = made.seq {
                 state.hub.publish(board.id, seq);
             }
@@ -260,16 +267,23 @@ pub(super) async fn add_grant(
     }
     let board = state.board(&caller, board).await?;
     let request = addition(body_of(&headers, body)?)?;
-    let made = make_change(&state, &caller, board, request).await?;
+    let made = make_change(&state, &caller, board, request, false).await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-/// `PUT /v1/boards/{board}/grants/{id}`.
+#[derive(Debug, Deserialize)]
+pub(super) struct Condition {
+    #[serde(default)]
+    keep_managed: bool,
+}
+
+/// `PUT /v1/boards/{board}/grants/{id}[?keep_managed=true]`.
 pub(super) async fn change_grant(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
     headers: HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
+    condition: Result<Query<Condition>, QueryRejection>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<GrantChanged>> {
     let caller = state.caller(&identity, &headers).await?;
@@ -278,16 +292,20 @@ pub(super) async fn change_grant(
     }
     let Path((board_name, id)) = path.map_err(|_| bad_path())?;
     let board = state.board_named(&caller, &board_name).await?;
+    let Query(condition) = condition.map_err(bad_query)?;
     let request = alteration(id, body_of(&headers, body)?)?;
-    Ok(Json(make_change(&state, &caller, board, request).await?))
+    Ok(Json(
+        make_change(&state, &caller, board, request, condition.keep_managed).await?,
+    ))
 }
 
-/// `DELETE /v1/boards/{board}/grants/{id}`.
+/// `DELETE /v1/boards/{board}/grants/{id}[?keep_managed=true]`.
 pub(super) async fn remove_grant(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
     headers: HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
+    condition: Result<Query<Condition>, QueryRejection>,
 ) -> ApiResult<Json<GrantChanged>> {
     let caller = state.caller(&identity, &headers).await?;
     if state.mode == Mode::Local {
@@ -295,8 +313,11 @@ pub(super) async fn remove_grant(
     }
     let Path((board_name, id)) = path.map_err(|_| bad_path())?;
     let board = state.board_named(&caller, &board_name).await?;
+    let Query(condition) = condition.map_err(bad_query)?;
     let request = GrantRequest::Remove { id };
-    Ok(Json(make_change(&state, &caller, board, request).await?))
+    Ok(Json(
+        make_change(&state, &caller, board, request, condition.keep_managed).await?,
+    ))
 }
 
 /// `POST /v1/boards/{board}/grants/preview`: what a change would do, refused
@@ -357,7 +378,10 @@ pub(super) async fn preview_grant(
         loses_read: forecast.loses_read,
         opens_reading: forecast.opens_reading,
         loses_manage: forecast.loses_manage,
-        leaves_unmanaged: forecast.leaves_unmanaged,
+        leaves_unmanaged: forecast.unmanaged.is_some(),
+        unmanaged_from: forecast
+            .unmanaged
+            .and_then(|(from, at_once)| (!at_once).then(|| rfc3339_from_ms(from))),
     }))
 }
 

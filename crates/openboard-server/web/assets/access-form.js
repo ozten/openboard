@@ -151,33 +151,14 @@ export function endingText({ change: altered }) {
   return altered.no_expiry ? "The grant will have no end date." : null;
 }
 
-const manages = (verbs) => verbList(verbs).includes("grant.manage");
-
-/**
- * When a change that leaves the whole board unmanaged does so: null for at
- * once, and otherwise how the warning begins. `grants` are those before the
- * change, and `date` words a moment.
- */
-export function lockoutStart({ change, remove }, { effects }, grants, date) {
-  const id = change ? change.id : remove && remove.id;
-  const others = grants.some(
-    (grant) =>
-      grant.id !== id && grant.pattern === "*" && grant.grantee !== "everyone" && !grant.expired && manages(grant.verbs),
-  );
-  if (!others && !(change && manages(change.verbs))) {
-    return null;
-  }
-  const dated = !others && effects.find((effect) => effect.until && manages(effect.before));
-  return dated ? `From ${date(dated.until)}` : "Once the grant ends";
-}
-
 /** What must be typed to confirm is the board's name. */
 export function namesBoard(typed, board) {
   return typed.trim() === board;
 }
 
-export function warningTexts(preview, start = null) {
-  const nobody = start ? `${start}, nobody` : "Nobody";
+/** `date` words the moment from which the board would be unmanaged. */
+export function warningTexts(preview, date = String) {
+  const nobody = preview.unmanaged_from ? `From ${date(preview.unmanaged_from)}, nobody` : "Nobody";
   const restore = preview.leaves_unmanaged
     ? ""
     : " Someone else who manages access there, or the operator, can restore it.";

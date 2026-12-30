@@ -57,7 +57,7 @@ away the `post` that Grace had from the whole board.
 | Manage | `all` |
 | No access | `none` |
 
-The page asks for a second confirmation in three cases:
+The page asks for a second confirmation in four cases:
 
 - The change removes your own right to manage, while others still manage. The
   confirmation is a plain one.
@@ -65,6 +65,7 @@ The page asks for a second confirmation in three cases:
   board's name to confirm. The operator can restore a manager on the server.
   Setting or shortening an end date that does this, at that date, is the same
   case.
+- The change takes away your own right to read somewhere.
 - The change lets you read a channel you could not read before. The board then
   posts its usual notice in that channel (Z9).
 

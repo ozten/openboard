@@ -2,7 +2,7 @@
 //! the grants a new board starts with, and the snapshot requests are
 //! authorized against. The rules themselves are in [`crate::grants`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -370,6 +370,28 @@ fn principal_kind(
         .map(|kind| kind.and_then(|kind| identity::parse_actor_kind(&kind)))
 }
 
+/// [`crate::grants::unmanaged_from`] for a change just applied, counting only
+/// the managers that can still act.
+fn unmanaged_from(conn: &Connection, applied: &Applied, now: i64) -> rusqlite::Result<Option<i64>> {
+    let pattern = &applied.grant.grant.pattern;
+    if *pattern != Pattern::Board {
+        return Ok(None);
+    }
+    let able = identity::principals_able_to_act(conn, now)?;
+    let ids: HashSet<&str> = able.iter().map(|(id, _)| id.as_str()).collect();
+    Ok(crate::grants::unmanaged_from(
+        &applied.before,
+        &applied.after,
+        pattern,
+        now,
+        |grantee| match grantee {
+            Grantee::Principal(id) => ids.contains(id.as_str()),
+            Grantee::Group(group) => able.iter().any(|(_, kind)| group.has(*kind)),
+            Grantee::Everyone => false,
+        },
+    ))
+}
+
 /// Whether any active grant on any board gives `grant.manage`.
 pub(crate) fn anyone_manages(conn: &Connection) -> rusqlite::Result<bool> {
     let now = now_ms();
@@ -437,6 +459,8 @@ pub(crate) enum GrantFailure {
     NoSuchGrant,
     /// The channel, or one under it, exists, or a grant reaches it.
     ChannelExists,
+    /// The change was to be made only if somebody still manages the board.
+    LeavesUnmanaged,
 }
 
 fn refused(error: crate::grants::GrantError) -> super::StoreError {
@@ -510,7 +534,8 @@ pub(crate) struct GrantForecast {
     pub opens_reading: bool,
     pub loses_read: bool,
     pub loses_manage: bool,
-    pub leaves_unmanaged: bool,
+    /// From when nobody would manage the whole board, and whether at once.
+    pub unmanaged: Option<(i64, bool)>,
 }
 
 /// A change as worked out while the database is held, with the names and
@@ -523,6 +548,7 @@ struct Draft {
     /// The other principals but the caller holding an active grant whose
     /// pattern contains the changed one or lies inside it, by handle.
     others: BTreeMap<(String, String), Other>,
+    unmanaged_from: Option<i64>,
 }
 
 struct Other {
@@ -566,11 +592,13 @@ impl Draft {
                 others.insert((name, id), Other { kind, places });
             }
         }
+        let unmanaged_from = unmanaged_from(conn, &applied, now)?;
         Ok(Draft {
             applied,
             now,
             grantee,
             others,
+            unmanaged_from,
         })
     }
 
@@ -585,6 +613,7 @@ impl Draft {
             now,
             grantee,
             others,
+            unmanaged_from,
         } = self;
         let (before, after) = (&applied.before, &applied.after);
         let grant = &applied.grant.grant;
@@ -692,7 +721,7 @@ impl Draft {
             opens_reading: own.opens_reading(),
             loses_read: own.ever(|was, is| was.contains(Verb::Read) && !is.contains(Verb::Read)),
             loses_manage: issuer.check(|iss| rules::loses_manage(before, after, iss, pattern, now)),
-            leaves_unmanaged: rules::leaves_unmanaged(before, after, pattern, now),
+            unmanaged: unmanaged_from.map(|from| (from, from <= now)),
         }
     }
 }
@@ -1004,18 +1033,23 @@ impl super::Store {
     /// Adds, changes or removes a grant of `board` for `by`, checked against
     /// the grants as they are in the same transaction. A change that gives
     /// its own issuer `read` in an existing channel it could not read posts a
-    /// notice there (Z9).
+    /// notice there (Z9). With `keep_managed`, a change or removal that would
+    /// leave nobody managing the whole board is refused.
     pub(crate) fn change_grants(
         &self,
         board: &super::BoardRef,
         by: &super::Writer,
         issuer: &IssuerSpec,
         request: &GrantRequest,
+        keep_managed: bool,
     ) -> super::Result<GrantOutcome> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
         let applied = apply(&tx, board.id, by, issuer, request, now)?;
+        if keep_managed && unmanaged_from(&tx, &applied, now)?.is_some() {
+            return Err(super::StoreError::Grant(GrantFailure::LeavesUnmanaged));
+        }
         let text = notice_text(&by.actor.handle, request, &applied);
         let (notices, seq) = post_notices(&tx, board, by, &issuer.subject, &applied, now, &text)?;
         tx.commit()?;

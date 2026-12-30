@@ -301,7 +301,7 @@ impl Group {
         }
     }
 
-    fn has(self, kind: ActorKind) -> bool {
+    pub(crate) fn has(self, kind: ActorKind) -> bool {
         matches!(
             (self, kind),
             (Group::Agents, ActorKind::Agent)
@@ -1023,9 +1023,16 @@ pub fn loses_manage(
     .any(|at| manages(before, at) && !manages(after, at))
 }
 
-/// Whether a change at `pattern` leaves nobody managing the whole board at a
-/// moment, now or once a grant ends, when somebody otherwise would.
-pub fn leaves_unmanaged(before: &[Grant], after: &[Grant], pattern: &Pattern, now: i64) -> bool {
+/// The moment from which a change at `pattern` leaves nobody managing the
+/// whole board, when somebody otherwise would: `now` if at once. Only grants
+/// to a grantee that `counts` manage anything here.
+pub fn unmanaged_from(
+    before: &[Grant],
+    after: &[Grant],
+    pattern: &Pattern,
+    now: i64,
+    counts: impl Fn(&Grantee) -> bool,
+) -> Option<i64> {
     let managed_until = |grants: &[Grant]| {
         grants
             .iter()
@@ -1033,12 +1040,14 @@ pub fn leaves_unmanaged(before: &[Grant], after: &[Grant], pattern: &Pattern, no
                 grant.pattern == Pattern::Board
                     && grant.grantee != Grantee::Everyone
                     && grant.verbs.contains(Verb::GrantManage)
+                    && counts(&grant.grantee)
             })
             .map(|grant| grant.expires_at.unwrap_or(i64::MAX))
             .max()
             .unwrap_or(i64::MIN)
     };
-    *pattern == Pattern::Board && managed_until(before) > managed_until(after).max(now)
+    let from = managed_until(after).max(now);
+    (*pattern == Pattern::Board && managed_until(before) > from).then_some(from)
 }
 
 /// A channel name standing for a channel in `pattern`'s region that no
@@ -1717,6 +1726,10 @@ mod tests {
         );
     }
 
+    fn leaves_unmanaged(before: &[Grant], after: &[Grant], pattern: &Pattern, now: i64) -> bool {
+        unmanaged_from(before, after, pattern, now, |_| true).is_some()
+    }
+
     #[test]
     fn losing_authority_is_noticed_now_or_when_the_grant_ends() {
         let grants = table("* boss all\n build/ lead read,grant.manage");
@@ -1766,6 +1779,45 @@ mod tests {
             "* boss all\n * other all 5",
             "* boss all 100\n * other all 5"
         ));
+    }
+
+    #[test]
+    fn a_board_is_unmanaged_from_the_end_of_its_last_manager() {
+        let from = |before: &str, after: &str| {
+            unmanaged_from(&table(before), &table(after), &Pattern::Board, 1, |_| true)
+        };
+        // Ada manages for good and Grace until a day, before each change.
+        for (grace, after, expected) in [
+            (30, "* ada all 7\n * grace all 30", 30),
+            (1, "* ada all 30\n * grace all 1", 30),
+            (10, "* ada read\n * grace all 10", 10),
+            (10, "* grace all 10", 10),
+        ] {
+            let before = format!("* ada all\n * grace all {grace}");
+            assert_eq!(from(&before, after), Some(expected), "{after}");
+        }
+        assert_eq!(
+            from(
+                "* ada all\n * ada read 2\n * grace all 10",
+                "* ada post,grant.manage 30\n * ada read 2\n * grace all 10"
+            ),
+            Some(30)
+        );
+        // At once when nobody else is left, or the others have ended.
+        assert_eq!(from("* ada all", "* ada read"), Some(1));
+        assert_eq!(from("* ada all\n * grace all 1", "* grace all 1"), Some(1));
+        assert_eq!(from("* ada all", "* ada all"), None);
+    }
+
+    #[test]
+    fn a_manager_that_does_not_count_keeps_no_board_managed() {
+        let before = table("* ada all\n * gone all\n * services all");
+        let after = &before[1..];
+        let from = |counts: &dyn Fn(&Grantee) -> bool| {
+            unmanaged_from(&before, after, &Pattern::Board, 1, counts)
+        };
+        assert_eq!(from(&|_| true), None);
+        assert_eq!(from(&|who| *who == grantee("ada")), Some(1));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, datedEffectText, draftOperation, effectText, endingEffectText, endingText, lockoutStart, moreText, namesBoard, presetVerbs, warningTexts } from "./access-form.js";
+import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, datedEffectText, draftOperation, effectText, endingEffectText, endingText, moreText, namesBoard, presetVerbs, warningTexts } from "./access-form.js";
 import { PRESETS, VERBS, patternTitle, presetName, verbList, whoText } from "./access-groups.js";
 import * as api from "./api.js";
 import { focusKey, h, timeElement } from "./dom.js";
@@ -8,18 +8,20 @@ const PREVIEW_DELAY_MS = 300;
 const CHANGED = "That grant changed meanwhile. The list shows how it stands now.";
 const UNSURE = "The board did not confirm the change. Check the list before you try again.";
 const NAME_FIELD = "access-board-name";
+const NAME_WARNINGS = "access-board-warnings";
+const MEANWHILE = "Access changed while you were confirming.";
 
 export const grantKey = (action, grant) => `${action} ${grant.pattern} ${grant.grantee}`;
 
-function save(board, { add, change, remove }) {
+function save(board, { add, change, remove }, keepManaged) {
   if (add) {
     return api.addGrant(board, add);
   }
   if (change) {
     const { id, ...body } = change;
-    return api.changeGrant(board, id, body);
+    return api.changeGrant(board, id, body, keepManaged);
   }
-  return api.removeGrant(board, remove.id);
+  return api.removeGrant(board, remove.id, keepManaged);
 }
 
 const clock = (iso) => timeElement(iso, "clock").textContent;
@@ -31,16 +33,21 @@ const marked = (text) => text.split("`").map((part, index) => (index % 2 ? h("co
  * What a preview showed, to tell whether it still does. An end counted from
  * now moves with every reading, so only the presence of its moments counts.
  */
-function shownBy(operation, preview, warnings) {
+function shownBy(operation, preview) {
   const moving = (operation.add || operation.change)?.expires_in_secs;
-  const still = (key, value) => (moving && (key === "at" || key === "until") ? Boolean(value) : value);
-  return { warnings: String(warnings), all: JSON.stringify([warnings.length, preview], still) };
+  const dates = ["at", "until", "unmanaged_from"];
+  const still = (key, value) => (moving && dates.includes(key) ? Boolean(value) : value);
+  const all = JSON.stringify(preview, still);
+  return { warnings: String(warningTexts(JSON.parse(all))), all };
 }
+
+const warningLines = (preview, props) => warningTexts(preview, clock).map((text) => h("p", props, marked(text)));
 
 function nameField(board, typed, { onInput, onEnter }) {
   const input = h("input", {
     id: NAME_FIELD,
     type: "text",
+    "aria-describedby": NAME_WARNINGS,
     autocomplete: "off",
     autocapitalize: "none",
     spellcheck: "false",
@@ -135,8 +142,6 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
   const boxes = () => [...el.verbs.querySelectorAll("input")];
   const checked = () => boxes().filter((box) => box.checked).map((box) => box.value);
   const check = (verbs) => boxes().forEach((box) => (box.checked = verbs.includes(box.value)));
-  const warningsFor = (operation, preview) =>
-    warningTexts(preview, lockoutStart(operation, preview, getGrants(), clock));
 
   function reset() {
     visit += 1;
@@ -351,11 +356,14 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (current !== visit || turn !== asked) {
       return;
     }
-    const shown = shownBy(operation, answer, warningsFor(operation, answer));
+    const shown = shownBy(operation, answer);
     if (form.preview && form.shown.warnings !== shown.warnings) {
       unconfirm();
-    } else if (form.preview && form.shown.all !== shown.all && confirmName()) {
-      confirmName().value = "";
+    } else if (!el.confirm.hidden) {
+      el.confirm.querySelector(`#${NAME_WARNINGS}`).replaceChildren(...warningLines(answer));
+      if (form.shown.all !== shown.all && confirmName()) {
+        confirmName().value = "";
+      }
     }
     form.shown = shown;
     form.preview = answer;
@@ -366,6 +374,11 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     }
     el.effect.replaceChildren(...effectParts(operation, answer));
     release();
+    const ask = form.ask === form.key && warningTexts(answer).length > 0;
+    form.ask = null;
+    if (ask) {
+      askAgain([MEANWHILE]);
+    }
   }
 
   function unconfirm() {
@@ -374,7 +387,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     el.actions.hidden = false;
   }
 
-  function askAgain(warnings) {
+  function askAgain(notes = []) {
     const back = h("button", {
       type: "button",
       text: "Back",
@@ -389,14 +402,10 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     const field =
       form.preview.leaves_unmanaged && nameField(getBoard(), "", { onInput: settle, onEnter: () => yes.click() });
     el.confirm.replaceChildren(
-      ...warnings.map((text) => h("p", null, marked(text))),
+      ...notes.map((text) => h("p", { text })),
+      h("div", { id: NAME_WARNINGS }, warningLines(form.preview)),
       ...(field ? [field] : []),
-      h(
-        "div",
-        { class: "inline-row end" },
-        back,
-        yes,
-      ),
+      h("div", { class: "inline-row end" }, back, yes),
     );
     el.confirm.hidden = false;
     el.actions.hidden = true;
@@ -433,14 +442,15 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (!operation || busy || unsure || el.save.disabled || JSON.stringify(operation) !== form.key) {
       return;
     }
-    const warnings = warningsFor(operation, form.preview);
     if (!confirmed && !el.confirm.hidden) {
       confirmName()?.focus();
       return;
     }
-    if (warnings.length > 0 && !confirmed) {
-      return askAgain(warnings);
+    if (warningTexts(form.preview).length > 0 && !confirmed) {
+      return askAgain();
     }
+    const field = confirmed && confirmName();
+    const keepManaged = !(field && namesBoard(field.value, getBoard()));
     const current = visit;
     const target = operation.add || form.grant;
     const buttons = el.form.querySelectorAll("button");
@@ -448,7 +458,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     buttons.forEach((button) => (button.disabled = true));
     clearError(el.unsure);
     try {
-      await save(getBoard(), operation);
+      await save(getBoard(), operation, keepManaged);
     } catch (error) {
       if (current !== visit) {
         return;
@@ -459,6 +469,14 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
         return changedMeanwhile();
       }
       forget();
+      if (error.code === "leaves_unmanaged") {
+        form.ask = JSON.stringify(operation);
+        await reload();
+        if (current === visit) {
+          update();
+        }
+        return;
+      }
       if (!error.transient) {
         showError(el.error, error);
         return;
@@ -515,7 +533,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       return changedMeanwhile();
     }
     const operation = { remove: { id: mine.grant.id } };
-    const shown = answer && shownBy(operation, answer, warningsFor(operation, answer));
+    const shown = answer && shownBy(operation, answer);
     if (!shown || (mine.preview && mine.shown.warnings !== shown.warnings)) {
       mine.confirming = false;
     }
@@ -530,8 +548,17 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     const first = !mine.preview && !mine.error;
     mine.preview = answer;
     mine.error = failure || (keep ? mine.error : null);
+    const ask = mine.ask && answer && warningTexts(answer).length > 0;
+    mine.ask &&= !answer;
+    if (ask) {
+      mine.confirming = true;
+      mine.note = MEANWHILE;
+    }
     redraw();
-    if (first) {
+    if (ask) {
+      focusKey(el.list, answer.leaves_unmanaged ? NAME_FIELD : `cancel ${mine.grant.id}`);
+    }
+    if (first || ask) {
       reveal();
     }
     if (mine.refocus && document.activeElement === document.body) {
@@ -548,8 +575,9 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (!mine.preview || mine.pending || busy || unsure || unnamed(mine)) {
       return;
     }
-    if (warningsFor({ remove: { id: mine.grant.id } }, mine.preview).length > 0 && !mine.confirming) {
+    if (warningTexts(mine.preview).length > 0 && !mine.confirming) {
       mine.confirming = true;
+      mine.note = null;
       mine.typed = "";
       redraw();
       focusKey(el.list, mine.preview.leaves_unmanaged ? NAME_FIELD : `cancel ${mine.grant.id}`);
@@ -557,12 +585,13 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       return;
     }
     const current = visit;
+    const keepManaged = !(mine.confirming && mine.preview.leaves_unmanaged);
     busy = true;
     mine.unsure = null;
     mine.error = null;
     redraw();
     try {
-      await save(getBoard(), { remove: { id: mine.grant.id } });
+      await save(getBoard(), { remove: { id: mine.grant.id } }, keepManaged);
     } catch (error) {
       if (current !== visit) {
         return;
@@ -573,6 +602,18 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       }
       mine.confirming = false;
       mine.typed = "";
+      if (error.code === "leaves_unmanaged") {
+        mine.stale = false;
+        mine.ask = true;
+        mine.preview = null;
+        redraw();
+        focusKey(el.list, `cancel ${mine.grant.id}`);
+        await reload();
+        if (current === visit && mine === removal) {
+          previewRemoval();
+        }
+        return;
+      }
       if (error.transient) {
         unsure = true;
         mine.unsure = { message: UNSURE, next: error.message };
@@ -606,7 +647,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (error) {
       showError(box, error);
     }
-    const warnings = confirming && preview ? warningsFor({ remove: { id: grant.id } }, preview) : [];
+    const warnings = confirming && preview ? warningLines(preview, { class: "access-warning" }) : [];
     const blocked = () => !preview || removal.pending || busy || unsure || unnamed(removal);
     const yes = h("button", {
       type: "button",
@@ -632,7 +673,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       h("p", { text: `Remove this grant for ${whoText(grant.grantee)}, ${patternTitle(grant.pattern)}?` }),
       preview && effectParts({ remove: true }, preview),
       !preview && !error && h("p", { class: "hint", text: "Working out the effect…" }),
-      warnings.map((text) => h("p", { class: "access-warning" }, marked(text))),
+      confirming && removal.note && h("p", { text: removal.note }),
+      warnings.length > 0 && h("div", { id: NAME_WARNINGS }, warnings),
       field,
       box,
       h(

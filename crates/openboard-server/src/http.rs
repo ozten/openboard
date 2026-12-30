@@ -526,7 +526,8 @@ impl AppError {
             | codes::NOT_ELIGIBLE
             | codes::CLAIM_LOST
             | codes::CLAIM_NOT_HELD
-            | codes::CHANNEL_EXISTS => StatusCode::CONFLICT,
+            | codes::CHANNEL_EXISTS
+            | codes::LEAVES_UNMANAGED => StatusCode::CONFLICT,
             codes::MESSAGE_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
             codes::INTERNAL => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,

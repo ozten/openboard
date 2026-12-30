@@ -8,10 +8,16 @@ pub fn grants_path(board: &str) -> String {
     format!("/v1/boards/{board}/grants")
 }
 
-/// `PUT` changes one grant, `DELETE` removes it.
+/// `PUT` changes one grant, `DELETE` removes it. Both take [`KEEP_MANAGED`].
 pub fn grant_path(board: &str, id: &str) -> String {
     format!("/v1/boards/{board}/grants/{id}")
 }
+
+/// The query parameter that, set to `true`, makes a change or removal of a
+/// grant conditional: it is refused with
+/// [`codes::LEAVES_UNMANAGED`](crate::codes::LEAVES_UNMANAGED) when it would
+/// set [`GrantPreview::leaves_unmanaged`].
+pub const KEEP_MANAGED: &str = "keep_managed";
 
 /// `POST` tells what a change of grants would do, without making it.
 pub fn grant_preview_path(board: &str) -> String {
@@ -179,8 +185,13 @@ pub struct GrantPreview {
     pub loses_read: bool,
     /// The caller could no longer manage grants at the grant's pattern.
     pub loses_manage: bool,
-    /// Nobody would manage the whole board.
+    /// Nobody would manage the whole board, at once or from
+    /// `unmanaged_from`. Grants to a principal that can no longer act or sign
+    /// in, and to a group without one that can, do not count.
     pub leaves_unmanaged: bool,
+    /// The moment (RFC 3339) from which nobody would, when that is later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmanaged_from: Option<String>,
     /// Principals that are not listed are affected too.
     #[serde(default)]
     pub others_affected: bool,

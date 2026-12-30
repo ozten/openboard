@@ -35,14 +35,15 @@ export function h(tag, props, ...children) {
 /**
  * Runs `rebuild`, which replaces nodes inside `container`, and afterwards
  * puts keyboard focus back on the element carrying the same `data-fk` key
- * as the one that had it.
+ * as the one that had it, with its selection in a text field.
  */
 export function keepFocus(container, rebuild) {
   const active = document.activeElement;
   const key = active && container.contains(active) ? active.dataset.fk : undefined;
+  const { selectionStart, selectionEnd, selectionDirection } = active || {};
   rebuild();
-  if (key !== undefined) {
-    focusKey(container, key);
+  if (key !== undefined && focusKey(container, key) && typeof selectionStart === "number") {
+    document.activeElement.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
   }
 }
 

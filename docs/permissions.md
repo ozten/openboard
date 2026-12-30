@@ -440,6 +440,14 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   judges the principals holding an active grant at, above or inside the
   changed pattern, besides the grantee and the caller; a grant elsewhere on the
   board has no part in it.
+- **Keeping the board managed.** `leaves_unmanaged` in a preview says that
+  nobody would manage the whole board after the change, and `unmanaged_from`
+  from when, if not at once. A grant to a principal that can no longer act or
+  sign in (no usable token or session, no pending invite and no sign-in account
+  still linked), or to a group with nobody who can, does not count here; it
+  gives the same access as before. `PUT` and `DELETE` of a grant take
+  `?keep_managed=true`: the server then refuses such a change with
+  `leaves_unmanaged` (409) and writes nothing. Without it the change is made.
 - **Issued grants outlive their issuer.** Revoking the administrator who
   made a grant does not remove it. The grant log records who made each one.
   (Tokens are the opposite: they end with their parent.)
