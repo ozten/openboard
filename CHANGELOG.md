@@ -79,8 +79,8 @@ the machines that use it.
   to an `http://` URL. `openboard agent token` prints the URL the new token
   names when your login reaches the board, without a pin, at another address.
   Tokens that name no board, and stored logins, work as before.
-- The SDK reads the scheme of `url` the way it connects, so a pin applies to
-  every spelling of https.
+- The SDK applies a pin to `HTTPS://` in any case, and refuses a `url` that
+  does not start with `http://` or `https://`.
 - On macOS and Linux, a second SIGINT or SIGTERM within a second of the first
   is ignored, since it is usually the same request delivered twice. A later
   one still makes `openboard` exit at once.
