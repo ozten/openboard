@@ -1,5 +1,5 @@
-//! The grant routes: list, add and remove grants, `explain`, and channel
-//! creation. See `openboard_api::grants` for the contract and
+//! The grant routes: list, add, change, remove and preview grants,
+//! `explain`, and channel creation. See `openboard_api::grants` for the contract and
 //! `docs/permissions.md` for the rules.
 //!
 //! Every change is checked by the store against the grants as they are in
@@ -13,7 +13,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use openboard_api::codes;
 use openboard_api::grants::{
-    ChannelCreated, Explained, Grant as GrantView, GrantChanged, GrantList, NewChannel, NewGrant,
+    ChangeGrant, ChannelCreated, Explained, Grant as GrantView, GrantChanged, GrantEffect,
+    GrantList, GrantPreview, NewChannel, NewGrant, PreviewGrant,
 };
 use serde::Deserialize;
 
@@ -21,9 +22,11 @@ use super::{
     bad_path, bad_query, invalid_channel, read_json, ApiResult, AppError, Caller, Identity, Shared,
 };
 use crate::authz::Action;
-use crate::grants::{self, Grant, GrantError, Grantee, Pattern, Verbs};
+use crate::grants::{self, Grant, GrantError, Pattern, Verbs};
 use crate::names;
-use crate::store::grants::{GrantFailure, IssuerSpec, StoredGrant, Who};
+use crate::store::grants::{
+    grantee_name, GrantFailure, GrantRequest, IssuerSpec, StoredGrant, Who,
+};
 use crate::store::BoardRef;
 use crate::time::{now_ms, rfc3339_from_ms};
 use crate::Mode;
@@ -66,11 +69,7 @@ pub(super) fn view(stored: &StoredGrant, now: i64) -> GrantView {
     GrantView {
         id: grant.id.clone(),
         pattern: grant.pattern.to_string(),
-        grantee: match &grant.grantee {
-            Grantee::Principal(id) => stored.grantee_handle.clone().unwrap_or_else(|| id.clone()),
-            Grantee::Group(group) => group.name().to_owned(),
-            Grantee::Everyone => "everyone".to_owned(),
-        },
+        grantee: grantee_name(stored),
         verbs: grant.verbs.to_string(),
         expires_at: grant.expires_at.map(rfc3339_from_ms),
         expired: !grant.is_active(now),
@@ -151,6 +150,90 @@ pub(super) async fn list_grants(
     }))
 }
 
+fn invalid(why: &str) -> AppError {
+    grant_error(GrantFailure::Invalid(GrantError::BadPattern(
+        why.to_owned(),
+    )))
+}
+
+fn end_in(secs: u64) -> ApiResult<i64> {
+    if secs == 0 {
+        return Err(invalid("expires_in_secs must be more than zero"));
+    }
+    Ok(now_ms().saturating_add(i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)))
+}
+
+fn addition(request: NewGrant) -> ApiResult<GrantRequest> {
+    let pattern = parse_pattern(&request.pattern)?;
+    let verbs = parse_verbs(&request.verbs)?;
+    let who = Who::parse(&request.grantee);
+    if let Who::Handle(handle) = &who {
+        names::validate_handle(handle)
+            .or_else(|_| names::validate_email(handle).map(|_| ()))
+            .map_err(|_| {
+                invalid("the grantee is not an agent's name, an email address, a group or everyone")
+            })?;
+    }
+    Ok(GrantRequest::Add {
+        pattern,
+        who,
+        verbs,
+        expires_at: request.expires_in_secs.map(end_in).transpose()?,
+    })
+}
+
+fn alteration(id: String, change: ChangeGrant) -> ApiResult<GrantRequest> {
+    let verbs = change.verbs.as_deref().map(parse_verbs).transpose()?;
+    let expires_at = match (change.expires_in_secs, change.no_expiry) {
+        (Some(_), true) => return Err(invalid("give expires_in_secs or no_expiry, not both")),
+        (Some(secs), false) => Some(Some(end_in(secs)?)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    Ok(GrantRequest::Change {
+        id,
+        verbs,
+        expires_at,
+    })
+}
+
+fn body_of<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<T> {
+    read_json(headers, body, "grant", || {
+        AppError::invalid("the request body is too large for a grant")
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+    })
+}
+
+/// Makes one change of grants and tells the streams about its notices.
+async fn make_change(
+    state: &Shared,
+    caller: &Caller,
+    board: BoardRef,
+    request: GrantRequest,
+) -> ApiResult<GrantChanged> {
+    let issuer = changing_issuer(caller, &board.name)?;
+    let writer = caller.writer();
+    let made = state
+        .db(move |state| {
+            let made = state
+                .store
+                .change_grants(&board, &writer, &issuer, &request)?;
+            if let Some(seq) = made.seq {
+                state.hub.publish(board.id, seq);
+            }
+            Ok(made)
+        })
+        .await?;
+    Ok(GrantChanged {
+        grant: view(&made.grant, now_ms()),
+        authorized_by: made.authorized_by,
+        notices: made.notices,
+    })
+}
+
 /// `POST /v1/boards/{board}/grants`.
 pub(super) async fn add_grant(
     State(state): State<Shared>,
@@ -164,56 +247,27 @@ pub(super) async fn add_grant(
         return Err(no_grants_here());
     }
     let board = state.board(&caller, board).await?;
-    let request: NewGrant = read_json(&headers, body, "grant", || {
-        AppError::invalid("the request body is too large for a grant")
-            .status(StatusCode::PAYLOAD_TOO_LARGE)
-    })?;
-    let pattern = parse_pattern(&request.pattern)?;
-    let verbs = parse_verbs(&request.verbs)?;
-    let who = Who::parse(&request.grantee);
-    if let Who::Handle(handle) = &who {
-        names::validate_handle(handle)
-            .or_else(|_| names::validate_email(handle).map(|_| ()))
-            .map_err(|_| {
-                grant_error(GrantFailure::Invalid(GrantError::BadPattern(
-                    "the grantee is not an agent's name, an email address, a group or everyone"
-                        .to_owned(),
-                )))
-            })?;
+    let request = addition(body_of(&headers, body)?)?;
+    let made = make_change(&state, &caller, board, request).await?;
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
+/// `PUT /v1/boards/{board}/grants/{id}`.
+pub(super) async fn change_grant(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    path: Result<Path<(String, String)>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<Json<GrantChanged>> {
+    let caller = state.caller(&identity, &headers).await?;
+    if state.mode == Mode::Local {
+        return Err(no_grants_here());
     }
-    let expires_at = match request.expires_in_secs {
-        None => None,
-        Some(0) => {
-            return Err(grant_error(GrantFailure::Invalid(GrantError::BadPattern(
-                "expires_in_secs must be more than zero".to_owned(),
-            ))))
-        }
-        Some(secs) => Some(
-            now_ms().saturating_add(i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)),
-        ),
-    };
-    let issuer = changing_issuer(&caller, &board.name)?;
-    let writer = caller.writer();
-    let on = board.clone();
-    let added = state
-        .db(move |state| {
-            let added = state
-                .store
-                .add_grant(&on, &writer, &issuer, pattern, &who, verbs, expires_at)?;
-            if let Some(seq) = added.seq {
-                state.hub.publish(on.id, seq);
-            }
-            Ok(added)
-        })
-        .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(GrantChanged {
-            grant: view(&added.grant, now_ms()),
-            authorized_by: added.authorized_by,
-            notices: added.notices,
-        }),
-    ))
+    let Path((board_name, id)) = path.map_err(|_| bad_path())?;
+    let board = state.board_named(&caller, &board_name).await?;
+    let request = alteration(id, body_of(&headers, body)?)?;
+    Ok(Json(make_change(&state, &caller, board, request).await?))
 }
 
 /// `DELETE /v1/boards/{board}/grants/{id}`.
@@ -229,22 +283,52 @@ pub(super) async fn remove_grant(
     }
     let Path((board_name, id)) = path.map_err(|_| bad_path())?;
     let board = state.board_named(&caller, &board_name).await?;
+    let request = GrantRequest::Remove { id };
+    Ok(Json(make_change(&state, &caller, board, request).await?))
+}
+
+/// `POST /v1/boards/{board}/grants/preview`: what a change would do, refused
+/// as the change itself would be.
+pub(super) async fn preview_grant(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    board: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<Json<GrantPreview>> {
+    let caller = state.caller(&identity, &headers).await?;
+    if state.mode == Mode::Local {
+        return Err(no_grants_here());
+    }
+    let board = state.board(&caller, board).await?;
+    let request = match body_of(&headers, body)? {
+        PreviewGrant::Add(new) => addition(new)?,
+        PreviewGrant::Change { id, change } => alteration(id, change)?,
+        PreviewGrant::Remove { id } => GrantRequest::Remove { id },
+    };
     let issuer = changing_issuer(&caller, &board.name)?;
     let writer = caller.writer();
-    let on = board.clone();
-    let removed = state
+    let forecast = state
         .db(move |state| {
-            let removed = state.store.remove_grant(&on, &writer, &issuer, &id)?;
-            if let Some(seq) = removed.seq {
-                state.hub.publish(on.id, seq);
-            }
-            Ok(removed)
+            state
+                .store
+                .preview_grants(&board, &writer, &issuer, &request)
         })
         .await?;
-    Ok(Json(GrantChanged {
-        grant: view(&removed.grant, now_ms()),
-        authorized_by: removed.authorized_by,
-        notices: removed.notices,
+    Ok(Json(GrantPreview {
+        effects: forecast
+            .effects
+            .into_iter()
+            .map(|(who, effect)| GrantEffect {
+                who,
+                pattern: effect.pattern.to_string(),
+                before: effect.before.to_string(),
+                after: effect.after.to_string(),
+            })
+            .collect(),
+        opens_reading: forecast.opens_reading,
+        loses_manage: forecast.loses_manage,
+        leaves_unmanaged: forecast.leaves_unmanaged,
     }))
 }
 

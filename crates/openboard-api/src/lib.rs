@@ -195,7 +195,11 @@ pub const CURSOR_START: &str = "start";
 /// Level 12 lets a caller who holds `grant.manage` in a channel, and not only
 /// at `*`, explain someone else's access there, and adds
 /// [`grants::Explained::wider`].
-pub const API_LEVEL: u32 = 12;
+///
+/// Level 13 changes a grant in one step (`PUT /v1/boards/{board}/grants/{id}`,
+/// [`grants::ChangeGrant`]) and previews a change without making it (`POST
+/// /v1/boards/{board}/grants/preview`, [`grants::GrantPreview`]).
+pub const API_LEVEL: u32 = 13;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

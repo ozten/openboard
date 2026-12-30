@@ -1261,6 +1261,12 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
             None,
         ),
         (
+            "ghost board preview",
+            Method::POST,
+            "/v1/boards/ghostboard/grants/preview".to_owned(),
+            Some(json!({ "remove": { "id": "grt_00000000deadbeef" } })),
+        ),
+        (
             "ghost board grants",
             Method::GET,
             "/v1/boards/ghostboard/grants".to_owned(),
@@ -1449,6 +1455,68 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
                 Expect::Denied(403, &["no_authority", "forbidden"]),
             );
         }
+    }
+
+    // A preview of a grant is allowed where the grant itself would be, and a
+    // grant that does not exist is changed or removed by nobody.
+    let derived = Expect::Denied(403, &["derived_token"]);
+    for channel in CHANNELS {
+        let label = format!("preview grant in {channel}");
+        let preview = run
+            .post(
+                &label,
+                "/v1/boards/general/grants/preview",
+                json!({ "add": { "pattern": channel, "grantee": "bystander", "verbs": "read" } }),
+            )
+            .await;
+        let expect = if scenario.scope.is_some() {
+            derived
+        } else if scenario.grants.iter().any(|(pattern, who, v)| {
+            (*who == "subject" || *who == scenario.who.group())
+                && matches(pattern, channel)
+                && verbs(v).is_superset(&verbs("read,grant.manage"))
+        }) {
+            Expect::Ok
+        } else {
+            Expect::Denied(403, &["no_authority"])
+        };
+        if run.want(&label, &preview, expect) && preview.ok() {
+            let effect = &preview.value["effects"][0];
+            let got = verbs(effect["before"].as_str().unwrap());
+            let want = scenario.bystander_access(channel);
+            run.check(&label, got == want, || {
+                format!("got {got:?}, model {want:?}")
+            });
+        }
+    }
+    let missing = "/v1/boards/general/grants/grt_00000000deadbeef";
+    let expect = if scenario.scope.is_some() {
+        derived
+    } else {
+        NOT_FOUND
+    };
+    for (label, method, path, body) in [
+        (
+            "change missing grant",
+            Method::PUT,
+            missing,
+            Some(json!({})),
+        ),
+        (
+            "preview change of missing grant",
+            Method::POST,
+            "/v1/boards/general/grants/preview",
+            Some(json!({ "change": { "id": "grt_00000000deadbeef" } })),
+        ),
+        (
+            "preview removal of missing grant",
+            Method::POST,
+            "/v1/boards/general/grants/preview",
+            Some(json!({ "remove": { "id": "grt_00000000deadbeef" } })),
+        ),
+    ] {
+        let reply = run.call(label, method, path, body).await;
+        run.want(label, &reply, expect);
     }
 
     // The grants the subject manages.

@@ -329,7 +329,11 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         )
         .route(
             "/v1/boards/{board}/grants/{grant_id}",
-            axum::routing::delete(grants_routes::remove_grant),
+            axum::routing::delete(grants_routes::remove_grant).put(grants_routes::change_grant),
+        )
+        .route(
+            "/v1/boards/{board}/grants/preview",
+            post(grants_routes::preview_grant),
         )
         .route("/v1/boards/{board}/explain", get(grants_routes::explain))
         .route(

@@ -8,9 +8,14 @@ pub fn grants_path(board: &str) -> String {
     format!("/v1/boards/{board}/grants")
 }
 
-/// `DELETE` removes one grant.
+/// `PUT` changes one grant, `DELETE` removes it.
 pub fn grant_path(board: &str, id: &str) -> String {
     format!("/v1/boards/{board}/grants/{id}")
+}
+
+/// `POST` tells what a change of grants would do, without making it.
+pub fn grant_preview_path(board: &str) -> String {
+    format!("/v1/boards/{board}/grants/preview")
 }
 
 /// `GET ?channel=<path>[&for=<handle>]`.
@@ -92,9 +97,68 @@ pub struct NewGrant {
     pub expires_in_secs: Option<u64>,
 }
 
-/// What adding or removing a grant did.
+/// The body of `PUT /v1/boards/{board}/grants/{id}`. The pattern and grantee
+/// stay. What is absent stays too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeGrant {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbs: Option<String>,
+    /// The new end, from now. Not with `no_expiry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+    /// Lift the end.
+    #[serde(default)]
+    pub no_expiry: bool,
+}
+
+/// The body of `POST /v1/boards/{board}/grants/preview`: `{"add": {...}}`,
+/// `{"change": {"id": ..., ...}}` or `{"remove": {"id": ...}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewGrant {
+    Add(NewGrant),
+    Change {
+        id: String,
+        #[serde(flatten)]
+        change: ChangeGrant,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+/// What a change does to someone's access in one place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantEffect {
+    /// A handle, or `people`, `agents` or `services` for a member of that
+    /// group with no grant of its own.
+    pub who: String,
+    /// `*`, `build/` or `build/api`.
+    pub pattern: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// What a change of grants would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantPreview {
+    /// For each one the grant is for: the grant's pattern, and each narrower
+    /// place inside it where the access differs.
+    pub effects: Vec<GrantEffect>,
+    /// The caller would gain `read` somewhere it had none.
+    pub opens_reading: bool,
+    /// The caller could no longer manage grants at the grant's pattern, now
+    /// or when the changed grant ends.
+    pub loses_manage: bool,
+    /// Nobody would manage the whole board, now or when the changed grant
+    /// ends.
+    pub leaves_unmanaged: bool,
+}
+
+/// What adding, changing or removing a grant did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantChanged {
+    /// The grant added or removed, or for a change the one that replaced it.
     pub grant: Grant,
     /// The caller's grant that authorized the change.
     pub authorized_by: String,

@@ -355,6 +355,17 @@ pub(crate) fn principal_by_handle(
     })
 }
 
+fn principal_kind(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<openboard_api::ActorKind>> {
+    conn.query_row("SELECT kind FROM principals WHERE id = ?1", [id], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .map(|kind| kind.and_then(|kind| identity::parse_actor_kind(&kind)))
+}
+
 /// Whether any active grant on any board gives `grant.manage`.
 pub(crate) fn anyone_manages(conn: &Connection) -> rusqlite::Result<bool> {
     let now = now_ms();
@@ -436,9 +447,31 @@ fn refused(error: crate::grants::GrantError) -> super::StoreError {
     })
 }
 
-/// A grant just added.
+/// A change of grants, as a request asks for it.
+#[derive(Debug, Clone)]
+pub(crate) enum GrantRequest {
+    Add {
+        pattern: Pattern,
+        who: Who,
+        verbs: Verbs,
+        expires_at: Option<i64>,
+    },
+    Change {
+        id: String,
+        /// `None` keeps the verbs.
+        verbs: Option<Verbs>,
+        /// `None` keeps the end.
+        expires_at: Option<Option<i64>>,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+/// A change of grants just made.
 #[derive(Debug)]
-pub(crate) struct GrantAdded {
+pub(crate) struct GrantOutcome {
+    /// The grant added or removed, or the one that replaced the changed one.
     pub grant: StoredGrant,
     pub authorized_by: String,
     /// The notices posted (Z9), and the event position of the last one.
@@ -446,14 +479,196 @@ pub(crate) struct GrantAdded {
     pub seq: Option<i64>,
 }
 
-/// A grant just removed.
+/// What a change of grants would do.
 #[derive(Debug)]
-pub(crate) struct GrantRemoved {
-    pub grant: StoredGrant,
-    pub authorized_by: String,
-    /// The notices posted (Z9), and the event position of the last one.
-    pub notices: Vec<String>,
-    pub seq: Option<i64>,
+pub(crate) struct GrantForecast {
+    /// With the name of whose access each one is.
+    pub effects: Vec<(String, crate::grants::Effect)>,
+    pub opens_reading: bool,
+    pub loses_manage: bool,
+    pub leaves_unmanaged: bool,
+}
+
+/// A change checked and written in a transaction that is not committed yet.
+struct Applied {
+    before: Vec<Grant>,
+    after: Vec<Grant>,
+    /// The grant added, the replacement, or the one removed.
+    grant: StoredGrant,
+    /// The grant a change replaced.
+    replaced: Option<StoredGrant>,
+    authorized_by: String,
+}
+
+/// Checks `request` against the grants as they are in `tx` and writes it.
+fn apply(
+    tx: &Connection,
+    board_id: i64,
+    by: &super::Writer,
+    issuer: &IssuerSpec,
+    request: &GrantRequest,
+    now: i64,
+) -> super::Result<Applied> {
+    super::require_usable(tx, issuer.credential_id.as_deref(), now)?;
+    let stored = board_grants(tx, board_id)?;
+    let before: Vec<Grant> = stored.iter().map(|stored| stored.grant.clone()).collect();
+    let find = |id: &str| stored.iter().find(|stored| stored.grant.id == id).cloned();
+    let missing = || super::StoreError::Grant(GrantFailure::NoSuchGrant);
+    let read_back = |id: &str| -> super::Result<StoredGrant> {
+        board_grants(tx, board_id)?
+            .into_iter()
+            .find(|stored| stored.grant.id == id)
+            .ok_or_else(|| super::StoreError::Other("the new grant vanished".to_owned()))
+    };
+    let write = |grant: &Grant| {
+        insert(
+            tx,
+            board_id,
+            &grant.pattern,
+            &grant.grantee,
+            grant.verbs,
+            grant.expires_at,
+            &by.actor.handle,
+        )
+    };
+    let mut after = before.clone();
+    let (authorized_by, grant, replaced) = match request {
+        GrantRequest::Add {
+            pattern,
+            who,
+            verbs,
+            expires_at,
+        } => {
+            let mut unknown = None;
+            let grantee = match who {
+                Who::Everyone => Grantee::Everyone,
+                Who::Group(group) => Grantee::Group(*group),
+                Who::Handle(handle) => match principal_by_handle(tx, handle)? {
+                    Some((id, _, _)) => Grantee::Principal(id),
+                    None => {
+                        unknown = Some(handle);
+                        Grantee::Principal(String::new())
+                    }
+                },
+            };
+            let mut new = Grant {
+                id: String::new(),
+                pattern: pattern.clone(),
+                grantee,
+                verbs: *verbs,
+                expires_at: *expires_at,
+            };
+            let authorized_by = issuer
+                .check(|iss| {
+                    crate::grants::check_add(&before, iss, &new, now).map(|g| g.id.clone())
+                })
+                .map_err(refused)?;
+            if let Some(handle) = unknown {
+                return Err(super::StoreError::Grant(GrantFailure::NoSuchPrincipal(
+                    handle.clone(),
+                )));
+            }
+            new.id = write(&new)?;
+            let grant = read_back(&new.id)?;
+            after.push(new);
+            (authorized_by, grant, None)
+        }
+        GrantRequest::Change {
+            id,
+            verbs,
+            expires_at,
+        } => {
+            let old = find(id).ok_or_else(missing)?;
+            let mut new = Grant {
+                verbs: verbs.unwrap_or(old.grant.verbs),
+                expires_at: expires_at.unwrap_or(old.grant.expires_at),
+                ..old.grant.clone()
+            };
+            let authorized_by = issuer
+                .check(|iss| {
+                    crate::grants::check_change(&before, iss, id, new.verbs, new.expires_at, now)
+                        .map(|g| g.id.clone())
+                })
+                .map_err(refused)?;
+            remove(tx, board_id, id, &by.actor.handle)?;
+            new.id = write(&new)?;
+            let grant = read_back(&new.id)?;
+            after.retain(|grant| grant.id != *id);
+            after.push(new);
+            (authorized_by, grant, Some(old))
+        }
+        GrantRequest::Remove { id } => {
+            let authorized_by = issuer
+                .check(|iss| {
+                    crate::grants::check_remove(&before, iss, id, now).map(|g| g.id.clone())
+                })
+                .map_err(refused)?;
+            let old = find(id).ok_or_else(missing)?;
+            remove(tx, board_id, id, &by.actor.handle)?;
+            after.retain(|grant| grant.id != *id);
+            (authorized_by, old, None)
+        }
+    };
+    Ok(Applied {
+        before,
+        after,
+        grant,
+        replaced,
+        authorized_by,
+    })
+}
+
+/// The name of a grant's grantee, as requests give it.
+pub(crate) fn grantee_name(stored: &StoredGrant) -> String {
+    match &stored.grant.grantee {
+        Grantee::Principal(id) => stored.grantee_handle.clone().unwrap_or_else(|| id.clone()),
+        Grantee::Group(group) => group.name().to_owned(),
+        Grantee::Everyone => "everyone".to_owned(),
+    }
+}
+
+/// The notice (Z9) for a change that opens channels to the one who made it.
+fn notice_text(by: &str, request: &GrantRequest, applied: &Applied) -> String {
+    let Applied {
+        grant: stored,
+        replaced,
+        ..
+    } = applied;
+    let grant = &stored.grant;
+    let (did, rest) = match (request, replaced) {
+        (GrantRequest::Add { .. }, _) => (
+            format!(
+                "gave themselves {} at `{}` (grant {})",
+                grant.verbs, grant.pattern, grant.id
+            ),
+            "grants themselves access to a channel",
+        ),
+        (GrantRequest::Change { .. }, Some(old)) => (
+            format!(
+                "changed grant {} to {} ({} for {} at `{}`)",
+                old.grant.id,
+                grant.id,
+                grant.verbs,
+                grantee_name(stored),
+                grant.pattern
+            ),
+            "changes a grant and so gains access to a channel",
+        ),
+        _ => (
+            format!(
+                "removed grant {} ({} for {} at `{}`)",
+                grant.id,
+                grant.verbs,
+                grantee_name(stored),
+                grant.pattern
+            ),
+            "removes a grant and so gains access to a channel",
+        ),
+    };
+    format!(
+        "**Admin access:** {by} {did}, so they can now read this channel. The board posts \
+         this notice whenever an administrator {rest}, and it cannot be turned off."
+    )
 }
 
 /// A channel just created.
@@ -544,138 +759,92 @@ fn post_notices(
 }
 
 impl super::Store {
-    /// Adds a grant on `board` for `by`, checked against the grants as they
-    /// are in the same transaction. A grant that gives its own issuer `read`
-    /// in an existing channel it could not read posts a notice there (Z9).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_grant(
+    /// Adds, changes or removes a grant of `board` for `by`, checked against
+    /// the grants as they are in the same transaction. A change that gives
+    /// its own issuer `read` in an existing channel it could not read posts a
+    /// notice there (Z9).
+    pub(crate) fn change_grants(
         &self,
         board: &super::BoardRef,
         by: &super::Writer,
         issuer: &IssuerSpec,
-        pattern: Pattern,
-        who: &Who,
-        verbs: Verbs,
-        expires_at: Option<i64>,
-    ) -> super::Result<GrantAdded> {
-        use crate::grants::Grant;
+        request: &GrantRequest,
+    ) -> super::Result<GrantOutcome> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_ms();
-        super::require_usable(&tx, issuer.credential_id.as_deref(), now)?;
-        let mut unknown = None;
-        let grantee = match who {
-            Who::Everyone => Grantee::Everyone,
-            Who::Group(group) => Grantee::Group(*group),
-            Who::Handle(handle) => match principal_by_handle(&tx, handle)? {
-                Some((id, _, _)) => Grantee::Principal(id),
-                None => {
-                    unknown = Some(handle);
-                    Grantee::Principal(String::new())
-                }
-            },
-        };
-        let mut new = Grant {
-            id: String::new(),
-            pattern,
-            grantee,
-            verbs,
-            expires_at,
-        };
-        let held: Vec<Grant> = board_grants(&tx, board.id)?
-            .into_iter()
-            .map(|stored| stored.grant)
-            .collect();
-        let authorized_by = issuer
-            .check(|iss| crate::grants::check_add(&held, iss, &new, now).map(|g| g.id.clone()))
-            .map_err(refused)?;
-        if let Some(handle) = unknown {
-            return Err(super::StoreError::Grant(GrantFailure::NoSuchPrincipal(
-                handle.clone(),
-            )));
-        }
-        new.id = insert(
+        let applied = apply(&tx, board.id, by, issuer, request, now_ms())?;
+        let text = notice_text(&by.actor.handle, request, &applied);
+        let (notices, seq) = post_notices(
             &tx,
-            board.id,
-            &new.pattern,
-            &new.grantee,
-            new.verbs,
-            new.expires_at,
-            &by.actor.handle,
+            board,
+            by,
+            &issuer.subject,
+            &applied.before,
+            &applied.after,
+            &text,
         )?;
-
-        let mut after = held.clone();
-        after.push(new.clone());
-        let text = format!(
-            "**Admin access:** {} gave themselves {} at `{}` (grant {}), so they can now \
-             read this channel. The board posts this notice whenever an administrator \
-             grants themselves access to a channel, and it cannot be turned off.",
-            by.actor.handle, new.verbs, new.pattern, new.id
-        );
-        let (notices, seq) = post_notices(&tx, board, by, &issuer.subject, &held, &after, &text)?;
-        let grant = board_grants(&tx, board.id)?
-            .into_iter()
-            .find(|stored| stored.grant.id == new.id)
-            .ok_or_else(|| super::StoreError::Other("the new grant vanished".to_owned()))?;
         tx.commit()?;
-        Ok(GrantAdded {
-            grant,
-            authorized_by,
+        Ok(GrantOutcome {
+            grant: applied.grant,
+            authorized_by: applied.authorized_by,
             notices,
             seq,
         })
     }
 
-    /// Removes a grant of `board`, checked against the grants as they are.
-    /// Returns it, and the caller's grant that authorized the removal. A
-    /// removal that gives its own issuer `read` in an existing channel it
-    /// could not read posts a notice there (Z9).
-    pub(crate) fn remove_grant(
+    /// What [`Store::change_grants`] would do, or why it would be refused.
+    /// The transaction it works in is rolled back.
+    pub(crate) fn preview_grants(
         &self,
         board: &super::BoardRef,
         by: &super::Writer,
         issuer: &IssuerSpec,
-        id: &str,
-    ) -> super::Result<GrantRemoved> {
+        request: &GrantRequest,
+    ) -> super::Result<GrantForecast> {
+        use crate::grants as rules;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        super::require_usable(&tx, issuer.credential_id.as_deref(), now_ms())?;
-        let stored = board_grants(&tx, board.id)?;
-        let held: Vec<Grant> = stored.iter().map(|stored| stored.grant.clone()).collect();
-        let authorized_by = issuer
-            .check(|iss| {
-                crate::grants::check_remove(&held, iss, id, now_ms()).map(|g| g.id.clone())
-            })
-            .map_err(refused)?;
-        let target = stored
+        let now = now_ms();
+        let Applied {
+            before,
+            after,
+            grant: stored,
+            ..
+        } = apply(&tx, board.id, by, issuer, request, now)?;
+        let grant = &stored.grant;
+        let principal = match &grant.grantee {
+            Grantee::Principal(id) => principal_kind(&tx, id)?.map(|kind| rules::Subject {
+                id: id.clone(),
+                kind,
+            }),
+            _ => None,
+        };
+        let subjects = rules::subjects_of(&grant.grantee, principal.as_ref());
+        let effects = rules::effects(&before, &after, &grant.pattern, &subjects, now)
             .into_iter()
-            .find(|stored| stored.grant.id == id)
-            .ok_or(super::StoreError::Grant(GrantFailure::NoSuchGrant))?;
-        remove(&tx, board.id, id, &by.actor.handle)?;
-        let after: Vec<Grant> = held.iter().filter(|g| g.id != id).cloned().collect();
-        let text = format!(
-            "**Admin access:** {} removed grant {} ({} for {} at `{}`), so they can now \
-             read this channel. The board posts this notice whenever an administrator \
-             removes a grant and so gains access to a channel, and it cannot be turned off.",
-            by.actor.handle,
-            target.grant.id,
-            target.grant.verbs,
-            target
-                .grantee_handle
-                .clone()
-                .unwrap_or_else(|| match &target.grant.grantee {
-                    Grantee::Group(group) => group.name().to_owned(),
-                    _ => "everyone".to_owned(),
-                }),
-            target.grant.pattern
-        );
-        let (notices, seq) = post_notices(&tx, board, by, &issuer.subject, &held, &after, &text)?;
-        tx.commit()?;
-        Ok(GrantRemoved {
-            grant: target,
-            authorized_by,
-            notices,
-            seq,
+            .map(|effect| {
+                let who = match (&grant.grantee, effect.subject.kind) {
+                    (Grantee::Everyone, openboard_api::ActorKind::Person) => "people".to_owned(),
+                    (Grantee::Everyone, openboard_api::ActorKind::Agent) => "agents".to_owned(),
+                    (Grantee::Everyone, _) => "services".to_owned(),
+                    _ => grantee_name(&stored),
+                };
+                (who, effect)
+            })
+            .collect();
+        let end = match request {
+            GrantRequest::Remove { .. } => None,
+            _ => grant.expires_at,
+        };
+        let opens_reading =
+            !rules::opens_reading(&before, &after, &issuer.subject, &grant.pattern, now).is_empty();
+        let loses_manage =
+            issuer.check(|iss| rules::loses_manage(&before, &after, iss, &grant.pattern, end, now));
+        Ok(GrantForecast {
+            effects,
+            opens_reading,
+            loses_manage,
+            leaves_unmanaged: rules::leaves_unmanaged(&before, &after, &grant.pattern, end, now),
         })
     }
 
