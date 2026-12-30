@@ -60,6 +60,14 @@ function patternsIn(text) {
 }
 
 /**
+ * Whether the agent minted `token` itself. The board records the scope such
+ * a token asked for, which can be wider than what it gets.
+ */
+function mintedByAgent(agent, token) {
+  return agent.tokens.some((other) => other.credential.id === token.credential.parent);
+}
+
+/**
  * `getSession` is the signed-in session, or null. `getBoard` and
  * `getChannels` say what is on screen, for the board a new agent works on.
  */
@@ -72,6 +80,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     listView: byId("agents-list-view"),
     list: byId("agents-list"),
     empty: byId("agents-empty"),
+    unnamed: byId("agents-unnamed"),
+    unnamedList: byId("agents-unnamed-list"),
     connect: byId("agents-connect"),
     close: byId("agents-close"),
     form: byId("agent-form"),
@@ -162,6 +172,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     clearError(el.formError);
     clearError(el.error);
     el.list.replaceChildren();
+    el.unnamedList.replaceChildren();
+    el.unnamed.hidden = true;
     el.suggestions.replaceChildren();
     el.dialog.close();
   }
@@ -171,7 +183,12 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   function render() {
     el.connect.disabled = !listing;
     const agents = listing ? listing.agents : [];
-    keepFocus(el.list, () => el.list.replaceChildren(...agents.map(agentItem)));
+    const unnamed = (listing && listing.unnamed_tokens) || [];
+    keepFocus(el.listView, () => {
+      el.list.replaceChildren(...agents.map(agentItem));
+      el.unnamedList.replaceChildren(...unnamed.map((token) => tokenItem(token, { of: "the token", name: token.credential.id })));
+    });
+    el.unnamed.hidden = unnamed.length === 0;
     el.empty.hidden = agents.length > 0;
     el.empty.textContent = listing
       ? "You have no agents yet. An agent you connect acts for you and can never do more than you can."
@@ -210,31 +227,47 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
         ),
       agent.tokens.length === 0
         ? h("p", { class: "hint", text: "Not connected: its tokens have ended. Add a machine to connect it again." })
-        : h("ul", { class: "agent-machines" }, agent.tokens.map((token) => machineItem(agent, token))),
+        : h("ul", { class: "agent-machines" }, agent.tokens.map((token) =>
+            tokenItem(token, {
+              of: agent.name,
+              name: token.credential.machine || "Unnamed machine",
+              minted: mintedByAgent(agent, token),
+            }),
+          )),
     );
   }
 
-  function machineItem(agent, token) {
+  /**
+   * One live token, listed as `name`. `of` is what holds it, for the revoke
+   * question, and `minted` says that the agent made it.
+   */
+  function tokenItem(token, { of, name, minted = false }) {
     const { credential } = token;
-    const minted = agent.tokens.some((other) => other.credential.id === credential.parent);
-    const machine = credential.machine || "Unnamed machine";
+    const which = credential.agent_id ? `${of} on ${name}` : `${of} ${name}`;
     return h(
       "li",
       null,
       h(
         "div",
         { class: "agent-machine" },
-        h("strong", { text: machine }),
+        h("strong", { text: name }),
         minted && h("span", { class: "hint", text: "made by the agent itself" }),
         h("button", {
           type: "button",
           text: "Revoke",
-          "aria-label": `Revoke ${agent.name} on ${machine}`,
+          "aria-label": `Revoke ${which}`,
           dataset: { fk: `ask ${credential.id}` },
           on: { click: () => ask(credential.id) },
         }),
       ),
-      h("p", { class: "agent-scope" }, `${token.board}: `, h("code", { text: token.can.join(" ") })),
+      h(
+        "p",
+        { class: "agent-scope" },
+        minted ? `Asked for, on ${token.board}: ` : `${token.board}: `,
+        h("code", { text: token.can.join(" ") }),
+      ),
+      minted &&
+        h("p", { class: "hint", text: "It gets no more than the token that made it, even if it asked for more." }),
       h(
         "p",
         { class: "hint" },
@@ -246,7 +279,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
       confirming === credential.id &&
         confirmation(
           credential.id,
-          `Revoke ${agent.name} on ${machine}? It is signed out there at once.`,
+          `Revoke ${which}? It stops working at once.`,
           "Revoke",
           () => api.revokeToken(credential.id),
         ),
@@ -257,7 +290,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     confirming = id;
     clearError(el.error);
     render();
-    el.list.querySelector(".confirm button").focus();
+    el.listView.querySelector(".confirm button").focus();
   }
 
   function confirmation(id, question, label, revoke) {
@@ -311,7 +344,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
           on: {
             click: () => {
               answered();
-              for (const button of el.list.querySelectorAll("[data-fk]")) {
+              for (const button of el.listView.querySelectorAll("[data-fk]")) {
                 if (button.dataset.fk === `ask ${id}`) {
                   button.focus();
                 }
@@ -372,11 +405,12 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   }
 
   /**
-   * Starts the form from what the agent may do on its newest machine on
-   * this board, when the form can say it: the same verbs in every channel.
+   * Starts the form from what the person last gave the agent on this board,
+   * when the form can say it: the same verbs in every channel. What the agent
+   * asked for in a token of its own making is not a choice of the person's.
    */
   function copyScope(agent) {
-    const last = agent.tokens.filter((token) => token.board === board).at(-1);
+    const last = agent.tokens.filter((token) => token.board === board && !mintedByAgent(agent, token)).at(-1);
     if (!last) {
       return;
     }

@@ -256,8 +256,15 @@ pub(super) async fn list_agents(
             name: agent.name,
         })
         .collect();
+    let unnamed_tokens = found
+        .tokens
+        .iter()
+        .filter(|(token, _, _)| token.agent_id.is_none())
+        .map(|(token, board, scope)| info(token, board.clone(), scope))
+        .collect();
     Ok(Json(AgentList {
         agents,
+        unnamed_tokens,
         max_ttl_secs: found.max_ttl_secs,
         url: found.url,
         fingerprint: found.fingerprint,

@@ -32,10 +32,16 @@ the machines that use it.
   credentials of one agent, each with an optional machine label.
   `openboard agent token --machine LABEL` sets it and `openboard agent tokens`
   shows it.
+- The Agents window also lists live tokens made before agents had names, so
+  they can be revoked there.
 - `GET /v1/agents` lists a person's agents with their live tokens, and
   `DELETE /v1/agents/{id}` revokes one with every token it has. `POST
   /v1/tokens` takes `machine`. A credential carries `agent_id` and `machine`.
   API level 6.
+
+### Changed
+
+- Minting a token checks the parent credential again in its transaction.
 
 ### Upgrade notes
 
