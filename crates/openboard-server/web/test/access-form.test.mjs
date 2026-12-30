@@ -9,6 +9,8 @@ import {
   endingEffectText,
   endingText,
   granteeOf,
+  lockoutStart,
+  namesBoard,
   moreText,
   patternFor,
   verbsFor,
@@ -99,7 +101,10 @@ test("only a board left unmanaged needs the operator", () => {
   const [own] = warningTexts({ loses_manage: true });
   assert.match(own, /Someone else who manages access there, or the operator, can restore it\./);
   const [, board] = warningTexts({ loses_manage: true, leaves_unmanaged: true });
-  assert.match(board, /Only the operator/);
+  assert.equal(
+    board,
+    "Nobody will manage the whole board. Only the operator can restore a manager, with `openboard admin grant` on the server.",
+  );
 });
 
 test("an effect that narrower grants or the end qualify says so", () => {
@@ -132,4 +137,27 @@ test("a difference that starts later says from when", () => {
 
 test("more later moments than are listed are mentioned", () => {
   assert.equal(moreText("ada"), "More changes follow for ada after that.");
+});
+
+test("a later lockout says from when if the preview does", () => {
+  const grant = (id, more) => ({ id, pattern: "*", grantee: "ada", verbs: "all", expired: false, ...more });
+  const until = { who: "ada", before: "all", after: "all", until: "then" };
+  const start = (operation, effects, grants) => lockoutStart(operation, { effects }, grants, (iso) => `day ${iso}`);
+  const shorten = { change: { id: "g1", verbs: "all", expires_in_secs: 60 } };
+
+  assert.equal(start({ remove: { id: "g1" } }, [], [grant("g1")]), null);
+  assert.equal(start({ change: { id: "g1", verbs: "read" } }, [], [grant("g1")]), null);
+  assert.equal(start({ remove: { id: "g1" } }, [], [grant("g1"), grant("g2", { expired: true })]), null);
+  assert.equal(start(shorten, [until], [grant("g1")]), "From day then");
+  assert.equal(start(shorten, [], [grant("g1")]), "Once the grant ends");
+  assert.equal(start(shorten, [until], [grant("g1"), grant("g2")]), "Once the grant ends");
+  assert.equal(start({ remove: { id: "g1" } }, [], [grant("g1"), grant("g2")]), "Once the grant ends");
+  assert.match(warningTexts({ leaves_unmanaged: true }, "Once the grant ends")[0], /^Once the grant ends, nobody will/);
+});
+
+test("the board is named exactly, give or take spaces around it", () => {
+  assert.ok(namesBoard(" general ", "general"));
+  assert.ok(!namesBoard("General", "general"));
+  assert.ok(!namesBoard("gener", "general"));
+  assert.ok(!namesBoard("", "general"));
 });

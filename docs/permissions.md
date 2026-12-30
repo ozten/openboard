@@ -561,8 +561,10 @@ The page asks a second time when, now or once a grant ends, the change would
 end your own right to manage there, leave nobody managing the whole board,
 take `read` from you, or give it to you where you would not have had it. All
 are allowed. Where only your own right to manage ends, someone else who
-manages there, or the operator, can restore it. Where nobody manages the whole
-board, only the operator can, on the board's host.
+manages there, or the operator, can restore it. Where the change leaves nobody
+managing the whole board, at once or from a later end date, the second
+confirmation also asks you to type the board's name, and only the operator can
+restore a manager, with `openboard admin grant` on the board's host.
 
 **Check access** shows what one person or agent may do in one channel. It goes
 by the grants, so it does not say whether that person or agent has since been

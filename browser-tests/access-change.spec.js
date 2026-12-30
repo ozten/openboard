@@ -16,6 +16,7 @@ const save = (page) => form(page).getByRole("button", { name: "Save", exact: tru
 const confirmation = (page) => pane(page).getByRole("group", { name: "Confirm", exact: true });
 const removal = (page) => pane(page).getByRole("group", { name: "Confirm removal" });
 const saved = (page) => pane(page).getByRole("status").filter({ hasText: /^Access saved\.$/ });
+const boardName = (scope) => scope.getByRole("textbox", { name: /^Type the board's name, general, to confirm$/ });
 const changedMeanwhile = (page) => pane(page).getByText("That grant changed meanwhile.");
 
 const setHidden = (page, hidden) =>
@@ -187,7 +188,10 @@ test("removing one's own right to manage takes a second confirmation", async ({ 
   await save(page).click();
   await expect(confirmation(page)).toContainText("You will no longer be able to manage access there.");
   await expect(confirmation(page)).toContainText("Nobody will manage the whole board.");
-  await expect(confirmation(page)).toContainText("Only the operator can restore it, on the server.");
+  await expect(confirmation(page)).toContainText(
+    "Only the operator can restore a manager, with openboard admin grant on the server.",
+  );
+  await expect(boardName(confirmation(page))).toBeFocused();
   await expect(confirmation(page)).not.toContainText("Someone else who manages");
   await confirmation(page).getByRole("button", { name: "Back" }).click();
   await expect(confirmation(page)).toBeHidden();
@@ -196,9 +200,20 @@ test("removing one's own right to manage takes a second confirmation", async ({ 
   await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
   await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
   await expect(removal(page)).toContainText("Nobody will manage the whole board.");
-  await expect(removal(page).getByRole("button", { name: "Yes, remove" })).toBeInViewport();
+  const yes = removal(page).getByRole("button", { name: "Yes, remove" });
+  await expect(yes).toBeInViewport();
+  await expect(yes).toBeDisabled();
+  await expect(boardName(removal(page))).toBeFocused();
+  for (const wrong of ["General", "gener"]) {
+    await boardName(removal(page)).fill(wrong);
+    await expect(yes).toBeDisabled();
+    await boardName(removal(page)).press("Enter");
+  }
+  await expect(removal(page)).toBeVisible();
+  await boardName(removal(page)).fill(" general ");
+  await expect(yes).toBeEnabled();
   await shot(page, "change-access-lockout");
-  await removal(page).getByRole("button", { name: "Yes, remove" }).click();
+  await boardName(removal(page)).press("Enter");
 
   await expect(saved(page)).toBeVisible();
   await expect(pane(page).getByText("You do not manage access on this board.")).toBeVisible();
@@ -346,6 +361,7 @@ test("a removal whose effect cannot be read again is not confirmed", async ({ pa
   await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
   await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
   await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await boardName(removal(page)).fill("general");
   await expect(removal(page).getByRole("button", { name: "Yes, remove" })).toBeEnabled();
 
   await page.route("**/grants/preview", (route) =>
@@ -548,4 +564,66 @@ test("five later moments are shown, and that more follow", async ({ page, pageEr
   await expect(form(page)).toContainText(`More changes follow for ${GRACE} after that.`);
   await save(page).scrollIntoViewIfNeeded();
   await shot(page, "change-access-turns");
+});
+
+test("an end date for the last manager asks for the board's name", async ({ page, pageErrors, networkBoard }) => {
+  await page.clock.install();
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Change access/ }).click();
+  await until(page).selectOption("7");
+  await page.clock.runFor(500);
+  await save(page).click();
+
+  await expect(confirmation(page)).toContainText(/From .+, nobody will manage the whole board\./);
+  const yes = confirmation(page).getByRole("button", { name: "Yes, save" });
+  await expect(yes).toBeDisabled();
+  await boardName(confirmation(page)).fill("generally");
+  await boardName(confirmation(page)).press("Enter");
+  await boardName(confirmation(page)).press("Control+Enter");
+  await expect(yes).toBeDisabled();
+  await expect(boardName(confirmation(page))).toHaveValue("generally");
+
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route("**/grants/preview", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await boardName(confirmation(page)).fill("general");
+  await expect(yes).toBeEnabled();
+  await setHidden(page, true);
+  await networkBoard.grant("ops/", "agents", "read");
+  await setHidden(page, false);
+  await expect(group(page, "ops and everything under it")).toBeVisible();
+  await expect(yes).toBeDisabled();
+  await boardName(confirmation(page)).fill("general");
+  await expect(yes).toBeDisabled();
+  await page.clock.runFor(500);
+  release();
+  await expect(yes).toBeEnabled();
+  await expect(boardName(confirmation(page))).toHaveValue("general");
+
+  await boardName(confirmation(page)).scrollIntoViewIfNeeded();
+  await yes.scrollIntoViewIfNeeded();
+  await shot(page, "change-access-lockout-end");
+  await yes.click();
+  await expect(saved(page)).toBeVisible();
+});
+
+test("a removal's typed name is cleared when its effect changes", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["*", "people", "read"],
+  ]);
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await boardName(removal(page)).fill("general");
+
+  await setHidden(page, true);
+  await networkBoard.grant("*", "people", "post");
+  await setHidden(page, false);
+
+  await expect(removal(page)).toContainText("After this change: read, post.");
+  await expect(boardName(removal(page))).toHaveValue("");
+  await expect(removal(page).getByRole("button", { name: "Yes, remove" })).toBeDisabled();
 });

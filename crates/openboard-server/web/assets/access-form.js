@@ -151,13 +151,40 @@ export function endingText({ change: altered }) {
   return altered.no_expiry ? "The grant will have no end date." : null;
 }
 
-export function warningTexts(preview) {
+const manages = (verbs) => verbList(verbs).includes("grant.manage");
+
+/**
+ * When a change that leaves the whole board unmanaged does so: null for at
+ * once, and otherwise how the warning begins. `grants` are those before the
+ * change, and `date` words a moment.
+ */
+export function lockoutStart({ change, remove }, { effects }, grants, date) {
+  const id = change ? change.id : remove && remove.id;
+  const others = grants.some(
+    (grant) =>
+      grant.id !== id && grant.pattern === "*" && grant.grantee !== "everyone" && !grant.expired && manages(grant.verbs),
+  );
+  if (!others && !(change && manages(change.verbs))) {
+    return null;
+  }
+  const dated = !others && effects.find((effect) => effect.until && manages(effect.before));
+  return dated ? `From ${date(dated.until)}` : "Once the grant ends";
+}
+
+/** What must be typed to confirm is the board's name. */
+export function namesBoard(typed, board) {
+  return typed.trim() === board;
+}
+
+export function warningTexts(preview, start = null) {
+  const nobody = start ? `${start}, nobody` : "Nobody";
   const restore = preview.leaves_unmanaged
     ? ""
     : " Someone else who manages access there, or the operator, can restore it.";
   return [
     preview.loses_manage && `You will no longer be able to manage access there.${restore}`,
-    preview.leaves_unmanaged && "Nobody will manage the whole board. Only the operator can restore it, on the server.",
+    preview.leaves_unmanaged &&
+      `${nobody} will manage the whole board. Only the operator can restore a manager, with \`openboard admin grant\` on the server.`,
     preview.loses_read && "You will no longer be able to read there.",
     preview.opens_reading && "A notice naming you will be posted in the channels you open.",
   ].filter(Boolean);

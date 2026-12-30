@@ -1742,6 +1742,33 @@ mod tests {
     }
 
     #[test]
+    fn an_end_leaves_the_board_unmanaged_only_when_it_comes_sooner() {
+        let leaves = |before: &str, after: &str| {
+            leaves_unmanaged(&table(before), &table(after), &Pattern::Board, 10)
+        };
+        // An end where there was none, then brought forward.
+        assert!(leaves("* boss all", "* boss all 100"));
+        assert!(leaves("* boss all 100", "* boss all 50"));
+        // Every manager ends already, and the change only puts that off.
+        assert!(!leaves("* boss all 50", "* boss all 100"));
+        assert!(!leaves("* boss all 50", "* boss all"));
+        // Another manager lasts longer, or less long, than the new end.
+        assert!(!leaves(
+            "* boss all 100\n * other all 200",
+            "* boss all 50\n * other all 200"
+        ));
+        assert!(leaves(
+            "* boss all\n * other all 60",
+            "* boss all 100\n * other all 60"
+        ));
+        // A manager that has already ended does not count.
+        assert!(leaves(
+            "* boss all\n * other all 5",
+            "* boss all 100\n * other all 5"
+        ));
+    }
+
+    #[test]
     fn reading_that_starts_or_stops_later_counts() {
         let boss = person("boss");
         let before = table("* boss all\n hr/ boss none");

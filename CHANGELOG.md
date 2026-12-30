@@ -114,6 +114,7 @@ the machines that use it.
   including what follows when the grant ends, and asks again when a change
   ends your own right to manage, leaves nobody managing the board, takes
   `read` from you, or opens channels to you, now or later.
+  Where nobody would manage the board, you type its name to confirm.
 - `PUT /v1/boards/{board}/grants/{id}` changes a grant's verbs or end in one
   step. Bringing an end forward takes what removing the grant takes. `POST
   /v1/boards/{board}/grants/preview` answers what an addition, change or

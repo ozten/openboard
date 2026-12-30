@@ -1646,6 +1646,12 @@ textarea {
   font-weight: 600;
 }
 
+.access-name input {
+  display: block;
+  width: 100%;
+  max-width: 24rem;
+}
+
 #access-give {
   margin-bottom: 0.75rem;
 }
