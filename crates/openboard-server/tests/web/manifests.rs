@@ -628,6 +628,35 @@ async fn a_local_board_lists_no_agents() {
 }
 
 #[tokio::test]
+async fn the_operator_revoking_a_principal_deletes_its_manifests() {
+    let (board, lead, ada) = Net::people_board().await;
+    for name in ["worker", "earlier"] {
+        let agent = board.mint_as(&ada, request("general", name)).await;
+        board.declared(&agent.token, &manifest("1")).await;
+    }
+    board.sql("UPDATE agents SET revoked_ms = 1 WHERE name = 'earlier'");
+    let bob = board.sign_in(BOB).await;
+    board.allow("build/", BOB, "read,post");
+    let other = board.mint_as(&bob, request("general", "other")).await;
+    board.declared(&other.token, &manifest("1")).await;
+    board.declared(&lead, &manifest("1")).await;
+    assert_eq!(board.rows(), 4);
+
+    operator::revoke_principal(&board.data_dir(), ADA).unwrap();
+    assert_eq!(board.rows(), 2);
+    operator::revoke_principal(&board.data_dir(), "lead").unwrap();
+    assert_eq!(board.rows(), 1);
+    let kept = board.count(
+        "SELECT count(*) FROM agent_skills
+          WHERE agent_id IS NOT (SELECT id FROM agents WHERE name = 'other')",
+    );
+    assert_eq!(kept, 0);
+    let listed = board.listed(&other.token, "general").await;
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].manifest.is_some());
+}
+
+#[tokio::test]
 async fn upgrading_from_schema_10_keeps_agents() {
     let (board, _, ada) = Net::people_board().await;
     let agent = board.mint_as(&ada, request("general", "worker")).await;
@@ -648,6 +677,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
              PRAGMA user_version = 10;",
         )
         .unwrap();
+    operator::revoke_principal(&data_dir, "lead").unwrap();
     let before = operator::list_invites(&data_dir).unwrap();
     assert!(matches!(
         operator::create_invite(&data_dir, "newcomer", &contact("ops@example.com")),

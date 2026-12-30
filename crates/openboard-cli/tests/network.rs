@@ -4190,6 +4190,15 @@ fn a_declared_manifest_is_listed_with_the_agent_on_the_board() {
     let listed: Value = run(worker.cli().args(["--json", "agents"])).ok().json();
     assert_eq!(listed["agents"][0]["manifest"]["name"], "worker");
 
+    run_with_stdin(
+        worker.cli().args(["agent", "declare", "--file", "-"]),
+        r#"{"name": "worker", "version": "2", "description": "Writes Rust."}"#,
+    )
+    .ok();
+    let listed = run(worker.cli().arg("agents")).ok().stdout;
+    assert!(listed.contains("    no skills\n"), "{listed}");
+    assert!(listed.contains("Nobody has checked them."), "{listed}");
+
     let bad = run_with_stdin(
         worker
             .cli()

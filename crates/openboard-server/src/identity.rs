@@ -1603,7 +1603,22 @@ pub(crate) fn revoke_principal(
             params![now_ms, principal_id],
         )?;
     }
-    end_standalone_approvals(conn, &principal_id, now_ms)?;
+    for table in ["agent_manifests", "agent_skills"] {
+        if conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute(
+                &format!(
+                    "DELETE FROM {table}
+                      WHERE principal_id = ?1
+                         OR agent_id IN (SELECT id FROM agents WHERE owner_id = ?1)"
+                ),
+                [&principal_id],
+            )?;
+        }
+    }
     for id in &credentials {
         log(
             conn,

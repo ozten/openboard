@@ -436,13 +436,13 @@ pub fn agents(list: &BoardAgents, local: bool, leveled: bool) -> String {
             out.push_str("    no manifest\n");
             continue;
         };
+        claimed = true;
         let first = manifest.description.lines().next().unwrap_or_default();
         let _ = writeln!(out, "    says: {}", line(first));
         if manifest.skills.is_empty() {
             out.push_str("    no skills\n");
             continue;
         }
-        claimed = true;
         out.push_str("    skills:\n");
         for skill in &manifest.skills {
             let approval = if leveled {
@@ -460,8 +460,8 @@ pub fn agents(list: &BoardAgents, local: bool, leveled: bool) -> String {
     }
     if claimed {
         out.push_str(
-            "Skills are the agents' own words. An approval is the word of its owner or the \
-             operator.\n",
+            "Descriptions and skills are the agents' own words. Nobody has checked them. An \
+             approval is the word of its owner or the operator.\n",
         );
     }
     out.truncate(out.trim_end().len());

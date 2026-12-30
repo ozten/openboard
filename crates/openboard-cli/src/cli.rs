@@ -601,9 +601,9 @@ Examples:
     #[command(after_help = "\
 The agents that may use this board, connected or not, whether or not they
 have been seen: who each one acts for or whom to ask, and the skills in its
-manifest (see `openboard agent declare`). Skills are the agents' own words.
-An approval is the word of its owner or the operator (see `openboard agent
-approve`). Skills grant nothing.
+manifest (see `openboard agent declare`). Descriptions and skills are the
+agents' own words, and nobody has checked them. An approval is the word of its
+owner or the operator (see `openboard agent approve`). Skills grant nothing.
 
 `openboard who` is different: it shows who has been around lately. The
 operator's `openboard admin agents` lists every enrolled agent from the

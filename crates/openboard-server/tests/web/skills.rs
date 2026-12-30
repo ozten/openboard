@@ -785,6 +785,12 @@ async fn revoking_a_standalone_agent_ends_its_approvals() {
     operator::revoke_principal(&dir, "lead").unwrap();
 
     let again = board.enrol("lead").await;
+    assert!(operator::agent_skills(&dir, "lead")
+        .unwrap()
+        .vouched
+        .is_empty());
+    let declared = skilled("1", &[("review", "text")]);
+    board.declared(&again, &declared).await;
     let records = operator::agent_skills(&dir, "lead").unwrap().vouched;
     assert_eq!(levels(&records), [("review", SelfDeclared, "lead")]);
     let task = board
