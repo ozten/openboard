@@ -11,12 +11,12 @@ use openboard_api::agents::{
 use openboard_api::{codes, ActorKind};
 
 use super::access::Authority;
-use super::{bad_path, read_json, ApiResult, AppError, Identity, Shared};
+use super::{bad_path, read_json, ApiResult, AppError, AppState, Identity, Shared};
 use crate::authz::{Action, Principal};
 use crate::grants::Subject;
 use crate::manifest;
 use crate::store::manifests::{ListedAgent, ManifestOwner, NoManifest};
-use crate::store::Snapshot;
+use crate::store::{Snapshot, StoreError};
 use crate::time::rfc3339_from_ms;
 use crate::Mode;
 
@@ -104,15 +104,21 @@ async fn listed_on(
     }
     let name = board.name;
     state
-        .db(move |state| {
-            let (snapshot, mut agents) = state.store.board_agents(&name)?;
-            if let Some(only) = only {
-                agents.retain(|agent| agent.id == only);
-            }
-            keep_with_access(snapshot, &name, &mut agents);
-            state.store.with_manifests(agents)
-        })
+        .db(move |state| agents_on(state, &name, only.as_deref()))
         .await
+}
+
+pub(super) fn agents_on(
+    state: &AppState,
+    board: &str,
+    only: Option<&str>,
+) -> Result<Vec<ListedAgent>, StoreError> {
+    let (snapshot, mut agents) = state.store.board_agents(board)?;
+    if let Some(only) = only {
+        agents.retain(|agent| agent.id == only);
+    }
+    keep_with_access(snapshot, board, &mut agents);
+    state.store.with_manifests(agents)
 }
 
 fn keep_with_access(snapshot: Snapshot, board: &str, agents: &mut Vec<ListedAgent>) {
@@ -139,7 +145,7 @@ fn keep_with_access(snapshot: Snapshot, board: &str, agents: &mut Vec<ListedAgen
     });
 }
 
-fn entry(agent: ListedAgent) -> ApiResult<BoardAgent> {
+pub(super) fn entry(agent: ListedAgent) -> ApiResult<BoardAgent> {
     let manifest = agent.manifest.as_deref().map(stored).transpose()?;
     let (kind, handle, owner) = if agent.personal {
         let owner = Principal {
@@ -165,6 +171,7 @@ fn entry(agent: ListedAgent) -> ApiResult<BoardAgent> {
         connected: agent.connected,
         declared_at: agent.declared_ms.map(rfc3339_from_ms),
         manifest,
+        vouched: agent.vouched,
     })
 }
 

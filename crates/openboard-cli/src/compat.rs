@@ -166,6 +166,11 @@ pub const REQUIREMENTS: &[Requirement] = &[
         what: "`openboard agent declare` and `openboard agents`",
         min_api_level: 8,
     },
+    Requirement {
+        what: "skills (`--requires`, `--prefers`, `openboard skills`, `openboard agent skills`, \
+               `approve` and `withdraw`)",
+        min_api_level: 10,
+    },
 ];
 
 /// The row for the board's own build information.
@@ -177,6 +182,8 @@ pub const GRANTS: &Requirement = &REQUIREMENTS[2];
 /// Presence: API level 4.
 pub const PRESENCE: &Requirement = &REQUIREMENTS[3];
 pub const MANIFESTS: &Requirement = &REQUIREMENTS[4];
+/// Skills and eligibility: API level 10.
+pub const SKILLS: &Requirement = &REQUIREMENTS[5];
 
 /// Whether `server` is too old for `requirement`.
 pub fn too_old(server: &ServerInfo, requirement: &Requirement) -> bool {
