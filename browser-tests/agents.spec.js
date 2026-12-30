@@ -94,6 +94,8 @@ test("a session that ends elsewhere takes the token off the page", async ({ page
   await expect(otherTab.getByText("You signed out.")).toBeVisible();
 
   pageErrors.allow(401, "/v1/agents");
+  pageErrors.allow(401, "/v1/boards/general/agents");
+  pageErrors.allow(401, "/v1/boards/general/skills");
   await button(page, "Done").click();
   await expect(page.getByText("Your session has ended.")).toBeVisible();
   await expect(agentsDialog(page)).toHaveCount(0);
