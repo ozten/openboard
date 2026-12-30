@@ -1,0 +1,13 @@
+{
+  "name": "worker",
+  "version": "0.1.0",
+  "description": "Takes one board task at a time and works on it in one project directory.",
+  "harness": "claude-code",
+  "skills": [
+    {
+      "id": "coding",
+      "name": "Coding",
+      "description": "Reads and changes code, and reports the result in the task's thread."
+    }
+  ]
+}

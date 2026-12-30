@@ -3470,6 +3470,31 @@ fn a_worker_that_waits_for_another_logins_tasks_is_told_about_from() {
     run(worker.cli().args(claim).args(["--from", "lead"])).ok();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_claim_without_a_manifest_warns_on_stderr() {
+    let board = NetBoard::start();
+    let worker = board.enrol("worker");
+    for text in ["one", "two"] {
+        run(worker.cli().args(["tasks", "create", "build", text])).ok();
+    }
+    let claimed = run(worker.cli().args(["tasks", "claim", "--ready", "build"])).ok();
+    let ran = run(worker
+        .cli()
+        .args(["--json", "tasks", "run", "--ready", "build", "--", "true"]))
+    .ok();
+    ran.json::<Value>();
+    for out in [&claimed, &ran] {
+        assert!(
+            out.stderr
+                .contains("openboard: warning: this agent has no manifest"),
+            "{out:?}"
+        );
+        assert!(out.stderr.contains("\nnext: publish one"), "{out:?}");
+        assert!(!out.stdout.contains("openboard: warning"), "{out:?}");
+    }
+}
+
 struct Handed {
     machine: Agent,
     token: String,
@@ -4190,4 +4215,239 @@ fn an_invite_records_whom_to_ask_about_an_agent() {
     agent.post("notes", "the board exists");
     let listed = run(agent.cli().arg("agents")).ok().stdout;
     assert_eq!(listed, "helper  ask bob@example.com\n    no manifest\n");
+}
+
+/// `templates/agent/run.sh build/` with a stub for `claude`, under the
+/// environment that `like` would give the CLI.
+#[cfg(unix)]
+fn starter_command(like: Command, stub: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = stub.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_openboard"), bin.join("openboard")).unwrap();
+    let claude = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$2" >>"$STUB/prompts"
+task=$(printf '%s\n' "$2" | sed -n 's/^Your task is `\([A-Za-z0-9_]*\)`.*/\1/p')
+if [ -n "${STUB_SLEEP-}" ]; then
+    echo $$ >"$STUB/pid"
+    exec sleep "$STUB_SLEEP"
+fi
+[ ! -e "$STUB/ran" ] || exit 0
+: >"$STUB/ran"
+openboard reply "$task" "working" --key "$task-start"
+openboard tasks complete "$task" "stub result"
+"#;
+    std::fs::write(bin.join("claude"), claude).unwrap();
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/agent/run.sh");
+    let mut command = Command::new("sh");
+    command.arg(script).arg("build/");
+    for (name, value) in like.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    // Files, not pipes: a process left behind cannot then hang the test.
+    let file = |name: &str| std::fs::File::create(stub.join(name)).unwrap();
+    command
+        .env("PATH", path)
+        .env("STUB", stub)
+        .env("TMPDIR", stub)
+        .current_dir(stub)
+        .stdin(Stdio::null())
+        .stdout(file("stdout"))
+        .stderr(file("stderr"));
+    command
+}
+
+/// Waits for a `starter_command` to exit and reads what it wrote.
+#[cfg(unix)]
+#[track_caller]
+fn starter_output(child: Child, stub: &Path) -> Output {
+    let out = finish(child, Duration::from_secs(60));
+    for entry in std::fs::read_dir(stub).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("openboard-run."),
+            "a temporary file is left: {name:?}"
+        );
+    }
+    let read = |name: &str| std::fs::read_to_string(stub.join(name)).unwrap();
+    Output {
+        stdout: read("stdout"),
+        stderr: read("stderr"),
+        ..out
+    }
+}
+
+#[cfg(unix)]
+fn starter_loop(like: Command, stub: &Path) -> Output {
+    let child = starter_command(like, stub).spawn().unwrap();
+    starter_output(child, stub)
+}
+
+#[cfg(unix)]
+#[track_caller]
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `target` is a process ID, or a process group's with a `-` before it.
+#[cfg(unix)]
+fn send_signal(signal: &str, target: &str) {
+    let status = Command::new("kill")
+        .args([signal, "--", target])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Signals the loop's shell, or its whole process group, while its agent
+/// works.
+#[cfg(unix)]
+fn stop_a_busy_starter_loop(signal: &str, exit: i32, group: bool) {
+    use std::os::unix::process::CommandExt;
+
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+    run(ada.cli().args(["tasks", "create", "build/one", "work"])).ok();
+
+    let stub = TempDir::new().unwrap();
+    let mut command = starter_command(worker.cli(), stub.path());
+    command.env("STUB_SLEEP", "45").process_group(0);
+    let child = command.spawn().unwrap();
+    let pid_file = stub.path().join("pid");
+    let pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();
+    until("the agent starts", || pid().ends_with('\n'));
+    let sign = if group { "-" } else { "" };
+    send_signal(signal, &format!("{sign}{}", child.id()));
+    let out = starter_output(child, stub.path());
+    assert_eq!(out.code, Some(exit), "{out:?}");
+
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid().trim()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        state.trim().is_empty() || state.trim().starts_with('Z'),
+        "the agent still runs: {state} {out:?}"
+    );
+    assert_eq!(
+        build_tasks(&ada)[0]["root"]["task"]["state"],
+        "ready",
+        "{out:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_stops_its_agent_and_releases_on_sigterm() {
+    stop_a_busy_starter_loop("-TERM", 143, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_stops_its_agent_and_releases_on_sighup() {
+    stop_a_busy_starter_loop("-HUP", 129, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_releases_when_its_process_group_gets_sigterm() {
+    stop_a_busy_starter_loop("-TERM", 143, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_claims_nothing_once_an_idle_loop_is_stopped() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+
+    let stub = TempDir::new().unwrap();
+    let child = starter_command(worker.cli(), stub.path()).spawn().unwrap();
+    until("the manifest is declared", || {
+        std::fs::read_to_string(stub.path().join("stdout"))
+            .is_ok_and(|text| text.contains("declared"))
+    });
+    // Long enough for the claim to be waiting at the board.
+    std::thread::sleep(Duration::from_secs(1));
+    send_signal("-TERM", &child.id().to_string());
+    let out = starter_output(child, stub.path());
+    assert_eq!(out.code, Some(143), "{out:?}");
+
+    run(ada.cli().args(["tasks", "create", "build/one", "work"])).ok();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(build_tasks(&ada)[0]["root"]["task"]["state"], "ready");
+    assert!(!stub.path().join("prompts").exists(), "{out:?}");
+}
+
+#[cfg(unix)]
+fn build_tasks(ada: &Agent) -> Vec<Value> {
+    let listed: Value = run(ada
+        .cli()
+        .args(["--json", "tasks", "build/", "--state", "all"]))
+    .ok()
+    .json();
+    listed["tasks"].as_array().unwrap().clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_works_one_task_and_fails_one_left_unsettled() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+    for channel in ["build/one", "build/two"] {
+        run(ada.cli().args(["tasks", "create", channel, "work"])).ok();
+    }
+
+    let stub = TempDir::new().unwrap();
+    let out = starter_loop(worker.cli(), stub.path());
+    assert_eq!(out.code, Some(1), "{out:?}");
+
+    let tasks = build_tasks(&ada);
+    let (done, left) = (&tasks[0]["root"], &tasks[1]["root"]);
+    assert_eq!(done["task"]["state"], "completed", "{out:?}");
+    assert_eq!(done["task"]["result"], "stub result");
+    assert_eq!(left["task"]["state"], "failed", "{out:?}");
+    assert_eq!(
+        left["task"]["reason"],
+        "the agent stopped without settling the task"
+    );
+    let prompts = std::fs::read_to_string(stub.path().join("prompts")).unwrap();
+    for task in [done, left] {
+        assert!(prompts.contains(task["id"].as_str().unwrap()), "{prompts}");
+    }
+    assert!(!prompts.contains("{{TASK}}"), "{prompts}");
+    let listed = run(worker.cli().arg("agents")).ok().stdout;
+    assert!(listed.contains("skills: coding (Coding)"), "{listed}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_claims_nothing_on_a_persons_own_login() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    run(ada.cli().args(["tasks", "create", "build/one", "work"])).ok();
+
+    let stub = TempDir::new().unwrap();
+    let out = starter_loop(ada.cli(), stub.path());
+    assert_eq!(out.code, Some(1), "{out:?}");
+    assert!(out.stderr.contains("derived_token"), "{out:?}");
+    assert!(!stub.path().join("prompts").exists(), "{out:?}");
+    assert_eq!(build_tasks(&ada)[0]["root"]["task"]["state"], "ready");
 }

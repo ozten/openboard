@@ -13,6 +13,28 @@ pub(super) enum Of<'a> {
     Principal(&'a str),
 }
 
+impl<'a> Of<'a> {
+    fn key(&self) -> (&'static str, &'a str) {
+        match *self {
+            Of::Agent(id) => ("agent_id", id),
+            Of::Principal(id) => ("principal_id", id),
+        }
+    }
+}
+
+fn latest(conn: &Connection, of: &Of<'_>) -> rusqlite::Result<Option<(String, i64)>> {
+    let (column, id) = of.key();
+    conn.query_row(
+        &format!(
+            "SELECT manifest, declared_ms FROM agent_manifests
+              WHERE {column} = ?1 ORDER BY id DESC LIMIT 1"
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
 pub(super) fn declare(
     conn: &Connection,
     of: &Of<'_>,
@@ -20,21 +42,8 @@ pub(super) fn declare(
     credential_id: &str,
     now_ms: i64,
 ) -> rusqlite::Result<i64> {
-    let (column, id) = match of {
-        Of::Agent(id) => ("agent_id", id),
-        Of::Principal(id) => ("principal_id", id),
-    };
-    let current: Option<(String, i64)> = conn
-        .query_row(
-            &format!(
-                "SELECT manifest, declared_ms FROM agent_manifests
-                  WHERE {column} = ?1 ORDER BY id DESC LIMIT 1"
-            ),
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((_, declared_ms)) = current.filter(|(current, _)| current == manifest) {
+    let (column, id) = of.key();
+    if let Some((_, declared_ms)) = latest(conn, of)?.filter(|(latest, _)| latest == manifest) {
         return Ok(declared_ms);
     }
     conn.execute(
@@ -235,6 +244,19 @@ impl Store {
         caller: &Credential,
     ) -> Result<std::result::Result<ManifestOwner, NoManifest>> {
         owner_of(&self.conn(), caller)
+    }
+
+    pub(crate) fn missing_manifest(&self, caller: &Credential) -> Result<Option<bool>> {
+        let of = match (caller.kind, caller.derived(), &caller.agent_id) {
+            (ActorKind::Agent, _, _) => Of::Principal(&caller.principal_id),
+            (ActorKind::Person, true, Some(id)) => Of::Agent(id),
+            _ => return Ok(None),
+        };
+        let conn = self.conn();
+        if latest(&conn, &of)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(owner_of(&conn, caller)?.is_ok()))
     }
 
     pub(crate) fn declare_manifest(

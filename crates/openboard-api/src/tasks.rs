@@ -335,6 +335,16 @@ pub struct Claim {
     /// Cursor of the event the claim appended. A renewal appends none and
     /// gives the board's current position.
     pub cursor: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Warning {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// Body of `POST /tasks/claim`: the oldest ready task in a channel.

@@ -126,6 +126,8 @@ that is not, or cannot be read, fails the request (`insecure_login_file`,
 - **Claims:** a `ClaimedTask` holds the fencing `epoch` and `token` and
   has `renew`, `release`, `complete`, `fail` and `block`. Once the claim
   ends, each of them throws `claim_lost` and changes nothing.
+  Its `warnings` lists what the board warns of, such as an agent with no
+  manifest.
 
 Failures are `BoardError`s with the board's `code`, its `hint`, and the
 HTTP `status`. A rate-limited request is retried up to four times.
