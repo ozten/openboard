@@ -23,6 +23,11 @@
 //! | DELETE | `/v1/boards/{board}/messages/{message_id}/reactions/{emoji}` | | [`Message`] |
 //! | POST | `/v1/web/login` | [`web::LoginRequest`] | [`web::Session`], and sets the session cookie |
 //! | GET | `/v1/web/session` | | [`web::Session`] |
+//! | GET | `/v1/tokens` | | [`tokens::TokenList`] |
+//! | POST | `/v1/tokens` | [`tokens::NewToken`] | [`tokens::TokenMinted`] |
+//! | DELETE | `/v1/tokens/{token_id}` | | [`tokens::TokenInfo`], now revoked |
+//! | GET | `/v1/agents` | | [`tokens::AgentList`] |
+//! | DELETE | `/v1/agents/{agent_id}` | | `204` |
 //! | | `/v1/boards/{board}/tasks...` | | see [`tasks`] |
 //!
 //! The server also serves the web UI: `GET /` and `GET /join` return the
@@ -159,7 +164,10 @@ pub const CURSOR_START: &str = "start";
 /// must name its agent, writes as kind `agent` and belongs to the person,
 /// `from` in a ready claim takes `person/name`, and there are routes for
 /// connecting a person's CLI and for signing in through a helper.
-pub const API_LEVEL: u32 = 5;
+///
+/// Level 6 adds `GET /v1/agents` and `DELETE /v1/agents/{id}` (see
+/// [`tokens::AgentList`]), and the machine a token is for.
+pub const API_LEVEL: u32 = 6;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

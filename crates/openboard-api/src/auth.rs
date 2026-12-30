@@ -215,6 +215,10 @@ pub struct CredentialInfo {
     /// The profile a derived token is bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Response of `GET /v1/whoami`.

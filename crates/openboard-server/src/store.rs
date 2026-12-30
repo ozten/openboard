@@ -46,7 +46,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -83,6 +83,30 @@ ALTER TABLE credentials ADD COLUMN session_id TEXT REFERENCES credentials(id);
 CREATE INDEX credentials_by_session ON credentials(session_id) WHERE session_id IS NOT NULL;
 ALTER TABLE invites ADD COLUMN session_id TEXT REFERENCES credentials(id);
 CREATE INDEX invites_by_session ON invites(session_id) WHERE session_id IS NOT NULL;
+";
+
+const MIGRATE_V8_TO_V9: &str = "
+CREATE TABLE agents (
+    id         TEXT NOT NULL PRIMARY KEY,
+    owner_id   TEXT NOT NULL REFERENCES principals(id),
+    name       TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    revoked_ms INTEGER
+);
+CREATE UNIQUE INDEX agents_by_name ON agents(owner_id, name) WHERE revoked_ms IS NULL;
+ALTER TABLE credentials ADD COLUMN agent_id TEXT REFERENCES agents(id);
+ALTER TABLE credentials ADD COLUMN machine TEXT;
+INSERT INTO agents (id, owner_id, name, created_ms, revoked_ms)
+    SELECT 'agt_' || lower(hex(randomblob(8))), c.principal_id, c.profile, min(c.created_ms),
+           CASE WHEN count(*) = count(c.revoked_ms) THEN max(c.revoked_ms) END
+      FROM credentials c JOIN principals p ON p.id = c.principal_id
+     WHERE p.kind = 'person' AND c.parent_id IS NOT NULL AND c.profile IS NOT NULL
+     GROUP BY c.principal_id, c.profile;
+UPDATE credentials SET agent_id =
+    (SELECT a.id FROM agents a
+      WHERE a.owner_id = credentials.principal_id AND a.name = credentials.profile)
+ WHERE parent_id IS NOT NULL AND profile IS NOT NULL;
+CREATE INDEX credentials_by_agent ON credentials(agent_id) WHERE agent_id IS NOT NULL;
 ";
 
 /// A sign-in took the place of an earlier session in the same browser. The
@@ -376,6 +400,7 @@ pub(crate) enum StoreError {
     Task(TaskError),
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
+    CredentialNotUsable,
     /// Another server holds the lock on the data directory.
     DataDirInUse,
     Sqlite(rusqlite::Error),
@@ -396,6 +421,7 @@ impl fmt::Display for StoreError {
             StoreError::TooManyReactions => f.write_str("too many reactions"),
             StoreError::Task(error) => write!(f, "task: {error:?}"),
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
+            StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
@@ -587,6 +613,14 @@ pub(crate) struct Store {
     _lock: File,
 }
 
+pub(crate) struct AgentListing {
+    pub agents: Vec<identity::AgentRow>,
+    pub tokens: Vec<(Credential, String, String)>,
+    pub max_ttl_secs: u64,
+    pub url: String,
+    pub fingerprint: Option<String>,
+}
+
 impl Store {
     /// Opens the database in `data_dir` for a server, creating the
     /// directory and the schema when they do not exist.
@@ -669,7 +703,7 @@ impl Store {
             }
             // Milestones M4 and M5 (v0.4.0).
             5 => tx.execute_batch(presence::MIGRATE_V5_TO_V6)?,
-            6 | 7 | SCHEMA_VERSION => {}
+            6..=SCHEMA_VERSION => {}
             other => return Err(StoreError::Other(unsupported_schema(&tx, other))),
         }
         if version < 7 {
@@ -677,6 +711,9 @@ impl Store {
         }
         if version < 8 {
             tx.execute_batch(MIGRATE_V7_TO_V8)?;
+        }
+        if version < 9 {
+            tx.execute_batch(MIGRATE_V8_TO_V9)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1108,8 +1145,11 @@ impl Store {
     ) -> Result<Option<(String, Credential)>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let minted =
-            identity::derive(&tx, parent, derivation, now_ms()).map_err(StoreError::Other)?;
+        let now = now_ms();
+        if !identity::credential_usable(&tx, &parent.id, now)? {
+            return Err(StoreError::CredentialNotUsable);
+        }
+        let minted = identity::derive(&tx, parent, derivation, now).map_err(StoreError::Other)?;
         if let Some((_, credential)) = &minted {
             let detail = format!(
                 "from {} on {}: {}",
@@ -1135,6 +1175,32 @@ impl Store {
     /// What the operator decided about people's agents and CLI logins.
     pub(crate) fn people_settings(&self) -> Result<identity::PeopleSettings> {
         Ok(identity::people_settings(&self.conn())?)
+    }
+
+    pub(crate) fn agents(&self, caller: &Credential) -> Result<AgentListing> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Ok(AgentListing {
+            agents: identity::agents(&tx, &caller.principal_id)?,
+            tokens: identity::derived_tokens(&tx, caller, now_ms())?,
+            max_ttl_secs: identity::people_settings(&tx)?.agent_max_ttl_secs,
+            url: identity::meta_get(&tx, identity::META_URL)?
+                .ok_or_else(|| StoreError::Other("the network board has no recorded URL".into()))?,
+            fingerprint: identity::meta_get(&tx, identity::META_FINGERPRINT)?,
+        })
+    }
+
+    pub(crate) fn revoke_agent(
+        &self,
+        caller: &Credential,
+        id: &str,
+        client: Option<IpAddr>,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revoked = identity::revoke_agent(&tx, caller, id, client, now_ms())?;
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// The live derived tokens `caller` may revoke, with board and scope.
@@ -3015,6 +3081,55 @@ mod tests {
         FILL_STATEMENTS.set(0);
         let result = read();
         (result, FILL_STATEMENTS.get())
+    }
+
+    #[test]
+    fn minting_checks_the_parent_credential() {
+        const TTL_MS: i64 = 60_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let sign_in = || {
+            let kind = InviteKind::Person;
+            let invite = identity::create_invite(
+                &store.conn(),
+                "ada@example.com",
+                kind,
+                TTL_MS,
+                TTL_MS,
+                now_ms(),
+            )
+            .unwrap();
+            store
+                .web_login(&invite.code, None, None)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let mint = |parent: &Credential| {
+            let scope = ["*=read".to_owned()];
+            let derivation = identity::Derivation {
+                board: "general",
+                scope: &scope,
+                ttl_ms: TTL_MS,
+                profile: Some("worker"),
+                machine: None,
+            };
+            store.derive_token(parent, &derivation, None)
+        };
+        let refused =
+            |parent: &Credential| matches!(mint(parent), Err(StoreError::CredentialNotUsable));
+
+        let signed_out = sign_in();
+        assert!(mint(&signed_out).unwrap().is_some());
+        store.logout(&signed_out, None, None).unwrap();
+        assert!(refused(&signed_out));
+
+        let revoked = sign_in();
+        let agent = mint(&revoked).unwrap().unwrap().1;
+        assert!(mint(&agent).unwrap().is_some());
+        identity::revoke_principal(&store.conn(), "ada@example.com", now_ms()).unwrap();
+        assert!(refused(&revoked));
+        assert!(refused(&agent));
     }
 
     #[test]

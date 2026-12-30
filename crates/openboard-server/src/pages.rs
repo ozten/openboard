@@ -58,6 +58,11 @@ pub(crate) const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../web/assets/presence.js"),
     },
     Asset {
+        name: "agents.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../web/assets/agents.js"),
+    },
+    Asset {
         name: "app.css",
         content_type: "text/css; charset=utf-8",
         bytes: include_bytes!("../web/assets/app.css"),

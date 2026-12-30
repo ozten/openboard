@@ -121,6 +121,20 @@ pub(crate) fn validate_label_value(value: &str) -> Result<(), &'static str> {
     }
 }
 
+const MAX_MACHINE_LEN: usize = 64;
+
+pub(crate) fn validate_machine(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > MAX_MACHINE_LEN
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+    {
+        Err("a machine label is 1 to 64 bytes with no control characters and no space at the ends")
+    } else {
+        Ok(())
+    }
+}
+
 /// A reaction name is 1 to 32 characters from lowercase letters, digits,
 /// `_`, `+` and `-`.
 pub(crate) fn validate_reaction(name: &str) -> Result<(), &'static str> {

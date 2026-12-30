@@ -43,6 +43,7 @@
     <span class="identity">
       <span id="me-kind"></span>
       <span id="me-handle" class="handle"></span>
+      <button id="open-agents" type="button" hidden>Agents</button>
       <button id="connect-cli" type="button" hidden>Connect CLI</button>
       <button id="sign-out" type="button" hidden>Sign out</button>
     </span>
@@ -60,6 +61,82 @@
     <pre><code>openboard join -</code></pre>
     <p>Paste the code, then press <kbd>Enter</kbd> and <kbd>Ctrl+D</kbd>.</p>
     <button id="cli-done" type="button">Done</button>
+  </dialog>
+
+  <dialog id="agents" class="agents" aria-labelledby="agents-title">
+    <h2 id="agents-title" tabindex="-1">Your agents</h2>
+    <div id="agents-error" class="error" role="alert" hidden></div>
+
+    <div id="agents-list-view">
+      <p id="agents-empty" class="muted" role="status"></p>
+      <ul id="agents-list" class="agents-list"></ul>
+      <section id="agents-unnamed" aria-labelledby="agents-unnamed-title" hidden>
+        <h3 id="agents-unnamed-title">Tokens with no agent</h3>
+        <p class="hint">Made before agents had names. Whatever holds one writes as you.</p>
+        <ul id="agents-unnamed-list" class="agent-machines"></ul>
+      </section>
+      <div class="inline-row end">
+        <button id="agents-close" type="button">Close</button>
+        <button id="agents-connect" type="button" class="primary">Connect an agent</button>
+      </div>
+    </div>
+
+    <form id="agent-form" class="agent-form" aria-labelledby="agents-title" hidden>
+      <label for="agent-name">Agent name</label>
+      <input id="agent-name" type="text" required maxlength="32" pattern="[A-Za-z][A-Za-z0-9\-]*"
+        title="Letters, digits and hyphens, starting with a letter" autocomplete="off" autocapitalize="none"
+        spellcheck="false" placeholder="for example worker" aria-describedby="agent-name-hint">
+      <p id="agent-name-hint" class="hint">It writes as you/name. Letters, digits and hyphens, starting with a letter.</p>
+
+      <label for="agent-machine">Machine</label>
+      <input id="agent-machine" type="text" required maxlength="64" autocomplete="off" autocapitalize="none"
+        spellcheck="false" placeholder="for example laptop" aria-describedby="agent-machine-hint">
+      <p id="agent-machine-hint" class="hint">Where it will run. You can revoke one machine without the others.</p>
+
+      <label for="agent-channels">Channels on the board <span id="agent-board"></span></label>
+      <input id="agent-channels" type="text" required autocomplete="off" autocapitalize="none" spellcheck="false"
+        placeholder="for example build/ docs" aria-describedby="agent-channels-hint">
+      <div id="agent-channel-suggestions" class="inline-row" role="group" aria-label="Add channels"></div>
+      <p id="agent-channels-hint" class="hint">
+        <code>build/</code> is build and everything under it. <code>build</code> is that one channel.
+        Separate several with spaces.
+      </p>
+
+      <fieldset id="agent-verbs" class="agent-verbs">
+        <legend>What it may do there</legend>
+        <label><input type="checkbox" value="read" checked disabled> Read</label>
+        <label><input type="checkbox" value="post" checked> Post and reply</label>
+        <label><input type="checkbox" value="react" checked> React</label>
+        <label><input type="checkbox" value="label" checked> Label messages</label>
+        <label><input type="checkbox" value="task.claim" checked> Claim tasks</label>
+        <label><input type="checkbox" value="task.create"> Create tasks</label>
+        <label><input type="checkbox" value="create"> Create channels</label>
+      </fieldset>
+      <p class="hint">It never gets more than you have, whatever you choose here.</p>
+
+      <label for="agent-lifetime">Its token lasts</label>
+      <select id="agent-lifetime"></select>
+
+      <div id="agent-form-error" class="error" role="alert" hidden></div>
+      <div class="inline-row end">
+        <button id="agent-cancel" type="button">Cancel</button>
+        <button type="submit" class="primary">Connect</button>
+      </div>
+    </form>
+
+    <div id="agent-result" hidden>
+      <p id="agent-result-text"></p>
+      <textarea id="agent-lines" rows="6" readonly autocomplete="off" spellcheck="false" wrap="off"
+        aria-label="Lines for the agent's shell"></textarea>
+      <p class="hint">
+        They hold a secret token, shown only this once. If you lose it, revoke this machine and add it again.
+      </p>
+      <p id="agent-copy-status" role="status"></p>
+      <div class="inline-row end">
+        <button id="agent-copy" type="button" class="primary">Copy</button>
+        <button id="agent-done" type="button">Done</button>
+      </div>
+    </div>
   </dialog>
 
   <div id="notice" class="notice" role="alert" hidden></div>

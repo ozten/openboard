@@ -254,6 +254,10 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
     conn.execute_batch(
         "DROP TABLE signin_nonces; DROP TABLE person_identities;
          DROP INDEX credentials_by_session; DROP INDEX invites_by_session;
+         DROP INDEX credentials_by_agent;
+         ALTER TABLE credentials DROP COLUMN agent_id;
+         ALTER TABLE credentials DROP COLUMN machine;
+         DROP TABLE agents;
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
          ALTER TABLE invites DROP COLUMN session_id;
@@ -307,6 +311,10 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
         "DROP TABLE person_identities;
          ALTER TABLE signin_nonces RENAME TO github_nonces;
          DROP INDEX credentials_by_session; DROP INDEX invites_by_session;
+         DROP INDEX credentials_by_agent;
+         ALTER TABLE credentials DROP COLUMN agent_id;
+         ALTER TABLE credentials DROP COLUMN machine;
+         DROP TABLE agents;
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
          ALTER TABLE invites DROP COLUMN session_id;

@@ -1440,6 +1440,10 @@ pub struct AgentTokenArgs {
     /// How long the token lasts, such as 2h or 7d [default: 8h]
     #[arg(long, value_name = "DURATION", value_parser = parse_positive_duration)]
     pub ttl: Option<Duration>,
+    /// A label for the machine the token is for, such as laptop. `openboard
+    /// agent tokens` and the web page show it
+    #[arg(long, value_name = "LABEL")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Args)]

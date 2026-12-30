@@ -13,6 +13,12 @@ pub fn token_path(id: &str) -> String {
     format!("{TOKENS_PATH}/{id}")
 }
 
+pub const AGENTS_PATH: &str = "/v1/agents";
+
+pub fn agent_path(id: &str) -> String {
+    format!("{AGENTS_PATH}/{id}")
+}
+
 /// How long a derived token lasts when the request does not say.
 pub const DEFAULT_TOKEN_TTL_SECS: u64 = 8 * 60 * 60;
 
@@ -37,6 +43,8 @@ pub struct NewToken {
     /// profile, whatever header they send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// A derived token, without its secret.
@@ -58,4 +66,24 @@ pub struct TokenMinted {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenList {
     pub tokens: Vec<TokenInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub created_at: String,
+    pub tokens: Vec<TokenInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentList {
+    pub agents: Vec<Agent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unnamed_tokens: Vec<TokenInfo>,
+    pub max_ttl_secs: u64,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }

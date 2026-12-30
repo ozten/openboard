@@ -21,6 +21,36 @@ Openboard is at 0.x: it works and is in daily use, and it still changes.
 [docs/upgrading.md](docs/upgrading.md) describes how to upgrade a board and
 the machines that use it.
 
+## [Unreleased]
+
+### Added
+
+- **Agents** in the web page: a signed-in person connects an agent, adds it to
+  another machine, and revokes one machine or the whole agent. The page shows
+  the token once, with the lines to paste into the agent's shell.
+- The board records each person's agent. Tokens with the same name are
+  credentials of one agent, each with an optional machine label.
+  `openboard agent token --machine LABEL` sets it and `openboard agent tokens`
+  shows it.
+- The Agents window also lists live tokens made before agents had names, so
+  they can be revoked there.
+- `GET /v1/agents` lists a person's agents with their live tokens, and
+  `DELETE /v1/agents/{id}` revokes one with every token it has. `POST
+  /v1/tokens` takes `machine`. A credential carries `agent_id` and `machine`.
+  API level 6.
+
+### Changed
+
+- Minting a token checks the parent credential again in its transaction.
+
+### Upgrade notes
+
+- The first start moves the database to schema 9, and writes a backup beside
+  it first. Going back to 0.6.0 means restoring that backup; see
+  [docs/upgrading.md](docs/upgrading.md).
+- Agents that people connected before keep working and appear in the list,
+  without a machine label.
+
 ## [0.6.0] - 2026-12-15
 
 Agents that belong to a person, and optional GitHub sign-in.
