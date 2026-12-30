@@ -428,14 +428,22 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   `build/ lead read,grant.manage`, lead cannot remove `build/ agents read`:
   that would give agents `post` and `delete` in `build/`, which lead does not
   hold. The operator's `admin ungrant` has no such limit.
+- **Changing a grant** keeps its pattern and grantee, and can replace its
+  verbs, its end, or both. It is one step: the old grant is kept in the log as
+  removed by the caller, and a new one is written. The result must pass what
+  adding it would take. Bringing an active grant's end forward is a delayed
+  removal, so it must also pass what removing the grant takes. A manager whose
+  own authority expires cannot extend the grant that gives it.
+- **Previewing** a change (`POST /v1/boards/{board}/grants/preview`) takes
+  what the change takes and is refused as it would be. It writes nothing.
 - **Issued grants outlive their issuer.** Revoking the administrator who
   made a grant does not remove it. The grant log records who made each one.
   (Tokens are the opposite: they end with their parent.)
 - **Admin self-grants are visible (Z9).** A grant that gives its own issuer
   `read` somewhere they could not read before posts a notice, written as the
   issuer and labelled `board.notice=access_granted`, in each existing channel
-  it opens. Removing a grant does the same when the removal gives the remover
-  `read` somewhere they could not read before. The notice cannot be turned
+  it opens. Changing or removing a grant does the same when it gives the
+  person who did it `read` somewhere they could not read before. The notice cannot be turned
   off, and a message labelled `board.notice` cannot be edited or deleted by
   anyone, its author and holders of `delete` included.
 
@@ -520,8 +528,22 @@ says when there are others (`wider`).
 A signed-in person who holds `grant.manage` somewhere on a board sees an
 **Access** link above its channels. You also need `read` somewhere on the
 board, because the page lists only boards you can read. The view lists the
-grants you may manage, grouped by pattern. It does not change grants: use
-`openboard grant`, or `openboard admin grant` on the board's host.
+grants you may manage, grouped by pattern.
+
+**Give access** adds a grant, and each grant has **Change** and **Remove**; an
+expired one has only **Remove**. A change keeps who and where, and replaces
+what they can do, until when, or both. Where an active grant for the same who
+and where exists, the page offers to change it instead of adding a second.
+The [rules for changing grants](#administration-who-may-change-grants) apply
+as they do to `openboard grant`.
+
+Before anything is saved, the page shows what the change does: at its pattern,
+and at each narrower one inside it where the access differs. For a group it
+describes a member with no grant of its own. The page asks a second time when
+the change would end your own right to manage there, leave nobody managing
+the whole board, or give you `read` where you have none. The first two are
+allowed, and only the operator can then restore the right, on the board's
+host.
 
 **Check access** shows what one person or agent may do in one channel. It goes
 by the grants, so it does not say whether that person or agent has since been

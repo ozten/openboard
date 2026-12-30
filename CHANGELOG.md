@@ -107,8 +107,16 @@ the machines that use it.
   and a badge counts the tasks that are blocked or need a canceled task.
 - **Access in the web page.** Someone who holds `grant.manage` on a board sees
   an **Access** view: the grants they may manage, grouped by pattern, and
-  **Check access** for one person or agent in one channel. It changes nothing.
-  See [docs/permissions.md](docs/permissions.md#the-access-view).
+  **Check access** for one person or agent in one channel. See
+  [docs/permissions.md](docs/permissions.md#the-access-view).
+- **Changing access in the web page.** The **Access** view gives, changes and
+  removes grants. It shows the effect of each change before it is saved, and
+  asks again when a change ends your own right to manage, leaves nobody
+  managing the board, or opens channels to you.
+- `PUT /v1/boards/{board}/grants/{id}` changes a grant's verbs or end in one
+  step. Bringing an end forward takes what removing the grant takes. `POST
+  /v1/boards/{board}/grants/preview` answers what an addition, change or
+  removal would do, without making it. API level 13.
 - **Explaining access in an area you manage.** Explaining someone else's access
   takes `grant.manage` in the channel, no longer at `*`. The answer names only
   the deciding grants you may manage, and its new field `wider` says when there
