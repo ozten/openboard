@@ -262,6 +262,12 @@ database records too. For a board with a supplied certificate, point its
 host name at the new machine. For a board with a self-signed certificate,
 the new machine must answer at the same address and port as the old one.
 
+Keep the URL the same for another reason: a token names the URL of the board
+that made it, and a board served under another URL refuses it. If the URL has
+to change, agents need a new invite or token. A restored copy that you only
+want to look at, under a URL of its own, does not accept the live board's
+tokens, except those made before tokens named their board.
+
 ### 5. Start the board with the same flags
 
 Start it exactly as before: the same `--network`, `--bind`, `--port`,

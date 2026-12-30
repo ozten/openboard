@@ -335,7 +335,11 @@ openboard: error (certificate_mismatch): the server at https://board.example/ pr
 ```
 
 People sign in again if the board's address changed, because a browser
-session belongs to the address it was made at.
+session belongs to the address it was made at. A token belongs to the board's
+public URL too, which it names: if you change `--public-url`, every token
+made under the earlier one is refused, and its agent or CLI login needs a new
+invite or token. Tokens made before tokens named their board are not
+affected. Starting the board with the earlier URL again accepts them again.
 
 ## Not there yet
 

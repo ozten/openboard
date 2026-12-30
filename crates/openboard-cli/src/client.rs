@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use openboard_api::auth::{parse_fingerprint, JoinRequest, JoinResponse, WhoAmI};
+use openboard_api::auth::{parse_fingerprint, token_audience, JoinRequest, JoinResponse, WhoAmI};
 use openboard_api::tasks::{
     ClaimReadyRequest, ClaimReadyResponse, CreateTaskRequest, CreateTaskResponse,
     CreateTasksRequest, CreateTasksResponse, TaskActionRequest, TaskList, TaskView, TasksQuery,
@@ -284,6 +284,14 @@ impl Client {
         })
     }
 
+    /// The board the token names and the one in use, when they differ.
+    fn other_audience(&self) -> Option<(String, String)> {
+        let audience = token_audience(self.token.as_ref()?.expose())?;
+        let audience = Url::parse(&audience).ok()?.origin();
+        let base = self.base.origin();
+        (audience != base).then(|| (audience.ascii_serialization(), base.ascii_serialization()))
+    }
+
     /// Turns a server error into a failure, replacing API-level hints with
     /// the CLI command that does the same thing.
     fn api_failure(&self, body: ErrorBody, retry_after: Option<u64>) -> Failure {
@@ -312,10 +320,20 @@ impl Client {
                 )
             }),
             api_codes::IDEMPOTENCY_CONFLICT => Some("use a new --key for a new message".to_owned()),
-            api_codes::UNAUTHENTICATED => Some(format!(
-                "this login is not accepted (any more): it was revoked, has expired or is not \
-                 for this board; {NEW_INVITE_HINT}"
-            )),
+            api_codes::UNAUTHENTICATED => Some(match self.other_audience() {
+                // It may still be this board under another of its addresses,
+                // so the other reasons stay possible.
+                Some((audience, base)) => format!(
+                    "this login is not accepted: its token was made for the board at \
+                     {audience}, not {base}; if that is the board you meant, set BOARD_URL (or \
+                     --url) to it. If {base} is, the token was revoked or has expired, or the \
+                     board's URL has changed; {NEW_INVITE_HINT}"
+                ),
+                None => format!(
+                    "this login is not accepted (any more): it was revoked, has expired or is \
+                     not for this board; {NEW_INVITE_HINT}"
+                ),
+            }),
             api_codes::INVITE_INVALID => Some(
                 "the invite has expired, was already used or was mistyped; an invite works \
                  once, so ask the board's operator for a new one (`openboard invite <name>` on \

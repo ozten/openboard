@@ -1014,25 +1014,31 @@ impl AppState {
         // or a session in the header is malformed.
         let by_header = headers.contains_key(header::AUTHORIZATION);
         let own_cookie = own_cookie_name(headers);
-        let (presented, hash) = if by_header {
+        let (presented, lookup) = if by_header {
             let token = bearer_token(headers);
             (token, token.and_then(token_lookup_hash))
         } else {
             let session = own_cookie
                 .as_deref()
                 .and_then(|own| session_cookie(headers, own));
-            (session, session.and_then(session_lookup_hash))
+            let lookup = session
+                .and_then(session_lookup_hash)
+                .map(|hash| identity::Lookup {
+                    hash,
+                    audience: None,
+                });
+            (session, lookup)
         };
         if probe && !by_header && presented.is_none() {
             return Err(AppError::unauthenticated());
         }
-        let outcome = match hash {
+        let outcome = match lookup {
             None => None,
-            Some(hash) => Some(
+            Some(lookup) => Some(
                 self.db(move |state| {
                     state
                         .store
-                        .authenticate(&hash, state.limits.last_used_interval)
+                        .authenticate(&lookup, state.limits.last_used_interval)
                 })
                 .await?,
             ),
@@ -1072,6 +1078,7 @@ impl AppState {
             }
             Some(AuthOutcome::Expired(credential)) => ("expired session", Some(credential)),
             Some(AuthOutcome::Revoked(credential)) => ("revoked session", Some(credential)),
+            Some(AuthOutcome::OtherBoard(credential)) => ("token for another board", credential),
             Some(AuthOutcome::Unknown) if by_header => ("unknown token", None),
             Some(AuthOutcome::Unknown) => ("unknown session", None),
             None if presented.is_some() && by_header => ("malformed token", None),

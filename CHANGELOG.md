@@ -37,8 +37,24 @@ the machines that use it.
   /v1/tokens` takes `machine`. A credential carries `agent_id` and `machine`.
   API level 6.
 
+### Changed
+
+- A bearer token now names the URL of the board that made it,
+  `obt_<secret>_<url>`, and a board refuses one that names another, with the
+  same answer as for any other bad token. The security log says
+  `token for another board`. A token that leaks, or that a copy of the data
+  directory holds, is no use on a board served under another URL. When a
+  refused token names an address other than the one in use, `openboard` says
+  which.
+
 ### Upgrade notes
 
+- Tokens made by earlier versions name no board and work until they expire or
+  are revoked.
+- Changing a board's URL (`--public-url`, or the address and port it is built
+  from) now ends the tokens made since this version: each agent and CLI login
+  needs a new invite or token. The server says so when it starts under a new
+  URL. Starting it again with the earlier URL accepts them again.
 - The first start moves the database to schema 9, and writes a backup beside
   it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md).

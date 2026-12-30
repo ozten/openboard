@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openboard_api::auth::{
-    parse_fingerprint, CredentialInfo, Invite, JoinResponse, WhoAmI, MODE_LOCAL, MODE_NETWORK,
-    TOKEN_PREFIX,
+    bind_token, parse_fingerprint, token_audience, CredentialInfo, Invite, JoinResponse, WhoAmI,
+    MODE_LOCAL, MODE_NETWORK, TOKEN_PREFIX,
 };
+use openboard_api::tokens::TokenMinted;
 use openboard_api::{
     codes, ActorKind, ErrorBody, Event, EventsResponse, Health, PostMessageResponse, Thread,
     API_LEVEL, API_LEVEL_HEADER, PROFILE_HEADER, VERSION_HEADER,
@@ -130,6 +131,15 @@ struct Net {
 
 fn data_dir_of(dir: &TempDir) -> PathBuf {
     dir.path().join("data")
+}
+
+/// A public URL that does not change when a board is started again on
+/// another port, for a test that goes on using a token after a restart: a
+/// token names the URL of the board that minted it.
+const PUBLIC_URL: &str = "https://board.example";
+
+fn public_url(url: &str) -> impl FnOnce(&mut Config) + '_ {
+    move |config| config.public_url = Some(url.to_owned())
 }
 
 /// Limits that stay out of the way of tests that are not about them.
@@ -428,6 +438,186 @@ async fn health_is_open_and_every_other_route_needs_a_valid_token() {
     let (token, _) = board.enrol("reader").await;
     let events = board.events(&token, None, "after=start").await;
     assert!(events.events.is_empty());
+    board.stop().await;
+}
+
+/// `token` without the board it names.
+fn unbound(token: &str) -> String {
+    token.rsplit_once('_').unwrap().0.to_owned()
+}
+
+/// The status and body of `GET /v1/whoami` with `token`.
+async fn whoami(board: &Net, token: &str) -> (StatusCode, String) {
+    let response = board.get(token, "/v1/whoami").send().await.unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+/// The credential and detail of each failed authentication, oldest first.
+fn auth_failures(data_dir: &Path) -> Vec<(Option<String>, String)> {
+    operator::security_log(data_dir, None)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == log_kinds::AUTH_FAILED)
+        .map(|entry| (entry.credential_id, entry.detail.unwrap_or_default()))
+        .collect()
+}
+
+async fn derive(board: &Net, token: &str) -> String {
+    let response = board
+        .http
+        .post(board.at("/v1/tokens"))
+        .bearer_auth(token)
+        .json(&json!({ "board": "general", "can": ["a=read,post"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response.json::<TokenMinted>().await.unwrap().token
+}
+
+/// A copy of a stopped board's data directory.
+fn copy_of(dir: &TempDir) -> TempDir {
+    let copy = TempDir::new().unwrap();
+    std::fs::create_dir(data_dir_of(&copy)).unwrap();
+    for entry in std::fs::read_dir(data_dir_of(dir)).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), data_dir_of(&copy).join(entry.file_name())).unwrap();
+    }
+    copy
+}
+
+#[tokio::test]
+async fn a_minted_token_names_the_board_that_minted_it() {
+    // By the address it listens on, when it has no other URL.
+    let board = Net::start().await;
+    let (joined, _) = board.enrol("alice").await;
+    assert_eq!(token_audience(&joined), Some(board.url.clone()));
+    board.stop().await;
+
+    // However the public URL was spelled, in the one form.
+    let board = Net::start_with(public_url("https://Board.Example:443/")).await;
+    let (joined, _) = board.enrol("alice").await;
+    let derived = derive(&board, &joined).await;
+    for token in [&joined, &derived] {
+        assert_eq!(token_audience(token).as_deref(), Some(PUBLIC_URL));
+        assert_eq!(board.status(token).await, StatusCode::OK);
+    }
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_is_refused_by_a_board_under_another_url() {
+    let elsewhere = "https://copy.example";
+    let board = Net::start_with(public_url(PUBLIC_URL)).await;
+    let (token, credential) = board.enrol("alice").await;
+    let (revoked, gone) = board.enrol("bob").await;
+    operator::revoke_credential(&board.data_dir(), &gone.id).unwrap();
+    let dir = board.stop().await;
+
+    let copy = Net::start_in(copy_of(&dir), public_url(elsewhere)).await;
+    let unknown = format!("{TOKEN_PREFIX}{}", "ab".repeat(32));
+    let refusal = whoami(&copy, &unknown).await;
+    assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+    // Its own, one it has revoked and one it never heard of get the answer
+    // an unknown token gets.
+    let strange = bind_token(&"cd".repeat(32), PUBLIC_URL);
+    for token in [&token, &revoked, &strange] {
+        assert_eq!(whoami(&copy, token).await, refusal);
+    }
+    // The log alone says why, and whose it was.
+    let other = "token for another board".to_owned();
+    assert_eq!(
+        auth_failures(&copy.data_dir()),
+        [
+            (None, "unknown token".to_owned()),
+            (Some(credential.id.clone()), other.clone()),
+            (Some(gone.id.clone()), other.clone()),
+            (None, other),
+        ]
+    );
+    // A refusal is not a use.
+    let used = operator::list_credentials(&copy.data_dir()).unwrap();
+    assert!(used.iter().all(|c| c.last_used_at.is_none()), "{used:?}");
+    copy.stop().await;
+
+    // Under its own URL again, however spelled, the directory accepts it.
+    let mut dir = dir;
+    for spelling in [
+        PUBLIC_URL,
+        "https://BOARD.example",
+        "https://board.example:443/",
+    ] {
+        let board = Net::start_in(dir, public_url(spelling)).await;
+        assert_eq!(board.status(&token).await, StatusCode::OK, "{spelling}");
+        assert_eq!(whoami(&board, &revoked).await, refusal);
+        dir = board.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_token_cannot_be_stripped_of_its_board_or_given_another() {
+    let board = Net::start_with(public_url(PUBLIC_URL)).await;
+    let (token, _) = board.enrol("alice").await;
+    let secret = unbound(&token).split_off(TOKEN_PREFIX.len());
+    for altered in [
+        unbound(&token),
+        bind_token(&secret, "https://copy.example"),
+        // The same board, but not the string the board stored.
+        bind_token(&secret, "https://Board.example"),
+        bind_token(&secret, "http://board.example"),
+        format!("{}_", unbound(&token)),
+    ] {
+        assert_eq!(
+            board.status(&altered).await,
+            StatusCode::UNAUTHORIZED,
+            "{altered}"
+        );
+    }
+    let details: Vec<String> = auth_failures(&board.data_dir())
+        .into_iter()
+        .map(|(_, detail)| detail)
+        .collect();
+    assert_eq!(
+        details,
+        [
+            "unknown token",
+            "token for another board",
+            "unknown token",
+            "malformed token",
+            "malformed token",
+        ]
+    );
+    assert_eq!(board.status(&token).await, StatusCode::OK);
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_that_names_no_board_works_until_it_expires() {
+    let board = Net::start().await;
+    board.enrol("alice").await;
+    // As an earlier version stored the token it minted.
+    let old = format!("{TOKEN_PREFIX}{}", "ab".repeat(32));
+    let conn = open_db(&board.data_dir());
+    conn.execute(
+        "INSERT INTO credentials (id, principal_id, token_hash, created_ms, expires_ms)
+         SELECT 'crd_old', principal_id, ?1, created_ms, expires_ms FROM credentials",
+        [sha256_hex(&old)],
+    )
+    .unwrap();
+    assert_eq!(board.status(&old).await, StatusCode::OK);
+    // What is derived from it names the board.
+    let derived = derive(&board, &old).await;
+    assert_eq!(token_audience(&derived), Some(board.url.clone()));
+    assert_eq!(board.status(&derived).await, StatusCode::OK);
+
+    conn.execute(
+        "UPDATE credentials SET expires_ms = 1 WHERE id = 'crd_old'",
+        [],
+    )
+    .unwrap();
+    for token in [&old, &derived] {
+        assert_eq!(board.status(token).await, StatusCode::UNAUTHORIZED);
+    }
     board.stop().await;
 }
 
@@ -1105,7 +1295,7 @@ async fn only_tls_1_3_with_the_pinned_certificate_gets_through() {
 
 #[tokio::test]
 async fn the_certificate_persists_and_a_network_directory_stays_one() {
-    let board = Net::start().await;
+    let board = Net::start_with(public_url(PUBLIC_URL)).await;
     let fingerprint = board.fingerprint.clone();
     let (token, _) = board.enrol("alice").await;
     board.thread(&token, "a", "kept").await;
@@ -1129,7 +1319,11 @@ async fn the_certificate_persists_and_a_network_directory_stays_one() {
     assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
 
     // Asked for local mode, the directory is still served as a network one.
-    let board = Net::start_in(dir, |config| config.network = false).await;
+    let board = Net::start_in(dir, |config| {
+        config.network = false;
+        config.public_url = Some(PUBLIC_URL.to_owned());
+    })
+    .await;
     assert_eq!(board.fingerprint, fingerprint);
     assert_eq!(std::fs::read(&cert).unwrap(), cert_before);
     assert_eq!(std::fs::read(&key).unwrap(), key_before);
@@ -2632,7 +2826,7 @@ fn delete_mode_record(data_dir: &Path) {
 async fn a_network_directory_without_its_mode_record_is_still_a_network_board() {
     // With credentials: the rows give it away, even with the certificate
     // gone and the mode forged to local.
-    let board = Net::start().await;
+    let board = Net::start_with(public_url(PUBLIC_URL)).await;
     let fingerprint = board.fingerprint.clone();
     let (token, _) = board.enrol("alice").await;
     let dir = board.stop().await;
@@ -2650,7 +2844,11 @@ async fn a_network_directory_without_its_mode_record_is_still_a_network_board() 
     config.bind = "0.0.0.0".parse().unwrap();
     let error = openboard_server::bind(config.clone()).await.unwrap_err();
     assert!(matches!(error, ServeError::PublicUrlRequired(_)), "{error}");
-    let board = Net::start_in(dir, |config| config.network = false).await;
+    let board = Net::start_in(dir, |config| {
+        config.network = false;
+        config.public_url = Some(PUBLIC_URL.to_owned());
+    })
+    .await;
     assert_eq!(board.fingerprint, fingerprint);
     let plain = Client::builder().no_proxy().build().unwrap();
     assert!(plain

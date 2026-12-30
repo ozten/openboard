@@ -16,14 +16,19 @@
 //! what is hashed: a token cannot be presented as a session cookie or the
 //! other way round, and neither kind of code can be spent at the other's
 //! endpoint.
+//!
+//! A bearer token also names the board that minted it (see
+//! [`openboard_api::auth`]), which [`authenticate`] holds against the URL
+//! the board is served under now.
 
 use std::net::IpAddr;
 
-use openboard_api::auth::{CredentialInfo, TOKEN_PREFIX};
+use openboard_api::auth::{bind_token, token_audience, CredentialInfo, TOKEN_PREFIX};
 use openboard_api::web::WEB_CODE_PREFIX;
 use openboard_api::ActorKind;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::authz::Principal;
 use crate::chain::hex;
@@ -32,7 +37,8 @@ use crate::time::{now_rfc3339, rfc3339_from_ms};
 
 /// Random bytes in a token and in an enrolment code.
 const SECRET_BYTES: usize = 32;
-/// The longest token the server will hash. Anything longer is malformed.
+/// The longest secret, in hex, of a token that names no board, or of a
+/// session. Anything longer is malformed.
 const MAX_TOKEN_HEX: usize = 128;
 
 /// Prefix of a session cookie's value, so secret scanners can recognise
@@ -120,10 +126,55 @@ fn secret_lookup_hash(presented: &str, prefix: &str) -> Option<String> {
     well_formed.then(|| sha256_hex(presented))
 }
 
-/// The digest to look a presented token up by, or `None` when the text
-/// cannot be a token, in which case nothing is looked up.
-pub(crate) fn token_lookup_hash(presented: &str) -> Option<String> {
-    secret_lookup_hash(presented, TOKEN_PREFIX)
+/// The form two spellings of one board URL share: its origin, with the host
+/// in lowercase ASCII and without the default port. `None` for anything that
+/// is not an `https://` URL.
+pub(crate) fn canonical_url(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    (url.scheme() == "https").then(|| url.origin().ascii_serialization())
+}
+
+/// What a presented secret is looked up by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lookup {
+    /// The digest of the whole presented text.
+    pub hash: String,
+    /// The board a token names, as [`canonical_url`] writes it. `None` for a
+    /// session and for a token that names no board.
+    pub audience: Option<String>,
+}
+
+/// What to look a presented token up by, or `None` when the text cannot be a
+/// token, in which case nothing is looked up.
+pub(crate) fn token_lookup_hash(presented: &str) -> Option<Lookup> {
+    let Some((secret, _)) = presented.strip_prefix(TOKEN_PREFIX)?.split_once('_') else {
+        return secret_lookup_hash(presented, TOKEN_PREFIX).map(|hash| Lookup {
+            hash,
+            audience: None,
+        });
+    };
+    if secret.len() != SECRET_BYTES * 2 || !is_lower_hex(secret) {
+        return None;
+    }
+    let audience = canonical_url(&token_audience(presented)?)?;
+    Some(Lookup {
+        hash: sha256_hex(presented),
+        audience: Some(audience),
+    })
+}
+
+/// A new bearer token, naming this board. There is no token without the
+/// board's URL.
+fn new_token(conn: &Connection) -> Result<String, String> {
+    let recorded = meta_get(conn, META_URL)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the board has no recorded URL to name in a token".to_owned())?;
+    let secret = random_hex(SECRET_BYTES)?;
+    canonical_url(&recorded)
+        .map(|url| bind_token(&secret, &url))
+        // Never one that this board would then refuse as malformed.
+        .filter(|token| token_lookup_hash(token).is_some())
+        .ok_or_else(|| format!("the board's URL, {recorded}, cannot be named in a token"))
 }
 
 /// The digest to look a presented session cookie value up by, or `None`
@@ -537,24 +588,35 @@ pub(crate) enum AuthOutcome {
     Unknown,
     Expired(Credential),
     Revoked(Credential),
+    /// The token names a board that is not this one. With its credential
+    /// when this board's database has it.
+    OtherBoard(Option<Credential>),
 }
 
-/// Resolves a token digest to its credential and principal. A valid
+/// Resolves a token or session to its credential and principal. A valid
 /// credential's last-used time is refreshed when it is at least
 /// `last_used_interval_ms` old, so that reads do not all become writes.
 pub(crate) fn authenticate(
     conn: &Connection,
-    token_hash: &str,
+    lookup: &Lookup,
     now_ms: i64,
     last_used_interval_ms: i64,
 ) -> rusqlite::Result<AuthOutcome> {
     let found = conn
         .query_row(
             &format!("SELECT {CREDENTIAL_COLUMNS} FROM {CREDENTIAL_FROM} WHERE c.token_hash = ?1"),
-            [token_hash],
+            [&lookup.hash],
             credential_from_row,
         )
         .optional()?;
+    // Before anything else about the credential. A board with no recorded
+    // URL is not the one any token names.
+    if let Some(audience) = &lookup.audience {
+        let own = meta_get(conn, META_URL)?.and_then(|url| canonical_url(&url));
+        if own.as_ref() != Some(audience) {
+            return Ok(AuthOutcome::OtherBoard(found));
+        }
+    }
     let Some(credential) = found else {
         return Ok(AuthOutcome::Unknown);
     };
@@ -836,7 +898,7 @@ pub(crate) fn derive(
     };
     // Always a bearer token, even from a person's browser session: it is
     // for handing to an agent.
-    let token = format!("{TOKEN_PREFIX}{}", random_hex(SECRET_BYTES)?);
+    let token = new_token(conn)?;
     let profile = derivation.profile.or(parent.profile.as_deref());
     // What an agent mints is a token of the same agent.
     let agent_id = match profile {
@@ -1209,7 +1271,10 @@ pub(crate) fn issue_credential(
     token_ttl_ms: i64,
 ) -> Result<(String, Credential), String> {
     let sql = |error: rusqlite::Error| error.to_string();
-    let token = format!("{}{}", kind.secret_prefix(), random_hex(SECRET_BYTES)?);
+    let token = match kind.secret_prefix() {
+        TOKEN_PREFIX => new_token(conn)?,
+        prefix => format!("{prefix}{}", random_hex(SECRET_BYTES)?),
+    };
     let credential_id = format!("crd_{}", random_hex(8)?);
     conn.execute(
         "INSERT INTO credentials (id, principal_id, token_hash, created_ms, expires_ms)
@@ -1326,8 +1391,28 @@ mod tests {
 
     #[test]
     fn only_well_formed_tokens_are_looked_up() {
-        let good = format!("{TOKEN_PREFIX}{}", "0a".repeat(32));
-        assert_eq!(token_lookup_hash(&good), Some(sha256_hex(&good)));
+        let hex = "0a".repeat(32);
+        let good = format!("{TOKEN_PREFIX}{hex}");
+        let lookup = |token: &str, audience: Option<&str>| {
+            assert_eq!(
+                token_lookup_hash(token),
+                Some(Lookup {
+                    hash: sha256_hex(token),
+                    audience: audience.map(str::to_owned),
+                }),
+                "{token}"
+            );
+        };
+        lookup(&good, None);
+        lookup(&format!("{TOKEN_PREFIX}{}", "0a".repeat(64)), None);
+        let bound = bind_token(&hex, "https://board.example");
+        lookup(&bound, Some("https://board.example"));
+        // Another spelling is the same board, and a different token.
+        lookup(
+            &bind_token(&hex, "https://Board.Example:443/"),
+            Some("https://board.example"),
+        );
+        let named = |secret: &str| bind_token(secret, "https://board.example");
         for bad in [
             String::new(),
             "obt_".to_owned(),
@@ -1337,6 +1422,18 @@ mod tests {
             format!("{TOKEN_PREFIX}{}", "zz".repeat(32)),
             format!("{TOKEN_PREFIX}{}", "0a".repeat(65)),
             format!(" {good}"),
+            format!("{bound} "),
+            format!("{good}_"),
+            format!("{good}_!!!"),
+            bind_token(&hex, "http://board.example"),
+            bind_token(&hex, "https://"),
+            bind_token(&hex, "https://board.example\r\n"),
+            named(&"0a".repeat(31)),
+            named(&"0a".repeat(33)),
+            named(&"0A".repeat(32)),
+            named(&"zz".repeat(32)),
+            named(""),
+            bound.replace(TOKEN_PREFIX, SESSION_PREFIX),
         ] {
             assert_eq!(token_lookup_hash(&bad), None, "{bad}");
         }
@@ -1349,7 +1446,17 @@ mod tests {
         assert!(session_lookup_hash(&session).is_some());
         assert_eq!(session_lookup_hash(&token), None);
         assert_eq!(token_lookup_hash(&session), None);
-        assert_ne!(session_lookup_hash(&session), token_lookup_hash(&token));
+        assert_ne!(
+            session_lookup_hash(&session),
+            token_lookup_hash(&token).map(|lookup| lookup.hash)
+        );
+        // A session names no board.
+        let named = bind_token(&"0a".repeat(32), "https://board.example");
+        assert_eq!(session_lookup_hash(&named), None);
+        assert_eq!(
+            session_lookup_hash(&named.replace(TOKEN_PREFIX, SESSION_PREFIX)),
+            None
+        );
 
         let agent = "0a".repeat(32);
         let web = format!("{WEB_CODE_PREFIX}{agent}");
@@ -1358,6 +1465,28 @@ mod tests {
         assert!(!code_is_well_formed(&web, InviteKind::Agent));
         assert!(!code_is_well_formed(&agent, InviteKind::Person));
         assert!(!code_is_well_formed(WEB_CODE_PREFIX, InviteKind::Person));
+    }
+
+    #[test]
+    fn spellings_of_one_board_url_are_one() {
+        for url in [
+            "https://board.example",
+            "https://Board.Example",
+            "HTTPS://board.example:443",
+            "https://board.example/",
+        ] {
+            assert_eq!(
+                canonical_url(url).as_deref(),
+                Some("https://board.example"),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            canonical_url("https://[2001:DB8:0::1]:7878").as_deref(),
+            Some("https://[2001:db8::1]:7878")
+        );
+        assert_eq!(canonical_url("http://board.example"), None);
+        assert_eq!(canonical_url("https://board.example:99999"), None);
     }
 
     #[test]
