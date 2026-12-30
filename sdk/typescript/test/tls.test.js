@@ -226,11 +226,17 @@ describe("certificate checks", { skip }, () => {
     try {
       const host = new URL(server.url).host;
       const fingerprint = fingerprintOf(pem.selfsigned.cert);
-      for (const url of [` https://${host}`, `https:/${host}`, `https:${host}`, `https:\\\\${host}`, "https://"]) {
+      for (const url of [`https:/${host}`, `https:${host}`, `https:\\\\${host}`, "https://"]) {
         await assert.rejects(async () => board({ url, token: TOKEN, fingerprint }).me(), { code: "usage" }, url);
       }
       await settle();
       assert.equal(server.seen.connections, 0);
+      // Surrounding space is trimmed, and the pin still applies.
+      await assert.rejects(board({ url: ` https://${host}`, token: TOKEN, fingerprint }).me(), {
+        code: "certificate_mismatch",
+      });
+      await settle();
+      assert.equal(server.seen.bytes, "");
     } finally {
       server.close();
     }

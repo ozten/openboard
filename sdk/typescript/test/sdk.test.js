@@ -4,7 +4,10 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,7 +15,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { BoardError, Tasks, board, createTasksInChunks, seconds } from "../src/index.js";
-import { parseFingerprint } from "../src/transport.js";
+import { boardFetch, parseFingerprint } from "../src/transport.js";
 
 const BIN =
   process.env.OPENBOARD_BIN ?? fileURLToPath(new URL("../../../target/debug/openboard", import.meta.url));
@@ -41,6 +44,163 @@ after(() => {
 });
 
 const as = (profile) => board({ url, profile, token: undefined, fingerprint: undefined });
+
+test("an http:// url is accepted only for this machine", async () => {
+  const fetch = async () => assert.fail("nothing is sent");
+  for (const url of [
+    "http://localhost:7878",
+    "HTTP://LocalHost",
+    "http://127.0.0.1:7878",
+    "http://127.0.0.2",
+    "http://127.255.255.254:1",
+    "http://[::1]:7878",
+    "http://[0:0:0:0:0:0:0:1]",
+    " http://localhost:7878/ ",
+    "https://board.example",
+  ]) {
+    assert.doesNotThrow(() => board({ url, fingerprint: undefined }), url);
+    assert.doesNotThrow(() => board({ url, fetch }), url);
+  }
+  for (const url of [
+    "http://192.168.1.20:7878",
+    "http://10.0.0.1",
+    "http://128.0.0.1",
+    "http://0.0.0.0:7878",
+    "http://[::]:7878",
+    "http://[::ffff:127.0.0.1]:7878",
+    "http://[fe80::1]",
+    "http://board.example",
+    "http://localhost.",
+    "http://x.localhost",
+    "http://localhost.evil.example",
+    "http://127.0.0.1.evil.example",
+    "http://127.0.0.1@evil.example",
+    "http://localhost:7878@evil.example",
+    "http://user:secret@evil.example",
+    "http://evil.example\\@127.0.0.1",
+    "http://[",
+    "http://127.0.0.1:99999",
+    "https://[",
+  ]) {
+    for (const options of [{ url }, { url, fetch }]) {
+      assert.throws(
+        () => board(options),
+        (error) => error instanceof BoardError && error.code === "usage" && !error.message.includes("secret"),
+        url,
+      );
+    }
+  }
+});
+
+test("a redirect is not followed", async () => {
+  const seen = [];
+  const elsewhere = createServer((request, response) => {
+    seen.push(request.url);
+    response.end("{}");
+  });
+  const local = createServer((request, response) => {
+    response.writeHead(307, { location: `http://127.0.0.1:${elsewhere.address().port}${request.url}` }).end();
+  });
+  try {
+    for (const server of [elsewhere, local]) {
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    }
+    const handle = board({ url: `http://127.0.0.1:${local.address().port}`, token: undefined, fingerprint: undefined });
+    await assert.rejects(handle.post("notes", "hi"), { code: "bad_response", status: 307 });
+    assert.deepEqual(seen, []);
+  } finally {
+    local.close();
+    elsewhere.close();
+  }
+});
+
+test("a url given with spaces around it works", async () => {
+  const handle = board({ url: `  ${url}/  `, token: undefined, fingerprint: undefined });
+  assert.equal((await handle.me()).actor.handle, "local");
+});
+
+test("a local board is reached directly, whatever proxy the environment names", async () => {
+  let connections = 0;
+  const proxy = createTcpServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  try {
+    await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const at = `http://127.0.0.1:${proxy.address().port}`;
+    const script = `
+      import { board } from ${JSON.stringify(new URL("../src/index.js", import.meta.url).href)};
+      for (const url of process.argv.slice(1)) {
+        await board({ url }).post("proxy", "hello");
+      }
+      process.exit(0);
+    `;
+    const urls = [url, url.replace("127.0.0.1", "localhost")];
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script, ...urls], {
+      env: { PATH: process.env.PATH, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: at, http_proxy: at },
+      stdio: ["ignore", "ignore", "inherit"],
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    const code = await new Promise((resolve) => child.once("exit", resolve));
+    assert.equal(connections, 0);
+    assert.equal(code, 0);
+  } finally {
+    proxy.close();
+  }
+});
+
+async function listening(server) {
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return server.address().port;
+}
+
+test("an upgrade answer rejects", { timeout: 5000 }, async () => {
+  const server = createTcpServer((socket) => {
+    socket.once("data", () => socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n"));
+  });
+  try {
+    const port = await listening(server);
+    await assert.rejects(boardFetch()(`http://127.0.0.1:${port}/`), /closed without an answer/);
+  } finally {
+    server.close();
+  }
+});
+
+test("a failed request leaves no listener on the signal", async () => {
+  const server = createTcpServer();
+  const port = await listening(server);
+  await new Promise((resolve) => server.close(resolve));
+  const { signal } = new AbortController();
+  for (let i = 0; i < 12; i += 1) {
+    await assert.rejects(boardFetch()(`http://127.0.0.1:${port}/`, { signal }), { code: "ECONNREFUSED" });
+  }
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
+test("an abort during the TLS handshake closes the connection", async () => {
+  const abort = new AbortController();
+  let accepted;
+  let ended;
+  const closed = new Promise((resolve) => (ended = resolve));
+  const server = createTcpServer((socket) => {
+    accepted = socket;
+    socket.once("data", () => abort.abort());
+    socket.on("error", () => {});
+    socket.on("close", () => ended("closed"));
+  });
+  let timer;
+  try {
+    const port = await listening(server);
+    await assert.rejects(boardFetch()(`https://127.0.0.1:${port}/`, { signal: abort.signal }), { name: "AbortError" });
+    const late = new Promise((resolve) => (timer = setTimeout(resolve, 2000, "open")));
+    assert.equal(await Promise.race([closed, late]), "closed");
+  } finally {
+    clearTimeout(timer);
+    accepted?.destroy();
+    server.close();
+  }
+});
 
 test("posts, replies, labels and reads", async () => {
   const lead = as("lead");

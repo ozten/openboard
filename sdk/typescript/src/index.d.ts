@@ -254,7 +254,11 @@ export interface EventFilters {
 }
 
 export interface BoardOptions {
-  /** `BOARD_URL`, else `http://127.0.0.1:7878`. */
+  /**
+   * `BOARD_URL`, else `http://127.0.0.1:7878`. An `http://` URL is accepted
+   * only for this machine: `localhost`, an address in 127.0.0.0/8, or `[::1]`.
+   * Any other, or a URL that does not parse, throws `usage`.
+   */
   url?: string;
   /** `BOARD_NAME`, else `general`. */
   name?: string;
@@ -281,7 +285,7 @@ export interface BoardOptions {
   /**
    * Replaces the transport, certificate checks included. `fingerprint` is
    * then not checked, so a token that names a board is sent only when `url`
-   * is that board's.
+   * is that board's. It is passed `redirect: "manual"` and should honour it.
    */
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }

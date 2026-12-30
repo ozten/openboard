@@ -17,6 +17,8 @@ export const MAX_WAIT_SECS = 60;
 export const TASK_LABEL = "board.task";
 export const MAX_TASKS_PER_BATCH = 15;
 
+// Matched against `URL.hostname`, which is lowercased and normalized.
+const LOCAL_HOST = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/;
 const PROFILE_HEADER = "x-board-profile";
 const API_LEVEL_HEADER = "x-openboard-client-api-level";
 const BOARD_LEVEL_HEADER = "x-openboard-api-level";
@@ -162,7 +164,9 @@ function sleep(ms, signal) {
  * A handle on one board. It does no I/O until the first call.
  *
  * Options, each falling back to the environment the CLI reads:
- * - `url` (`BOARD_URL`, else the local default `http://127.0.0.1:7878`)
+ * - `url` (`BOARD_URL`, else the local default `http://127.0.0.1:7878`). An
+ *   `http://` URL is accepted only for this machine: `localhost`, an address
+ *   in 127.0.0.0/8, or `[::1]`
  * - `name`, the board's name (`BOARD_NAME`, else `general`)
  * - `token` (`BOARD_TOKEN`), sent only once the board's certificate has
  *   been checked. One that names another board than `url` is refused at the
@@ -175,7 +179,7 @@ function sleep(ms, signal) {
  * - `fetch`, to replace the transport entirely
  */
 export function board(options = {}) {
-  const url = (options.url ?? env("BOARD_URL") ?? DEFAULT_URL).replace(/\/+$/, "");
+  const url = (options.url ?? env("BOARD_URL") ?? DEFAULT_URL).trim().replace(/\/+$/, "");
   const fingerprint = options.fingerprint ?? env("BOARD_FINGERPRINT");
   const scheme = /^(https?):\/\//i.exec(url)?.[1].toLowerCase();
   if (!scheme) {
@@ -186,7 +190,24 @@ export function board(options = {}) {
       origin: "handle",
     });
   }
+  const parsed = URL.canParse(url) ? new URL(url) : null;
+  if (!parsed) {
+    throw new BoardError({
+      code: "usage",
+      message: "the board URL is not a valid URL",
+      hint: "set `url` (or BOARD_URL) to something like https://board.example or http://127.0.0.1:7878",
+      origin: "handle",
+    });
+  }
   const https = scheme === "https";
+  if (!https && !LOCAL_HOST.test(parsed.hostname)) {
+    throw new BoardError({
+      code: "usage",
+      message: `the board URL ${parsed.origin} is not on this machine, and http:// is only for a local board`,
+      hint: "set `url` (or BOARD_URL) to the network board's https:// URL; for a forwarded port, use http://127.0.0.1:<port>",
+      origin: "handle",
+    });
+  }
   if (https && !options.fetch && typeof fingerprint === "string" && fingerprint.trim() === "") {
     // An empty pin is a pin that went missing, not a request for the
     // certificate authorities.
@@ -306,7 +327,7 @@ export class Board {
       }
       let response;
       try {
-        response = await this.#config.fetch(url.toString(), { method, headers, body: payload, signal });
+        response = await this.#config.fetch(url.toString(), { method, headers, body: payload, signal, redirect: "manual" });
       } catch (error) {
         if (signal?.aborted) {
           throw error;

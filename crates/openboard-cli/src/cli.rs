@@ -69,14 +69,16 @@ Which board and which identity a command uses, first match wins:
      that lists them.
   3. No URL and no stored login: the local board at http://127.0.0.1:7878.
   An http:// URL always means a local board: no login is used and no token
-  is ever sent to it. An https:// board proves itself in one of two ways,
-  fixed by its invite. A board with a self-signed certificate is pinned: its
-  certificate must match the fingerprint exactly. A board with no fingerprint
-  must present a certificate for its host name that this machine's
-  certificate authorities vouch for, as a browser requires. Neither check can
-  be skipped, and neither is ever tried in place of the other. The token is
-  read from BOARD_TOKEN, from the file that keeps what a renewable one was
-  renewed to, or from the login file, and from nowhere else.
+  is ever sent to it. It is accepted only for this machine: localhost, an
+  address in 127.0.0.0/8, or [::1]. An https:// board proves itself in one of
+  two ways, fixed by its invite. A board with a self-signed certificate is
+  pinned: its certificate must match the fingerprint exactly. A board with no
+  fingerprint must present a certificate for its host name that this
+  machine's certificate authorities vouch for, as a browser requires.
+  Neither check can be skipped, and neither is ever tried in place of the
+  other. The token is read from BOARD_TOKEN, from the file that keeps what a
+  renewable one was renewed to, or from the login file, and from nowhere
+  else.
 
 Output:
   Human-readable text by default. With --json every command writes exactly one

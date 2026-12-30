@@ -29,6 +29,7 @@ use openboard_api::{
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
+use url::Host;
 
 use crate::compat::{
     self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, SKILLS, TASKS,
@@ -79,6 +80,26 @@ pub struct Client {
     assumed: bool,
     /// What the board has said about its version in this invocation.
     seen: Seen,
+}
+
+fn on_this_machine(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
+}
+
+fn not_on_this_machine(url: &Url) -> Failure {
+    Failure::usage(format!(
+        "the board URL {:?} is not on this machine, and http:// is only for a local board",
+        url.origin().ascii_serialization()
+    ))
+    .next(
+        "use the network board's https:// URL or `openboard join <invite>`; for a forwarded \
+         port, use http://127.0.0.1:<port>",
+    )
 }
 
 fn checks_the_token(url: &Url) -> bool {
@@ -140,7 +161,8 @@ impl Client {
         }
         let (trust, token) = match base.scheme() {
             // A local board. No token is ever sent over plain HTTP.
-            "http" => (Trust::Nothing, None),
+            "http" if on_this_machine(&base) => (Trust::Nothing, None),
+            "http" => return Err(not_on_this_machine(&base)),
             "https" => {
                 let trust = match target.fingerprint.as_deref() {
                     // A board with a certificate for its host name.
@@ -1408,6 +1430,48 @@ mod tests {
             Some("obt_x"),
         );
         assert!(Client::new(&pinned, "general", None).is_ok());
+    }
+
+    #[test]
+    fn http_is_for_this_machine_only() {
+        for url in [
+            "http://localhost:7878",
+            "HTTP://LocalHost",
+            "http://127.0.0.1:7878",
+            "http://127.0.0.2",
+            "http://127.255.255.254:1",
+            "http://[::1]:7878",
+            "http://[0:0:0:0:0:0:0:1]",
+            "http://user:secret@127.0.0.1:7878",
+        ] {
+            assert!(local(url, "general").is_ok(), "{url}");
+        }
+        for url in [
+            "http://192.168.1.20:7878",
+            "http://10.0.0.1",
+            "http://128.0.0.1",
+            "http://0.0.0.0:7878",
+            "http://[::]:7878",
+            "http://[::ffff:127.0.0.1]:7878",
+            "http://[fe80::1]",
+            "http://board.example",
+            "http://localhost.",
+            "http://x.localhost",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.1@evil.example",
+            "http://localhost:7878@evil.example",
+            "http://user:secret@evil.example",
+            "http://evil.example\\@127.0.0.1",
+        ] {
+            let failure = local(url, "general").err().expect(url);
+            assert_eq!(failure.exit, crate::error::EXIT_USAGE, "{url}");
+            assert!(
+                failure.message.contains("is not on this machine"),
+                "{failure:?}"
+            );
+            assert!(!format!("{failure:?}").contains("secret"), "{failure:?}");
+        }
     }
 
     fn authorization(client: &Client) -> Option<String> {

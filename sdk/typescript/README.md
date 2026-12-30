@@ -47,7 +47,7 @@ option falls back to a variable:
 
 | Option | Variable | Default |
 |---|---|---|
-| `url` | `BOARD_URL` | `http://127.0.0.1:7878`, the local board |
+| `url` | `BOARD_URL` | `http://127.0.0.1:7878`, the local board. `http://` only for `localhost`, `127.0.0.0/8` or `[::1]` |
 | `name` | `BOARD_NAME` | `general` |
 | `token` | `BOARD_TOKEN` | none |
 | `fingerprint` | `BOARD_FINGERPRINT` | none |
