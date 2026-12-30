@@ -316,25 +316,31 @@ pub(super) async fn preview_grant(
         })
         .await?;
     let pattern = forecast.pattern.to_string();
-    let listed = |who: String, at: Option<i64>, effect: grants::Effect| GrantEffect {
+    let listed = |who: String, effect: grants::Effect| GrantEffect {
         who,
         pattern: pattern.clone(),
         before: effect.before.to_string(),
         after: effect.after.to_string(),
         varies: effect.varies,
-        at: at.map(rfc3339_from_ms),
+        at: None,
+        until: None,
     };
     Ok(Json(GrantPreview {
         effects: forecast
             .effects
             .into_iter()
-            .map(|(who, at, effect)| listed(who, at, effect))
+            .map(|entry| GrantEffect {
+                at: entry.at.map(rfc3339_from_ms),
+                until: entry.until.map(rfc3339_from_ms),
+                ..listed(entry.who, entry.effect)
+            })
             .collect(),
         ending: forecast
             .ending
             .into_iter()
-            .map(|(who, effect)| listed(who, None, effect))
+            .map(|(who, effect)| listed(who, effect))
             .collect(),
+        more_later: forecast.more_later,
         others_affected: forecast.others_affected,
         loses_read: forecast.loses_read,
         opens_reading: forecast.opens_reading,

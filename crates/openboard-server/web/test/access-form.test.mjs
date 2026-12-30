@@ -9,6 +9,7 @@ import {
   endingEffectText,
   endingText,
   granteeOf,
+  moreText,
   patternFor,
   verbsFor,
   warningTexts,
@@ -127,4 +128,8 @@ test("a difference that starts later says from when", () => {
     effectText({ ...effect, after: "none" }, "6 Jan"),
     "On the whole board, ada can now: nothing. No difference for ada there until 6 Jan.",
   );
+});
+
+test("more later moments than are listed are mentioned", () => {
+  assert.equal(moreText("ada"), "More changes follow for ada after that.");
 });

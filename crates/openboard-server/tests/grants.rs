@@ -722,7 +722,15 @@ async fn a_difference_that_starts_later_is_listed_with_its_moment() {
     let lasting = grant_for(&board, "docs/", "dana", "post", 7200);
     let sooner = json!({ "change": { "id": lasting, "expires_in_secs": 60 } });
     let told = previewed(&board, &admin, sooner).await;
-    assert_eq!(effects(&told), ["dana docs/ post > post"]);
+    // Without the change dana would have kept post after the read grant ends.
+    assert_eq!(
+        effects(&told),
+        [
+            "dana docs/ post > post",
+            "later dana docs/ post > none",
+            "later dana docs/ none > none"
+        ]
+    );
     assert_eq!(entries(&told.ending), ["dana docs/ post > read"]);
 }
 
@@ -1729,4 +1737,69 @@ async fn a_later_moment_that_differs_from_now_is_listed() {
         effects(&told),
         ["w ops/ read > none", "later w ops/ read > read,post,delete"]
     );
+}
+
+#[tokio::test]
+async fn a_difference_after_the_grant_ends_is_still_listed() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("w").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "agents", "read,post,delete");
+    grant_for(&board, "ops/", "agents", "none", 7 * 86400);
+    let own = board.grant("ops/", "w", "read");
+
+    let sooner = json!({ "change": { "id": own, "expires_in_secs": 86400 } });
+    let told = previewed(&board, &admin, sooner).await;
+    assert_eq!(
+        effects(&told),
+        ["w ops/ read > read", "later w ops/ read > read,post,delete"]
+    );
+    assert_eq!(entries(&told.ending), ["w ops/ read > none"]);
+    // The first difference is at the grant's end, before the later entry.
+    assert!(told.effects[0].until < told.effects[1].at);
+    assert!(told.effects[0].until.is_some());
+}
+
+#[tokio::test]
+async fn a_difference_that_returns_after_stopping_is_listed() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("w").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "agents", "read,post,delete");
+    grant_for(&board, "eng/", "agents", "read", 7200);
+    grant_for(&board, "eng/deep/", "agents", "none", 3600);
+    let own = board.grant("eng/deep/", "w", "read");
+
+    let told = previewed(&board, &admin, json!({ "remove": { "id": own } })).await;
+    assert_eq!(
+        effects(&told),
+        [
+            "w eng/deep/ read > none",
+            "later w eng/deep/ read > read",
+            "later w eng/deep/ read > read,post,delete"
+        ]
+    );
+    assert!(told.more_later.is_empty());
+}
+
+#[tokio::test]
+async fn a_preview_lists_at_most_five_later_moments_for_each() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("w").await;
+    board.grant("*", "admin", "all");
+    for (n, verbs) in ["post", "react", "label", "create", "delete", "task"]
+        .into_iter()
+        .enumerate()
+    {
+        grant_for(&board, "ops/", "agents", verbs, 3600 * (n as u64 + 1));
+    }
+    let own = board.grant("ops/", "w", "read");
+
+    let told = previewed(&board, &admin, json!({ "remove": { "id": own } })).await;
+    let later = told.effects.iter().filter(|e| e.at.is_some());
+    assert_eq!(later.count(), 5);
+    assert_eq!(told.more_later, ["w"]);
 }

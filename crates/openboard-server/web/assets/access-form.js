@@ -136,6 +136,10 @@ export function datedEffectText(effect, date) {
   return differs(effect) ? `${can}. Without this change: ${canText(before)}.` : `${can}, with or without this change.`;
 }
 
+export function moreText(who) {
+  return `More changes follow for ${who} after that.`;
+}
+
 export function endingText({ change: altered }) {
   if (!altered) {
     return null;

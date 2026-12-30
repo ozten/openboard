@@ -142,10 +142,14 @@ pub struct GrantEffect {
     #[serde(default)]
     pub varies: bool,
     /// Set on a later entry: the moment (RFC 3339) from which `before`, the
-    /// access without the change, and `after`, the access with it, are not
-    /// the two there are now.
+    /// access without the change, and `after`, the access with it, are no
+    /// longer what they were just before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Set on an entry about now whose `before` and `after` are the same: the
+    /// first moment (RFC 3339) they will differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 /// What a change of grants would do.
@@ -154,10 +158,14 @@ pub struct GrantPreview {
     /// At the grant's pattern, the access of each one the grant is for,
     /// then, where it differs, of the caller and of each other principal with
     /// a grant at, above or inside that pattern whose grants of that kind the
-    /// caller all manages, at most 50 of them. An entry
-    /// with `at` gives the first later moment at which the two are not those
-    /// of now, unless `ending` says it.
+    /// caller all manages, at most 50 of them. After each
+    /// one's entry about now come, in order, at most 5 entries with `at`: the
+    /// later moments at which the two change while they differ, start to or
+    /// stop, leaving out what `ending` says.
     pub effects: Vec<GrantEffect>,
+    /// The `who` of those with more such moments than `effects` lists.
+    #[serde(default)]
+    pub more_later: Vec<String>,
     /// What changes when the added or changed grant ends, listed the same
     /// way, from just before that moment to it. Empty without an end.
     #[serde(default)]

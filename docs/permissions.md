@@ -551,9 +551,11 @@ own access where that differs, because a grant to a group at a narrower place
 replaces its members' own wider grants. It names each other principal with a
 grant at, above or inside the pattern whose access differs, when you manage
 the patterns of all of that principal's own such grants, up to 50. It says
-when others are affected too. Where, at a later moment, what one of them can do
-with or without the change is not what it is now, it says from when and gives
-both. A grant with an end also shows what happens when it ends.
+when others are affected too. Where the change makes no difference yet and will
+later, it says until when. It then lists each later moment at which what one of
+them can do with or without the change turns, while the two differ, start to or
+stop, giving both; past five for one of them it says that more follow. A grant
+with an end also shows what happens when it ends.
 
 The page asks a second time when, now or once a grant ends, the change would
 end your own right to manage there, leave nobody managing the whole board,

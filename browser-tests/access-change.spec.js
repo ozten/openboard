@@ -498,6 +498,7 @@ test("a difference that starts later is shown with its date", async ({ page, pag
     new RegExp(`From .+: in build and everything under it, ${GRACE} can: read\\. Without this change: nothing\\.`),
   );
   await expect(form(page)).not.toContainText("This changes nothing");
+  await expect(form(page).getByText("No difference for")).toHaveCount(1);
   await save(page).scrollIntoViewIfNeeded();
   await shot(page, "change-access-later");
 });
@@ -531,4 +532,20 @@ test("a removal that fails after the list changed reads its effect again", async
   await expect(removal(page)).toContainText("After this change: post.");
   await expect(removal(page).getByRole("alert")).toContainText("Not now.");
   await expect(removal(page).getByRole("button", { name: "Remove", exact: true })).toBeEnabled();
+});
+
+test("five later moments are shown, and that more follow", async ({ page, pageErrors, networkBoard }) => {
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  for (const [days, verbs] of ["post", "react", "label", "create", "delete", "task"].entries()) {
+    await networkBoard.grant("*", GRACE, `read,${verbs}`, ["--expires", `${days + 1}d`]);
+  }
+
+  await give(page, GRACE, "build", "Read only");
+
+  const lines = form(page).locator("p").filter({ hasText: /^From / });
+  await expect(lines).toHaveCount(5);
+  await expect(form(page)).toContainText(`More changes follow for ${GRACE} after that.`);
+  await save(page).scrollIntoViewIfNeeded();
+  await shot(page, "change-access-turns");
 });

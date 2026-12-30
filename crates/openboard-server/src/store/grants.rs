@@ -482,14 +482,28 @@ pub(crate) struct GrantOutcome {
     pub seq: Option<i64>,
 }
 
+/// One principal's access now, or from a later moment.
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub who: String,
+    /// `None` for now.
+    pub at: Option<i64>,
+    /// When the change makes no difference now, the first moment it does.
+    pub until: Option<i64>,
+    pub effect: crate::grants::Effect,
+}
+
+/// The most later moments a preview lists for one principal.
+const MAX_LATER: usize = 5;
+
 /// What a change of grants would do.
 #[derive(Debug)]
 pub(crate) struct GrantForecast {
     /// Where the grant added, changed or removed applies.
     pub pattern: Pattern,
-    /// With the name of whose access each one is, and when it is not about
-    /// now, the moment.
-    pub effects: Vec<(String, Option<i64>, crate::grants::Effect)>,
+    pub effects: Vec<Entry>,
+    /// Whose later moments go on past those listed.
+    pub more_later: Vec<String>,
     pub ending: Vec<(String, crate::grants::Effect)>,
     pub others_affected: bool,
     pub opens_reading: bool,
@@ -578,22 +592,36 @@ impl Draft {
         let comparison = Comparison::new(before, after, pattern);
         let mut effects = Vec::new();
         let mut ending = Vec::new();
+        let mut more_later = Vec::new();
         let mut list = |who: &str, subject: &Subject, is_grantee: bool| {
             let judged = comparison.judge(subject, now);
             let shown = |effect: &rules::Effect| is_grantee || effect.before != effect.after;
             let at_present = judged.now();
-            if shown(&at_present) {
-                effects.push((who.to_owned(), None, at_present));
-            }
             let at_end = end.and_then(|end| judged.ending(end)).filter(shown);
+            if shown(&at_present) {
+                let same = at_present.before == at_present.after;
+                effects.push(Entry {
+                    who: who.to_owned(),
+                    at: None,
+                    until: judged.later().next().filter(|_| same).map(|(at, _)| at),
+                    effect: at_present,
+                });
+            }
             // The ending entry already says what follows the grant's own end
             // when nothing differs from then on, or the difference is that.
             let said = |(at, effect): &(i64, rules::Effect)| {
                 Some(*at) == end
                     && at_end.is_some_and(|ends| effect.before == effect.after || ends == *effect)
             };
-            if let Some((at, effect)) = judged.later().filter(|later| !said(later)) {
-                effects.push((who.to_owned(), Some(at), effect));
+            let mut later = judged.later().filter(|moment| !said(moment));
+            effects.extend(later.by_ref().take(MAX_LATER).map(|(at, effect)| Entry {
+                who: who.to_owned(),
+                at: Some(at),
+                until: None,
+                effect,
+            }));
+            if later.next().is_some() {
+                more_later.push(who.to_owned());
             }
             ending.extend(at_end.map(|effect| (who.to_owned(), effect)));
         };
@@ -657,6 +685,7 @@ impl Draft {
         GrantForecast {
             pattern: pattern.clone(),
             effects,
+            more_later,
             ending,
             others_affected,
             opens_reading: own.opens_reading(),

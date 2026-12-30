@@ -956,15 +956,16 @@ impl Judged<'_> {
         )
     }
 
-    /// The first later moment at which the access without the change and
-    /// with it are not the two there are now, and those two. While the change
-    /// makes no difference, only a moment at which it makes one counts.
-    pub fn later(&self) -> Option<(i64, Effect)> {
+    /// Each later moment at which the access without the change or with it
+    /// stops being what it was just before, and the two from then on. A
+    /// moment with no difference on either side of it is left out.
+    pub fn later(&self) -> impl Iterator<Item = (i64, Effect)> + '_ {
         let pair = |at| (self.verbs(&self.before, at), self.verbs(&self.after, at));
-        let (was_now, is_now) = pair(self.moments[0]);
-        self.moments[1..].iter().find_map(|&at| {
+        let mut last = pair(self.moments[0]);
+        self.moments[1..].iter().filter_map(move |&at| {
             let (was, is) = pair(at);
-            let told = (was, is) != (was_now, is_now) && (was != is || was_now != is_now);
+            let (had, has) = std::mem::replace(&mut last, (was, is));
+            let told = (was, is) != (had, has) && (was != is || had != has);
             told.then(|| (at, self.effect(was, is, at)))
         })
     }
@@ -1713,7 +1714,7 @@ mod tests {
             .ever(loses));
         assert!(there.judge(&boss, 0).affected());
         assert!(!there.judge(&person("p"), 0).affected());
-        let later = there.judge(&boss, 0).later().unwrap();
+        let later = there.judge(&boss, 0).later().next().unwrap();
         assert_eq!((later.0, shown(&later.1)), (50, "none > all".to_owned()));
         // A closing grant removed under one that ends.
         let before = table("* boss all\n ops/ everyone none\n ops/ boss none 50");
@@ -2198,12 +2199,20 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(judged.affected(), differs);
-                let shown = (effect.before, effect.after);
-                let first = (now + 1..35).find(|&at| {
-                    let (was, is) = (at_pattern(&before, at), at_pattern(&after, at));
-                    (was, is) != shown && (was != is || shown.0 != shown.1)
-                });
-                prop_assert_eq!(judged.later().map(|(at, _)| at), first);
+                let mut last = (effect.before, effect.after);
+                let mut turns = Vec::new();
+                for at in now + 1..35 {
+                    let pair = (at_pattern(&before, at), at_pattern(&after, at));
+                    if pair != last && (pair.0 != pair.1 || last.0 != last.1) {
+                        turns.push((at, pair));
+                    }
+                    last = pair;
+                }
+                let told: Vec<_> = judged
+                    .later()
+                    .map(|(at, effect)| (at, (effect.before, effect.after)))
+                    .collect();
+                prop_assert_eq!(told, turns);
             }
 
             #[test]

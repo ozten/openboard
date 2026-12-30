@@ -1,4 +1,4 @@
-import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, datedEffectText, draftOperation, differs, effectText, endingEffectText, endingText, presetVerbs, warningTexts } from "./access-form.js";
+import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, datedEffectText, draftOperation, effectText, endingEffectText, endingText, moreText, presetVerbs, warningTexts } from "./access-form.js";
 import { PRESETS, VERBS, patternTitle, presetName, verbList, whoText } from "./access-groups.js";
 import * as api from "./api.js";
 import { focusKey, h, timeElement } from "./dom.js";
@@ -23,15 +23,18 @@ function save(board, { add, change, remove }) {
 
 function effectParts(operation, preview) {
   const end = endingText(operation);
-  const { effects, ending, others_affected: others } = preview;
-  const dated = new Map(effects.filter((e) => e.at).map((e) => [e.who, timeElement(e.at, "clock").textContent]));
-  const until = ({ who }) =>
-    dated.get(who) || (ending.some((other) => other.who === who && differs(other)) ? "the grant ends" : null);
+  const { effects, ending, more_later: more, others_affected: others } = preview;
   const line = (text) => h("p", { text });
+  const date = (iso) => timeElement(iso, "clock").textContent;
+  const last = new Map(effects.filter((e) => e.at).map((e) => [e.who, e]));
   return [
-    ...effects.map((effect) =>
-      line(effect.at ? datedEffectText(effect, dated.get(effect.who)) : effectText(effect, until(effect))),
-    ),
+    ...effects.flatMap((effect) => {
+      if (!effect.at) {
+        return [line(effectText(effect, effect.until && date(effect.until)))];
+      }
+      const dated = line(datedEffectText(effect, date(effect.at)));
+      return more.includes(effect.who) && last.get(effect.who) === effect ? [dated, line(moreText(effect.who))] : [dated];
+    }),
     end && line(end),
     ending.length > 0 && h("p", { class: "access-when", text: "When it ends:" }),
     ...ending.map((effect) => line(endingEffectText(effect))),
