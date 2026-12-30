@@ -133,9 +133,6 @@ fn data_dir_of(dir: &TempDir) -> PathBuf {
     dir.path().join("data")
 }
 
-/// A public URL that does not change when a board is started again on
-/// another port, for a test that goes on using a token after a restart: a
-/// token names the URL of the board that minted it.
 const PUBLIC_URL: &str = "https://board.example";
 
 fn public_url(url: &str) -> impl FnOnce(&mut Config) + '_ {
@@ -441,18 +438,15 @@ async fn health_is_open_and_every_other_route_needs_a_valid_token() {
     board.stop().await;
 }
 
-/// `token` without the board it names.
 fn unbound(token: &str) -> String {
     token.rsplit_once('_').unwrap().0.to_owned()
 }
 
-/// The status and body of `GET /v1/whoami` with `token`.
 async fn whoami(board: &Net, token: &str) -> (StatusCode, String) {
     let response = board.get(token, "/v1/whoami").send().await.unwrap();
     (response.status(), response.text().await.unwrap())
 }
 
-/// The credential and detail of each failed authentication, oldest first.
 fn auth_failures(data_dir: &Path) -> Vec<(Option<String>, String)> {
     operator::security_log(data_dir, None)
         .unwrap()
@@ -475,7 +469,6 @@ async fn derive(board: &Net, token: &str) -> String {
     response.json::<TokenMinted>().await.unwrap().token
 }
 
-/// A copy of a stopped board's data directory.
 fn copy_of(dir: &TempDir) -> TempDir {
     let copy = TempDir::new().unwrap();
     std::fs::create_dir(data_dir_of(&copy)).unwrap();
@@ -488,13 +481,11 @@ fn copy_of(dir: &TempDir) -> TempDir {
 
 #[tokio::test]
 async fn a_minted_token_names_the_board_that_minted_it() {
-    // By the address it listens on, when it has no other URL.
     let board = Net::start().await;
     let (joined, _) = board.enrol("alice").await;
     assert_eq!(token_audience(&joined), Some(board.url.clone()));
     board.stop().await;
 
-    // However the public URL was spelled, in the one form.
     let board = Net::start_with(public_url("https://Board.Example:443/")).await;
     let (joined, _) = board.enrol("alice").await;
     let derived = derive(&board, &joined).await;
@@ -518,13 +509,10 @@ async fn a_token_is_refused_by_a_board_under_another_url() {
     let unknown = format!("{TOKEN_PREFIX}{}", "ab".repeat(32));
     let refusal = whoami(&copy, &unknown).await;
     assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
-    // Its own, one it has revoked and one it never heard of get the answer
-    // an unknown token gets.
     let strange = bind_token(&"cd".repeat(32), PUBLIC_URL);
     for token in [&token, &revoked, &strange] {
         assert_eq!(whoami(&copy, token).await, refusal);
     }
-    // The log alone says why, and whose it was.
     let other = "token for another board".to_owned();
     assert_eq!(
         auth_failures(&copy.data_dir()),
@@ -535,12 +523,10 @@ async fn a_token_is_refused_by_a_board_under_another_url() {
             (None, other),
         ]
     );
-    // A refusal is not a use.
     let used = operator::list_credentials(&copy.data_dir()).unwrap();
     assert!(used.iter().all(|c| c.last_used_at.is_none()), "{used:?}");
     copy.stop().await;
 
-    // Under its own URL again, however spelled, the directory accepts it.
     let mut dir = dir;
     for spelling in [
         PUBLIC_URL,
@@ -562,7 +548,6 @@ async fn a_token_cannot_be_stripped_of_its_board_or_given_another() {
     for altered in [
         unbound(&token),
         bind_token(&secret, "https://copy.example"),
-        // The same board, but not the string the board stored.
         bind_token(&secret, "https://Board.example"),
         bind_token(&secret, "http://board.example"),
         format!("{}_", unbound(&token)),
@@ -595,7 +580,6 @@ async fn a_token_cannot_be_stripped_of_its_board_or_given_another() {
 async fn a_token_that_names_no_board_works_until_it_expires() {
     let board = Net::start().await;
     board.enrol("alice").await;
-    // As an earlier version stored the token it minted.
     let old = format!("{TOKEN_PREFIX}{}", "ab".repeat(32));
     let conn = open_db(&board.data_dir());
     conn.execute(
@@ -605,7 +589,6 @@ async fn a_token_that_names_no_board_works_until_it_expires() {
     )
     .unwrap();
     assert_eq!(board.status(&old).await, StatusCode::OK);
-    // What is derived from it names the board.
     let derived = derive(&board, &old).await;
     assert_eq!(token_audience(&derived), Some(board.url.clone()));
     assert_eq!(board.status(&derived).await, StatusCode::OK);

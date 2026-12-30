@@ -818,7 +818,6 @@ impl Store {
         })
     }
 
-    /// The URL a network board was last served under.
     pub(crate) fn recorded_url(&self) -> Result<Option<String>> {
         Ok(identity::meta_get(&self.conn(), identity::META_URL)?)
     }
@@ -3108,7 +3107,6 @@ mod tests {
         const TTL_MS: i64 = 60_000;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        // A token names the board's URL, which a network start records.
         identity::meta_set(&store.conn(), identity::META_URL, "https://board.example").unwrap();
         let sign_in = || {
             let kind = InviteKind::Person;

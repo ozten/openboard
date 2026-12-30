@@ -32,20 +32,12 @@
 //!
 //! # Tokens
 //!
-//! A token is [`TOKEN_PREFIX`], 32 random bytes in lowercase hex, `_`, and
-//! the URL of the board that minted it in unpadded URL-safe base64:
-//! `obt_<hex>_<url>`. The URL is the origin of the board's public URL; see
-//! [`token_audience`]. A board refuses a token that names another, so one
-//! that leaks, or that a copy of the data directory holds, is no use where
-//! the board is served under another URL. Tokens minted by earlier versions
-//! are [`TOKEN_PREFIX`] followed by at least 32 random bytes in lowercase
-//! hex, name no board, and are accepted until they expire or are revoked.
-//!
-//! A token is sent as `Authorization: Bearer <token>`, and a client has no
-//! need to look inside it. The board stores only a SHA-256 hash of the whole
-//! string, so a token with its URL changed or removed is an unknown one. A
-//! missing, malformed, unknown, expired or revoked token, and one that names
-//! another board, get the same `401` with
+//! A token is `obt_<hex>_<url>`: [`TOKEN_PREFIX`], 32 random bytes in
+//! lowercase hex, and the origin of the board's public URL in unpadded
+//! URL-safe base64. Older tokens have no `_<url>` and name no board. It is
+//! sent as `Authorization: Bearer <token>`. The board stores only a SHA-256
+//! hash of it. A missing, malformed, unknown, expired or revoked token, and
+//! one that names another board, get the same `401` with
 //! [`crate::codes::UNAUTHENTICATED`], so a caller cannot tell which.
 //!
 //! # Enrolment
@@ -79,8 +71,6 @@ pub const INVITE_PREFIX: &str = "obi1_";
 /// Prefix of a certificate fingerprint.
 pub const FINGERPRINT_PREFIX: &str = "sha256:";
 
-/// The longest board URL a token can name, in bytes. A host name is at most
-/// 253.
 const MAX_AUDIENCE_LEN: usize = 512;
 
 /// Default lifetime of an unused invite, in seconds.
@@ -114,16 +104,11 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// A token made of `secret_hex` that names the board at `url`.
 pub fn bind_token(secret_hex: &str, url: &str) -> String {
     format!("{TOKEN_PREFIX}{secret_hex}_{}", URL_SAFE_NO_PAD.encode(url))
 }
 
-/// The URL of the board a token names. `None` for a token that names none,
-/// and for one whose URL is not `https://` followed by visible ASCII. This
-/// does not check the rest of the token.
 pub fn token_audience(token: &str) -> Option<String> {
-    // Hex holds no `_` and base64 may, so the first one is the separator.
     let (_, encoded) = token.strip_prefix(TOKEN_PREFIX)?.split_once('_')?;
     if encoded.len() > MAX_AUDIENCE_LEN.div_ceil(3) * 4 {
         return None;
@@ -295,7 +280,6 @@ mod tests {
         for url in [
             "https://board.example",
             "https://[2001:db8::1]:7878",
-            // Its base64 ends in `_`, which is not taken for the separator.
             "https://?",
         ] {
             let token = bind_token(&secret, url);
@@ -308,7 +292,6 @@ mod tests {
     #[test]
     fn only_a_usable_url_is_a_token_audience() {
         let secret = "0a".repeat(32);
-        // The old format names no board, and neither does a session cookie.
         assert_eq!(token_audience(&format!("obt_{secret}")), None);
         let session = bind_token(&secret, "https://a").replace("obt_", "obs_");
         assert_eq!(token_audience(&session), None);

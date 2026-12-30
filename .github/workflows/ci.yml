@@ -23,9 +23,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS runs only after a merge to main; the release workflow tests on
-        # it too. GitHub is short of Apple silicon runners, and cancels a job
-        # that waits 15 minutes for one.
         os: ${{ fromJSON(github.ref == 'refs/heads/main' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

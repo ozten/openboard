@@ -57,8 +57,6 @@ impl Server {
         config.port = 0;
         config.network = network;
         config.open = open;
-        // The same after a restart on another port: a token names the URL
-        // of the board that minted it.
         config.public_url = Some("https://board.example".to_owned());
         config.limits = Limits {
             requests_per_minute: 100_000,

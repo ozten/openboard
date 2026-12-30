@@ -1013,13 +1013,10 @@ fn a_refused_token_that_names_another_address_says_which() {
     );
     assert!(next.contains("BOARD_URL (or --url)"), "{next}");
 
-    // At its own address there is nothing to say about that.
     let credentials = operator::list_credentials(&board.data_dir()).unwrap();
     operator::revoke_credential(&board.data_dir(), &credentials[0].id).unwrap();
     let next = hint(&board.url, &board.fingerprint);
     assert!(!next.contains("made for"), "{next}");
-    // Under another name for the board, which an invite may give, the token
-    // may as well have been revoked.
     let alias = board.url.replace("127.0.0.1", "localhost");
     let next = hint(&alias, &board.fingerprint);
     assert!(next.contains("made for the board at"), "{next}");
@@ -1912,8 +1909,6 @@ mod serve {
     fn serve_network_prints_its_url_and_fingerprint_and_stops_on_sigterm() {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
-        // A port that is free again for the restart below: the URL holds it,
-        // and a token names the URL.
         let port = common::free_port().to_string();
         let mut serve = openboard()
             .args(["serve", "--network", "--port", &port, "--data-dir"])
@@ -2044,8 +2039,6 @@ mod serve {
             .arg(&data_dir))
         .ok();
 
-        // Under another URL, the operator is told what that ends. The URL it
-        // had before was the address, which tokens made then name.
         let mut serve = openboard()
             .args(["serve", "--network", "--port", "0"])
             .args(["--public-url", "https://board.example", "--data-dir"])
@@ -2812,7 +2805,6 @@ fn a_person_connects_once_then_manages_agents_from_the_cli() {
             .contains("any agent that uses it appears as ada@example.com"),
         "{joined:?}"
     );
-    // The login names the board, as the token it mints below does.
     let audience = openboard_api::auth::token_audience(&terminal.tokens().remove(0));
     assert_eq!(audience.as_deref(), Some(board.url.as_str()));
     run_with_stdin(Agent::new().cli().args(["--json", "join", "-"]), setup)

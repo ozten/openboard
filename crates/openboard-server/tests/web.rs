@@ -577,7 +577,6 @@ async fn the_operator_invites_lists_and_revokes_people() {
         handles(operator::list_principals(&data_dir).unwrap()),
         ["ada@example.com", "builder", "grace@example.com"]
     );
-    // In the order they were made, also when the clock did not move between.
     rusqlite::Connection::open(data_dir.join(DB_FILE_NAME))
         .unwrap()
         .execute(
