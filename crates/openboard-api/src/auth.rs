@@ -240,8 +240,6 @@ pub struct CredentialInfo {
     /// RFC 3339 timestamps in UTC.
     pub created_at: String,
     pub expires_at: String,
-    /// Until when a renewable token can be renewed; see
-    /// [`crate::tokens::RENEW_PATH`]. Absent for every other credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewable_until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

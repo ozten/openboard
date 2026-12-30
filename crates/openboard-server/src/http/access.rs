@@ -107,7 +107,6 @@ impl Authority {
         )
     }
 
-    /// Whether the caller holds any verb in any channel of `board`.
     pub(crate) fn holds_anything(&self, board: &str) -> bool {
         let grants = self.grants_of(board);
         let ceilings = self.ceilings_on(board);

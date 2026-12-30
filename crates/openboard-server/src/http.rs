@@ -748,21 +748,13 @@ struct Identity {
     /// authenticated by the session cookie and not by a bearer token.
     csrf: Option<String>,
     client: Option<IpAddr>,
-    /// Set when the secret presented was replaced by one never used and the
-    /// request renews again: the digest of the current secret.
-    repeats: Option<String>,
+    current_hash_when_repeating: Option<String>,
 }
 
-/// What an answer says about renewing the token behind its request.
 enum RenewNote {
-    /// The secret with this digest is a renewable token's: ask, after the
-    /// request has been handled, whether it is due.
-    Ask(String),
-    /// The secret can only renew again, so it is due.
+    IfDue(String),
     Due,
-    /// A renewal with such a secret, with the digest of the current one. Its
-    /// own answer says nothing.
-    Repeat(String),
+    Repeating(String),
 }
 
 /// The first thing every request meets.
@@ -781,16 +773,11 @@ enum RenewNote {
 /// Last, in both modes, come the anti-CSRF checks on writes; see
 /// [`check_csrf`]. They too run before routing, so a refused write reaches
 /// no handler and changes nothing.
-///
-/// An answer to a renewable token says when it is due, whatever the answer
-/// is. That is decided after the request has been handled, so that a
-/// long-poll which ended because the token expired says so too.
 async fn gate(State(state): State<Shared>, mut request: Request, next: Next) -> Response {
     let client = request
         .extensions()
         .get::<ConnectInfo<ClientAddr>>()
         .map(|ConnectInfo(ClientAddr(addr))| addr.ip());
-    // For the answer's header.
     let mut note = None;
     let identity = match state.mode {
         Mode::Local => {
@@ -810,7 +797,7 @@ async fn gate(State(state): State<Shared>, mut request: Request, next: Next) -> 
                 credential: None,
                 csrf: None,
                 client,
-                repeats: None,
+                current_hash_when_repeating: None,
             }
         }
         Mode::Network => {
@@ -820,13 +807,12 @@ async fn gate(State(state): State<Shared>, mut request: Request, next: Next) -> 
                     credential: None,
                     csrf: None,
                     client,
-                    repeats: None,
+                    current_hash_when_repeating: None,
                 }
             } else {
                 // The page asks this route who is signed in before it
                 // knows whether anyone is. See `authenticate`.
                 let probe = request.method() == Method::GET && request.uri().path() == SESSION_PATH;
-                // The one thing an expired renewable token may do.
                 let renewing = request.method() == Method::POST
                     && request.uri().path() == openboard_api::tokens::RENEW_PATH;
                 match state
@@ -838,8 +824,8 @@ async fn gate(State(state): State<Shared>, mut request: Request, next: Next) -> 
                         credential: Some(credential),
                         csrf,
                         client,
-                        repeats: match &note {
-                            Some(RenewNote::Repeat(current)) => Some(current.clone()),
+                        current_hash_when_repeating: match &note {
+                            Some(RenewNote::Repeating(current)) => Some(current.clone()),
                             _ => None,
                         },
                     },
@@ -859,7 +845,7 @@ async fn gate(State(state): State<Shared>, mut request: Request, next: Next) -> 
     request.extensions_mut().insert(identity);
     let response = next.run(request).await;
     match note {
-        Some(RenewNote::Repeat(_)) => response,
+        Some(RenewNote::Repeating(_)) => response,
         note => state.say_if_due(note, response).await,
     }
 }
@@ -1044,13 +1030,6 @@ impl AppState {
     /// the state of that budget, so it cannot be used to learn anything. A
     /// credential that is presented and is wrong is counted on this route
     /// as on every other.
-    ///
-    /// An expired token that can still be renewed is let through when
-    /// `renewing`, and refused like any other otherwise. So is a secret that
-    /// was replaced by one never used. Any other replaced secret is refused,
-    /// and revokes its credential if the current one has been used and the
-    /// replacement is long enough ago. `note` gets what the answer should say
-    /// about renewing.
     async fn authenticate(
         self: &Arc<Self>,
         headers: &HeaderMap,
@@ -1100,7 +1079,7 @@ impl AppState {
                 if by_header && credential.renewable_at(crate::time::now_ms()) =>
             {
                 let expired = crate::time::now_ms() >= credential.expires_ms;
-                *note = hash.map(RenewNote::Ask);
+                *note = hash.map(RenewNote::IfDue);
                 Some(if expired && !renewing {
                     AuthOutcome::Expired(credential)
                 } else {
@@ -1108,24 +1087,23 @@ impl AppState {
                 })
             }
             Some(AuthOutcome::Previous(credential, current)) if by_header => Some(if renewing {
-                *note = Some(RenewNote::Repeat(current));
+                *note = Some(RenewNote::Repeating(current));
                 AuthOutcome::Valid(credential)
             } else {
                 *note = Some(RenewNote::Due);
-                AuthOutcome::Unconfirmed(credential)
+                AuthOutcome::RefusedOnly(credential)
             }),
             other => other,
         };
         let (reason, known) = match outcome {
-            // Before the failure limiter, which may answer first: reuse is
-            // acted on however many failures the address has had.
+            // Stays ahead of the failure limiter, or a limited address replays unpunished.
             Some(AuthOutcome::Replaced(credential, replaced_ms)) => {
                 let id = credential.id.clone();
                 self.db(move |state| state.store.replaced_secret_used(&id, replaced_ms, client))
                     .await?;
                 ("replaced token", Some(credential))
             }
-            Some(AuthOutcome::Unconfirmed(credential) | AuthOutcome::Previous(credential, _)) => {
+            Some(AuthOutcome::RefusedOnly(credential) | AuthOutcome::Previous(credential, _)) => {
                 ("replaced token", Some(credential))
             }
             Some(AuthOutcome::Valid(credential)) => {
@@ -1193,7 +1171,6 @@ impl AppState {
         }
     }
 
-    /// Adds [`RENEW_HEADER`] to an answer, if `note` says it is due.
     async fn say_if_due(
         self: &Arc<Self>,
         note: Option<RenewNote>,
@@ -1201,9 +1178,8 @@ impl AppState {
     ) -> Response {
         let due = match note {
             None => false,
-            Some(RenewNote::Due | RenewNote::Repeat(_)) => true,
-            // A check that fails leaves the header out; the answer stands.
-            Some(RenewNote::Ask(hash)) => self
+            Some(RenewNote::Due | RenewNote::Repeating(_)) => true,
+            Some(RenewNote::IfDue(hash)) => self
                 .db(move |state| state.store.renewal_due(&hash))
                 .await
                 .unwrap_or(false),

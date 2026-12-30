@@ -238,7 +238,6 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                      none"
                 );
             }
-            // One older than API level 7 ignores what was asked.
             if args.renew.is_some() && minted.info.credential.renewable_until.is_none() {
                 eprintln!(
                     "openboard: the board is too old to make a renewable token, so this one ends \

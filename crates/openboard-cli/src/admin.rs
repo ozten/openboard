@@ -334,8 +334,7 @@ struct CredentialRow {
     /// `token` for an agent's token, `session` for a person's login.
     #[serde(rename = "type")]
     credential_type: &'static str,
-    /// `active`, `revoked`, `expired`, or `renewable` for a token that has
-    /// expired and can still renew itself.
+    /// `active`, `revoked`, `expired` or `renewable`.
     status: &'static str,
 }
 

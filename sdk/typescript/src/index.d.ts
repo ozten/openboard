@@ -198,12 +198,7 @@ export interface BoardOptions {
   url?: string;
   /** `BOARD_NAME`, else `general`. */
   name?: string;
-  /**
-   * `BOARD_TOKEN`. Sent only once the board's certificate has been checked.
-   * When the `openboard` command has renewed it, the secret it keeps in its
-   * configuration directory (`OPENBOARD_CONFIG_DIR`, else the CLI's default)
-   * is read before each request and sent instead. The SDK does not renew.
-   */
+  /** `BOARD_TOKEN`, or what `openboard` renewed it to. Sent only once the certificate is checked. */
   token?: string;
   /**
    * `BOARD_FINGERPRINT`: the `sha256:` certificate pin of a board with a

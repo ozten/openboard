@@ -268,9 +268,6 @@ impl Store {
     }
 }
 
-/// Reads a file that holds tokens. `None` when there is no such file. One
-/// that its group or anyone else can access is refused; `then` says what to
-/// do if someone else may have read it. `what` names the file in errors.
 pub(crate) fn read_private(path: &Path, what: &str, then: &str) -> Result<Option<String>, Failure> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -308,8 +305,6 @@ pub(crate) fn read_private(path: &Path, what: &str, then: &str) -> Result<Option
     Ok(Some(text))
 }
 
-/// The next contents of a file that holds tokens: a private temporary file
-/// beside it, which replaces it atomically. Removed if it never does.
 pub(crate) struct Replacement {
     file: File,
     temp: PathBuf,
@@ -338,9 +333,7 @@ impl Replacement {
         })
     }
 
-    /// Takes up `bytes` of disk space now, so that a full disk is found
-    /// before anything depends on the write.
-    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<(), Failure> {
+    pub(crate) fn reserve_disk_space(&mut self, bytes: usize) -> Result<(), Failure> {
         self.file
             .write_all(&vec![b' '; bytes])
             .and_then(|()| self.file.sync_all())
@@ -349,22 +342,19 @@ impl Replacement {
 
     pub(crate) fn commit(mut self, mut body: Vec<u8>) -> Result<(), Failure> {
         body.push(b'\n');
-        // Over what was reserved, in place, and then cut to length.
         self.file
             .rewind()
             .and_then(|()| self.file.write_all(&body))
             .and_then(|()| self.file.set_len(body.len() as u64))
             .and_then(|()| self.file.sync_all())
             .and_then(|()| std::fs::rename(&self.temp, &self.path))
-            // The new name is on disk only once its directory is.
-            .and_then(|()| sync_parent(&self.path))
+            .and_then(|()| sync_parent_directory(&self.path))
             .map_err(|error| io_failure("write", &self.path, &error))
     }
 }
 
 impl Drop for Replacement {
     fn drop(&mut self) {
-        // Gone already once it has replaced the file.
         let _ = std::fs::remove_file(&self.temp);
     }
 }
@@ -380,10 +370,7 @@ pub(crate) fn private(options: &mut OpenOptions) {
     let _ = options;
 }
 
-/// Writes the directory that holds `path` to disk, on Unix, so that a file
-/// or directory just made there outlasts a crash. A filesystem that cannot
-/// do this for a directory is left to its own devices.
-fn sync_parent(path: &Path) -> std::io::Result<()> {
+fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::ErrorKind;
@@ -425,9 +412,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), Failure> {
         .create(dir)
         .map_err(|error| io_failure("create", dir, &error))?;
     if !existed {
-        // A parent that may be written but not read cannot be synced, and
-        // that is no reason to refuse to use the directory.
-        let _ = sync_parent(dir);
+        let _ = sync_parent_directory(dir);
     }
     Ok(())
 }

@@ -148,8 +148,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         })?;
     runtime.block_on(async {
         let done = dispatch(cli, text, task_input).await;
-        // A renewal cut off by leaving now would lose the token.
-        renewal::settle().await;
+        renewal::finish_renewals().await;
         done
     })
 }

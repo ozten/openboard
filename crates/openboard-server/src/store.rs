@@ -115,11 +115,6 @@ UPDATE credentials SET agent_id =
 CREATE INDEX credentials_by_agent ON credentials(agent_id) WHERE agent_id IS NOT NULL;
 ";
 
-/// From `user_version` 9 to 10: token renewal. A renewable token has the
-/// date after which it cannot be renewed, and the lifetime each renewal gives
-/// it. The digests of the secrets it replaced are kept until that date, so
-/// that one used again is recognised. While the newest secret has not been
-/// used, `previous_hash` is the digest of the one that may still renew.
 const MIGRATE_V9_TO_V10: &str = "
 ALTER TABLE credentials ADD COLUMN renewable_until_ms INTEGER;
 ALTER TABLE credentials ADD COLUMN renew_ttl_ms INTEGER;
@@ -132,22 +127,12 @@ CREATE TABLE replaced_secrets (
 CREATE INDEX replaced_secrets_by_credential ON replaced_secrets(credential_id);
 ";
 
-/// A replaced secret used this long after its successor was first used (or,
-/// for one whose successor never was, after it was replaced) revokes its
-/// credential. Sooner than that it is only refused: a request can be in
-/// flight while another process of the same agent renews.
 const REPLACED_SECRET_GRACE_MS: i64 = 60_000;
 
-/// What [`Store::renew_token`] did.
 pub(crate) enum Renewal {
-    /// The new secret, the credential as it now stands, its board and scope.
     Done(Box<(String, Credential, String, String)>),
-    /// The presented secret is no longer the credential's, or the credential
-    /// was revoked. Nothing changed.
     Refused,
-    /// The credential cannot be renewed (any more). Nothing changed.
     NotRenewable,
-    /// The token is not due for renewal. Nothing changed.
     NotDue,
 }
 
@@ -1232,22 +1217,10 @@ impl Store {
         Ok(minted)
     }
 
-    /// Whether an answer to the secret with this digest should say that the
-    /// token is due for renewal. Read again after the request, because it may
-    /// have renewed, revoked or outlived the token.
     pub(crate) fn renewal_due(&self, token_hash: &str) -> Result<bool> {
         Ok(identity::renewal_due(&self.conn(), token_hash, now_ms())?)
     }
 
-    /// Gives a renewable credential a new secret and a later expiry, logged
-    /// in the same transaction. `presented` is the digest of the secret that
-    /// asks and `current` that of the credential's secret when the request
-    /// was authenticated. They differ when the request repeats a renewal
-    /// whose secret was never used.
-    ///
-    /// Everything is read again inside the transaction, and the credential is
-    /// found by `current`, so of two renewals that saw one secret only one
-    /// succeeds.
     pub(crate) fn renew_token(
         &self,
         presented: &str,
@@ -1269,7 +1242,6 @@ impl Store {
         if !found.renewable_at(now) {
             return Ok(Renewal::NotRenewable);
         }
-        // A repeat is for a secret its holder never got, due or not.
         if !repeat && !identity::is_due(&found, now) {
             return Ok(Renewal::NotDue);
         }
@@ -1298,8 +1270,6 @@ impl Store {
         Ok(Renewal::Done(Box::new((token, credential, board, scope))))
     }
 
-    /// Answers the use of a replaced secret: after the grace period the
-    /// credential is revoked, once, and with it what was derived from it.
     pub(crate) fn replaced_secret_used(
         &self,
         credential_id: &str,
@@ -1311,8 +1281,6 @@ impl Store {
             return Ok(());
         }
         let mut conn = self.conn();
-        // A revoked credential's secrets can be shown again and again, and
-        // must not take the write lock each time.
         if identity::find_credential(&conn, credential_id)?
             .is_none_or(|credential| credential.revoked_ms.is_some())
         {
@@ -3212,8 +3180,6 @@ fn lock_data_dir(data_dir: &Path) -> Result<File> {
 mod tests {
     use super::*;
 
-    /// A person's session and a renewable token of their agent, due for
-    /// renewal, on a store with a board URL.
     fn renewable(store: &Store) -> (Credential, Credential, String) {
         let now = now_ms();
         let session = {
@@ -3269,8 +3235,6 @@ mod tests {
         )
     }
 
-    /// The transaction reads everything again, since any of it may have
-    /// changed after the request was authenticated.
     #[test]
     fn a_renewal_refuses_what_was_revoked_after_the_request_was_authenticated() {
         for revoked in ["token", "agent", "owner"] {
@@ -3299,13 +3263,10 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let (_, _, s0) = renewable(&store);
         let s1 = renewed(&store, &s0, &s0);
-        // Due again, so that only the changed secret can refuse the loser.
         make_due(&store);
         assert!(refused(&store, &s0, &s0));
-        // The same for two that repeat the renewal.
         let s2 = renewed(&store, &s0, &s1);
         assert!(refused(&store, &s0, &s1));
-        // And for a repeat once the new secret was used.
         store
             .conn()
             .execute("UPDATE credentials SET previous_hash = NULL", [])

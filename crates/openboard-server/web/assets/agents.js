@@ -13,7 +13,6 @@ const DAY = 24 * HOUR;
 /** The lifetimes offered, up to the longest the operator allows. */
 const LIFETIMES = [HOUR, 8 * HOUR, DAY, 7 * DAY, 30 * DAY, 90 * DAY];
 const DEFAULT_LIFETIME = 8 * HOUR;
-/** How long a token may be offered to renew itself, under the same limit. */
 const RENEWALS = [7 * DAY, 30 * DAY, 90 * DAY];
 const DEFAULT_RENEWAL = 30 * DAY;
 /** At most this many channels are offered as buttons. */
@@ -33,7 +32,7 @@ function durationText(seconds) {
   return seconds >= 60 ? plural(Math.floor(seconds / 60), "minute") : plural(seconds, "second");
 }
 
-/** Those of `offered` a person may choose under the operator's limit. */
+/** The durations a person may choose under the operator's limit. */
 function upTo(offered, max) {
   const allowed = offered.filter((seconds) => seconds < max);
   return [...allowed, max];
@@ -110,7 +109,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   let listing = null;
   /** The board the form connects to. It stays the same while the form is open. */
   let board = null;
-  /** The renewal the person wants, kept while the lifetime rules it out. */
   let renewal = 0;
   /** What is asking to be confirmed: an agent's or a token's ID. */
   let confirming = null;
@@ -404,10 +402,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     offerRenewals();
   }
 
-  /**
-   * The board refuses a renewal that is not longer than the lifetime, so
-   * only longer ones can be chosen.
-   */
   function offerRenewals() {
     const lifetime = Number(el.lifetime.value);
     const options = [...el.renew.options].slice(1);
@@ -501,7 +495,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
         board,
         can: patterns.map((pattern) => `${pattern}=${verbs}`),
         ttl_secs: lifetime,
-        // Left out of the request when the token does not renew.
         renew_secs: renew > lifetime ? renew : undefined,
         profile: name,
         machine,

@@ -1,7 +1,3 @@
-// The secret the `openboard` command keeps for a renewed token, read before
-// each request. Against a stub transport; the command's own tests cover the
-// renewing.
-
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -39,7 +35,6 @@ function keep(token, text) {
   return file;
 }
 
-/** A board that accepts the secrets in `accepted`, and records what it was sent. */
 function stub(accepted, onRefuse = () => {}) {
   const sent = [];
   const fetch = async (_url, init) => {
@@ -55,7 +50,6 @@ function stub(accepted, onRefuse = () => {}) {
 }
 
 test("the file is named as the command names it", () => {
-  // The command's own tests expect the same name for this token.
   assert.equal(keptPath("obt_example"), join(dir, "renewed", "d4dcc9d24c52fe3f21b2caab68bb3e17"));
 });
 
@@ -89,7 +83,6 @@ test("a renewal that is still being written is waited for", async () => {
     const file = keep("obt_first");
     rmSync(file);
     writeFileSync(file.replace(/json$/, "lock"), "");
-    // Longer than a second: a renewal may take a while to be answered.
     setTimeout(() => keep("obt_first"), 1500);
   });
   await handle.channels();
@@ -130,7 +123,6 @@ test("a configuration directory that cannot exist holds no secret", async () => 
   assert.deepEqual(sent, ["obt_first"]);
 });
 
-// Root may search any directory, so there is nothing to test as root.
 const canDeny = process.platform !== "win32" && process.getuid() !== 0;
 
 test("a configuration directory this user may not search holds no secret, an unreadable file fails", { skip: !canDeny }, async () => {

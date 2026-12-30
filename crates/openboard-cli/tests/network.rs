@@ -3478,13 +3478,6 @@ fn a_worker_that_waits_for_another_logins_tasks_is_told_about_from() {
     run(worker.cli().args(claim).args(["--from", "lead"])).ok();
 }
 
-// ---------------------------------------------------------------------------
-// Token renewal
-// ---------------------------------------------------------------------------
-
-/// An agent that was handed a renewable `BOARD_TOKEN`: its machine, and the
-/// token, which stays the same in its environment however often it is
-/// replaced.
 struct Handed {
     machine: Agent,
     token: String,
@@ -3506,7 +3499,6 @@ impl Handed {
         self.machine.config_dir().join("renewed")
     }
 
-    /// The kept secret's file, when there is one.
     fn kept_file(&self) -> Option<PathBuf> {
         std::fs::read_dir(self.renewed_dir())
             .ok()?
@@ -3522,7 +3514,6 @@ impl Handed {
         Some(body["token"].as_str().unwrap().to_owned())
     }
 
-    /// Neither `BOARD_TOKEN` nor the kept secret is in what a command said.
     #[track_caller]
     fn silent(&self, out: &Output) {
         for secret in [Some(self.token.clone()), self.kept()].iter().flatten() {
@@ -3532,7 +3523,6 @@ impl Handed {
     }
 }
 
-/// A token for a new machine, minted by `ada`'s own login with these flags.
 fn hand_out(board: &NetBoard, ada: &Agent, flags: &[&str]) -> Handed {
     let mut command = ada.cli();
     command.args([
@@ -3554,7 +3544,6 @@ fn hand_out(board: &NetBoard, ada: &Agent, flags: &[&str]) -> Handed {
 }
 
 fn ada_on(board: &NetBoard) -> Agent {
-    // Only a person's own login can make a renewable token.
     let web = Web::new(board);
     let invite = operator::create_person_invite(
         &board.data_dir(),
@@ -3587,8 +3576,6 @@ fn now_ms() -> i64 {
     i64::try_from(since.unwrap().as_millis()).unwrap()
 }
 
-/// Moves the expiry of the renewable tokens to `from_now`. Their lifetime,
-/// which says when they are due, stays as it was.
 fn expire_in(board: &NetBoard, from_now: i64) {
     let changed = database(board)
         .execute(
@@ -3603,7 +3590,6 @@ fn expire_in(board: &NetBoard, from_now: i64) {
 const PAST_HALF: i64 = 30 * 60 * 1000;
 const EXPIRED: i64 = -1000;
 
-/// Makes every replaced secret old enough that using it revokes.
 fn age_replaced_secrets(board: &NetBoard) {
     database(board)
         .execute(
@@ -3644,7 +3630,6 @@ fn a_token_past_half_is_renewed_in_passing_and_the_old_one_is_not_sent_again() {
     let listed = run(ada.cli().args(["agent", "tokens"])).ok();
     assert!(listed.stdout.contains("  renews until 2"), "{listed:?}");
 
-    // Not due yet: nothing is written.
     run(worker.cli().arg("whoami")).ok();
     assert!(!worker.machine.config_dir().exists());
 
@@ -3664,12 +3649,10 @@ fn a_token_past_half_is_renewed_in_passing_and_the_old_one_is_not_sent_again() {
         for entry in std::fs::read_dir(worker.renewed_dir()).unwrap() {
             let path = entry.unwrap().path();
             assert_eq!(mode(&path), 0o600, "{path:?}");
-            // No temporary file is left.
             assert!(path.extension().is_some_and(|ext| ext != "tmp"), "{path:?}");
         }
     }
 
-    // Had any of these sent BOARD_TOKEN, the credential would now be gone.
     age_replaced_secrets(&board);
     for args in [
         &["whoami"][..],
@@ -3704,7 +3687,6 @@ fn an_expired_token_is_renewed_and_the_command_then_works_once() {
     .json();
     assert!(thread.replies.is_empty());
 
-    // Past the date it is renewable until there is nothing to do but say so.
     database(&board)
         .execute(
             "UPDATE credentials SET expires_ms = ?1, renewable_until_ms = ?1
@@ -3722,8 +3704,6 @@ fn an_expired_token_is_renewed_and_the_command_then_works_once() {
 
 #[test]
 fn parallel_processes_renew_once_and_none_revokes_the_credential() {
-    // A small budget of failures, so that some processes are told to slow
-    // down instead of being refused.
     let board = NetBoard::start_with(|config| config.limits.auth_failures_per_minute = 3);
     let ada = ada_on(&board);
     let worker = hand_out(&board, &ada, &RENEWABLE);
@@ -3746,7 +3726,6 @@ fn parallel_processes_renew_once_and_none_revokes_the_credential() {
         }
         assert_eq!(renewals(&board), i64::try_from(round).unwrap() + 1);
         assert_eq!(revocations(&board), 0);
-        // What a process of this round holds is never sent in the next.
         age_replaced_secrets(&board);
     }
     run(worker.cli().arg("whoami")).ok();
@@ -3774,7 +3753,6 @@ fn tail_and_wait_go_on_across_a_renewal_by_another_process_and_renew_themselves(
         event.message_id
     };
 
-    // Another process of the agent renews.
     expire_in(&board, PAST_HALF);
     run(worker.cli().arg("whoami")).ok();
     assert_eq!(renewals(&board), 1);
@@ -3782,8 +3760,6 @@ fn tail_and_wait_go_on_across_a_renewal_by_another_process_and_renew_themselves(
     let first = ada.post("notes", "after the renewal");
     assert_eq!(next_text(&lines), first.message.id);
 
-    // Nothing else runs: the expiry ends the tail's stream, and the tail
-    // renews and goes on from its cursor.
     expire_in(&board, EXPIRED);
     std::thread::sleep(Duration::from_millis(1500));
     let second = ada.post("signal", "after the expiry");
@@ -3802,8 +3778,6 @@ fn a_token_is_not_renewed_when_the_new_secret_cannot_be_kept() {
     let board = NetBoard::start();
     let ada = ada_on(&board);
     let worker = hand_out(&board, &ada, &RENEWABLE);
-    // A file where the directory would be: nothing can be written there,
-    // whoever runs the test.
     std::fs::create_dir_all(worker.machine.config_dir()).unwrap();
     std::fs::write(worker.renewed_dir(), "").unwrap();
 
@@ -3823,7 +3797,6 @@ fn a_token_is_not_renewed_when_the_new_secret_cannot_be_kept() {
     worker.silent(&out);
     assert_eq!(renewals(&board), 0);
 
-    // A relative directory would be another one elsewhere.
     expire_in(&board, PAST_HALF);
     let cwd = TempDir::new().unwrap();
     let out = run(worker
@@ -3874,8 +3847,6 @@ fn a_kept_secret_that_cannot_be_used_stops_the_command_before_anything_is_sent()
     );
 }
 
-/// The board replaces a secret before the command has the new one, so a
-/// command that is interrupted in between has to see it through.
 #[cfg(unix)]
 #[test]
 fn an_interrupted_command_still_keeps_the_token_it_was_renewing() {
@@ -3902,7 +3873,6 @@ fn an_interrupted_command_still_keeps_the_token_it_was_renewing() {
     assert_eq!(revocations(&board), 0);
 }
 
-/// Whether there is a temporary file for a new secret.
 #[cfg(unix)]
 fn renewing(worker: &Handed) -> bool {
     std::fs::read_dir(worker.renewed_dir()).is_ok_and(|entries| {
@@ -3912,11 +3882,8 @@ fn renewing(worker: &Handed) -> bool {
     })
 }
 
-/// Starts `whoami` while the board cannot renew, and waits until it has
-/// asked to.
 #[cfg(unix)]
 fn renewing_whoami(board: &NetBoard, worker: &Handed) -> (Child, rusqlite::Connection) {
-    // One a killed command left would look like a renewal under way.
     for entry in std::fs::read_dir(worker.renewed_dir())
         .into_iter()
         .flatten()
@@ -3929,7 +3896,6 @@ fn renewing_whoami(board: &NetBoard, worker: &Handed) -> (Child, rusqlite::Conne
     let holder = database(board);
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let child = worker.cli().arg("whoami").spawn().unwrap();
-    // The temporary file is made just before the renewal is asked for.
     let deadline = Instant::now() + Duration::from_secs(20);
     while !renewing(worker) {
         assert!(Instant::now() < deadline, "no renewal started");
@@ -3946,7 +3912,6 @@ fn unconfirmed(board: &NetBoard) -> i64 {
     )
 }
 
-/// The board replaces the secret, and the command dies before it hears of it.
 #[cfg(unix)]
 #[test]
 fn a_command_killed_while_renewing_costs_nothing_and_the_next_one_renews_again() {
@@ -3955,7 +3920,6 @@ fn a_command_killed_while_renewing_costs_nothing_and_the_next_one_renews_again()
     let worker = hand_out(&board, &ada, &RENEWABLE);
     for (round, left) in [PAST_HALF, EXPIRED].into_iter().enumerate() {
         let round = i64::try_from(round).unwrap();
-        // From the second round on the secret in use is a kept one.
         let before = worker.kept();
         expire_in(&board, left);
         let (mut child, holder) = renewing_whoami(&board, &worker);
@@ -3970,7 +3934,6 @@ fn a_command_killed_while_renewing_costs_nothing_and_the_next_one_renews_again()
         assert!(worker.kept() == before, "the answer was not lost");
         assert_eq!(unconfirmed(&board), 1);
 
-        // Long after: the old secret still renews, and revokes nothing.
         age_replaced_secrets(&board);
         let out = run(worker.cli().arg("whoami")).ok();
         worker.silent(&out);
@@ -3985,7 +3948,6 @@ fn a_command_killed_while_renewing_costs_nothing_and_the_next_one_renews_again()
     }
 }
 
-/// The kept file as it is, and a change to it.
 #[cfg(unix)]
 fn edit_kept(worker: &Handed, change: impl FnOnce(&mut Value)) -> Value {
     let file = worker.kept_file().unwrap();
@@ -4003,8 +3965,6 @@ fn digest(token: &str) -> String {
         .collect()
 }
 
-/// Commands started together after a lost answer all still hold the old
-/// secret, long after the board replaced it.
 #[cfg(unix)]
 #[test]
 fn many_commands_after_a_lost_answer_recover_together_and_revoke_nothing() {
@@ -4037,8 +3997,6 @@ fn many_commands_after_a_lost_answer_recover_together_and_revoke_nothing() {
     assert_eq!(revocations(&board), 0);
 }
 
-/// Another renewal with the old secret can overtake the one that was saved
-/// before the saved secret reaches the board.
 #[cfg(unix)]
 #[test]
 fn a_saved_secret_that_was_overtaken_is_recovered_from_with_the_one_before() {
@@ -4048,11 +4006,8 @@ fn a_saved_secret_that_was_overtaken_is_recovered_from_with_the_one_before() {
     expire_in(&board, PAST_HALF);
     run(worker.cli().arg("whoami")).ok();
     let saved = worker.kept().unwrap();
-    // Accepted, so the one before is gone from the file.
     assert!(edit_kept(&worker, |_| {})["previous"].is_null());
 
-    // As the board and the file would be had the confirmation never reached
-    // the board and another renewal replaced the saved secret.
     let overtake = || {
         edit_kept(&worker, |body| {
             body["previous"] = worker.token.as_str().into()
@@ -4072,6 +4027,12 @@ fn a_saved_secret_that_was_overtaken_is_recovered_from_with_the_one_before() {
         .unwrap();
     };
     overtake();
+    run(worker.cli().arg("version")).ok();
+    assert_eq!(
+        edit_kept(&worker, |_| {})["previous"],
+        worker.token.as_str(),
+        "a route that checks no token counted as acceptance"
+    );
     let out = run(worker.cli().arg("whoami")).ok();
     worker.silent(&out);
     assert_eq!(out.stderr, "");
@@ -4080,14 +4041,12 @@ fn a_saved_secret_that_was_overtaken_is_recovered_from_with_the_one_before() {
     assert_eq!(renewals(&board), 2);
     assert_eq!(revocations(&board), 0);
 
-    // A confirmation that failed is made up for by any later success.
     edit_kept(&worker, |body| {
         body["previous"] = worker.token.as_str().into()
     });
     run(worker.cli().arg("channels")).ok();
     assert!(edit_kept(&worker, |_| {})["previous"].is_null());
 
-    // Revoked, with `previous` still there: refused, after one try.
     edit_kept(&worker, |body| {
         body["previous"] = worker.token.as_str().into()
     });
@@ -4117,8 +4076,6 @@ fn a_renewed_secret_is_used_at_once_so_that_the_old_one_renews_nothing() {
     let ada = ada_on(&board);
     let worker = hand_out(&board, &ada, &RENEWABLE);
     expire_in(&board, PAST_HALF);
-    // The command's own request went out with the old secret, so only the
-    // one made to confirm the new secret can have confirmed it.
     run(worker.cli().arg("whoami")).ok();
     assert_eq!(renewals(&board), 1);
     assert_eq!(unconfirmed(&board), 0);
@@ -4139,7 +4096,6 @@ fn a_fixed_token_makes_no_file_and_renewal_is_only_asked_for() {
     run(fixed.cli().args(["--json", "whoami"])).error(1, "unauthenticated");
     assert!(!fixed.machine.config_dir().exists());
 
-    // The default is thirty days, and a value needs `=`.
     let until = |flags: &[&str]| -> Value {
         let mut command = ada.cli();
         command.args([

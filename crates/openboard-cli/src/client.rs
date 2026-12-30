@@ -8,8 +8,7 @@
 //! request, once it has proved it is the board: by its pinned certificate,
 //! or, when no fingerprint is known for it, by a certificate for its host
 //! name that this machine's certificate authorities vouch for (see
-//! [`crate::tls`]). A token from the environment is sent as last renewed (see
-//! [`crate::renewal`]).
+//! [`crate::tls`]).
 
 use std::time::Duration;
 
@@ -50,9 +49,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extra time allowed on top of a long-poll's own wait.
 const LONG_POLL_GRACE: Duration = Duration::from_secs(30);
-/// How long renewing a token may take.
 pub const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the first use of a renewed token may take.
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Client {
@@ -66,25 +63,23 @@ pub struct Client {
     fingerprint: Option<String>,
     /// What the certificate verifier decided, for error reports.
     verdict: Arc<Verdict>,
-    /// The current secret of a token from the environment, which a renewal
-    /// replaces; see [`crate::renewal`]. `None` for a stored login.
     keeper: Option<Keeper>,
-    /// Whether the token came from `BOARD_TOKEN`.
     from_env: bool,
-    /// Whether a failed renewal has been reported.
-    renewal_noted: AtomicBool,
+    renewal_failure_reported: AtomicBool,
     /// See [`Target::assumed`].
     assumed: bool,
     /// What the board has said about its version in this invocation.
     seen: Seen,
 }
 
-/// Whether the board refused the request before doing anything with it.
-fn refused(response: &Response) -> bool {
+fn checks_the_token(url: &Url) -> bool {
+    !url.path().ends_with("/v1/health")
+}
+
+fn refused_unhandled(response: &Response) -> bool {
     matches!(response.status().as_u16(), 401 | 429)
 }
 
-/// Whether the board says the token is due for renewal.
 fn due(response: &Response) -> bool {
     response
         .headers()
@@ -190,7 +185,7 @@ impl Client {
                 .cloned()
                 .and_then(Keeper::new),
             from_env: target.origin == Origin::Env,
-            renewal_noted: AtomicBool::new(false),
+            renewal_failure_reported: AtomicBool::new(false),
             token,
             fingerprint: target.fingerprint.clone().filter(|_| network),
             verdict,
@@ -258,13 +253,6 @@ impl Client {
         request
     }
 
-    /// Sends `request` with the token as it is now, and renews it when the
-    /// board says it is due.
-    ///
-    /// A 401 is refused before routing, and so is a 429 from the failure
-    /// limiter, so a request of any method is safe to send again. It is, at
-    /// most once with the secret another process has renewed to, and once
-    /// after renewing here.
     async fn exchange(&self, request: RequestBuilder) -> Result<Response, Failure> {
         let mut request = request.build().map_err(|error| self.transport(&error))?;
         let execute = |request| async {
@@ -276,39 +264,31 @@ impl Client {
         let Some(keeper) = &self.keeper else {
             return execute(request).await;
         };
-        // In place of the header `request` put on it: `BOARD_TOKEN` is not
-        // sent once it has been replaced.
         let mut sent = keeper.current()?;
         request.headers_mut().insert(AUTHORIZATION, bearer(&sent));
-        let spare = request.try_clone();
-        // The same request with another secret.
-        let with = |token: &Secret| {
-            let mut request = spare.as_ref()?.try_clone()?;
+        let template = request.try_clone();
+        let resend_with = |token: &Secret| {
+            let mut request = template.as_ref()?.try_clone()?;
             request.headers_mut().insert(AUTHORIZATION, bearer(token));
             Some(request)
         };
         let mut response = execute(request).await?;
-        if refused(&response) {
+        if refused_unhandled(&response) {
             let mut newer = Some(keeper.current()?).filter(|current| *current != sent);
             if newer.is_none() {
-                // Another process may have renewed and not yet written.
                 keeper.wait_for_renewal().await;
                 newer = Some(keeper.current()?).filter(|current| *current != sent);
             }
             if let Some(token) = newer {
-                if let Some(request) = with(&token) {
+                if let Some(request) = resend_with(&token) {
                     sent = token;
                     response = execute(request).await?;
                 }
             }
         }
-        // Also after sending again: a request held open across a renewal
-        // ends with a secret that has itself expired since.
         let renew_with = if due(&response) {
-            refused(&response).then_some(Present::Current)
+            refused_unhandled(&response).then_some(Present::Current)
         } else {
-            // A saved secret the board never accepted, and now refuses:
-            // another renewal overtook it.
             (response.status() == StatusCode::UNAUTHORIZED && keeper.previous().is_some())
                 .then_some(Present::Previous)
         };
@@ -317,27 +297,22 @@ impl Client {
                 .renew(keeper, &sent, present, renewal::WAIT_FOR_RENEWAL)
                 .await;
             if let Some(token) = token {
-                if let Some(request) = with(&token) {
+                if let Some(request) = resend_with(&token) {
                     sent = token;
                     response = execute(request).await?;
                 }
             }
         }
-        if response.status().is_success() {
-            keeper.accepted(&sent).await;
+        if response.status().is_success() && checks_the_token(response.url()) {
+            keeper.forget_previous_once_accepted(&sent).await;
         }
-        if renew_with.is_none() && due(&response) && !refused(&response) {
-            // Without waiting: if another process is at it, there is nothing
-            // to do here.
+        if renew_with.is_none() && due(&response) && !refused_unhandled(&response) {
             self.renew(keeper, &sent, Present::Current, Duration::ZERO)
                 .await;
         }
         Ok(response)
     }
 
-    /// Renews the token whose secret is `sent`, and returns the secret to
-    /// use now, if there is one. A failure never fails the command: it is
-    /// reported once, on stderr.
     async fn renew(
         &self,
         keeper: &Keeper,
@@ -345,17 +320,14 @@ impl Client {
         present: Present,
         wait: Duration,
     ) -> Option<Secret> {
-        // A renewal gives the board a say in what this agent sends from now
-        // on, so it is asked only of a board known to be the token's: the one
-        // the token names, or the one whose certificate is pinned.
         let named = token_audience(sent.expose());
         let here = self.base.origin();
-        let at_home = named
+        let token_names_this_board = named
             .as_deref()
             .and_then(|named| Url::parse(named).ok())
             .is_some_and(|named| named.origin() == here);
-        if !at_home && self.fingerprint.is_none() {
-            self.note_renewal(&format!(
+        if !token_names_this_board && self.fingerprint.is_none() {
+            self.report_renewal_failure_once(&format!(
                 "the token names {}, not {}; set BOARD_URL to the board it names, or pin the \
                  board with BOARD_FINGERPRINT",
                 named.as_deref().map_or("no board".to_owned(), render::safe),
@@ -363,8 +335,6 @@ impl Client {
             ));
             return None;
         }
-        // Without the profile header: a renewal is the token's own, and a
-        // token bound to a profile refuses any other.
         let request = self
             .http
             .post(self.root(&["tokens", "renew"]))
@@ -380,8 +350,7 @@ impl Client {
             .build()
             .ok()?;
         let (keeper, http, sent) = (keeper.clone(), self.http.clone(), sent.clone());
-        // In a task of its own, which goes on if this request is given up.
-        let guard = renewal::in_flight().await;
+        let guard = renewal::hold_off_exit().await;
         let renewal = tokio::spawn(async move {
             let _guard = guard;
             keeper
@@ -391,15 +360,14 @@ impl Client {
         match renewal.await.ok()? {
             Ok(token) => token,
             Err(reason) => {
-                self.note_renewal(&reason);
+                self.report_renewal_failure_once(&reason);
                 None
             }
         }
     }
 
-    /// Says on stderr, once, why the token was not renewed.
-    fn note_renewal(&self, reason: &str) {
-        if !self.renewal_noted.swap(true, Ordering::AcqRel) {
+    fn report_renewal_failure_once(&self, reason: &str) {
+        if !self.renewal_failure_reported.swap(true, Ordering::AcqRel) {
             eprintln!("openboard: could not renew this token: {reason}");
         }
     }

@@ -776,13 +776,6 @@ fn a_trusted_board_never_goes_back_to_a_self_signed_certificate() {
     run(again.cli().arg("whoami")).ok();
 }
 
-// ---------------------------------------------------------------------------
-// Which board a token is renewed with
-// ---------------------------------------------------------------------------
-
-/// A stand-in for a board at `https://127.0.0.1`, with a certificate the test
-/// authority vouches for. It says every token is due, answers a renewal with
-/// `minted`, and records each request as its first line and bearer token.
 struct Due {
     hosted: Hosted,
     url: String,
@@ -860,7 +853,6 @@ impl Due {
         }
     }
 
-    /// `whoami` with `token` in the environment, and its kept secret, if any.
     fn whoami(&self, token: &str, url: &str, pin: bool) -> (Output, Option<String>) {
         self.whoami_in(&TempDir::new().unwrap(), token, url, pin)
     }
@@ -898,7 +890,6 @@ impl Due {
         (out, kept)
     }
 
-    /// The requests of the last command, as `(METHOD path, token)`.
     fn requests(&self) -> Vec<(String, String)> {
         let seen = self.seen.lock().unwrap();
         seen.iter()
@@ -918,8 +909,6 @@ fn a_token_is_renewed_only_with_the_board_it_names_or_a_pinned_one() {
     let renew = |token: &String| ("POST /v1/tokens/renew".to_owned(), token.clone());
     let whoami = |token: &String| ("GET /v1/whoami".to_owned(), token.clone());
 
-    // The board it names: renewed, then confirmed with the new secret, then
-    // the command again.
     let (_, kept) = board.whoami(&old, &board.url, false);
     assert_eq!(kept.as_ref(), Some(&new));
     assert_eq!(
@@ -927,7 +916,6 @@ fn a_token_is_renewed_only_with_the_board_it_names_or_a_pinned_one() {
         [whoami(&old), renew(&old), whoami(&new), whoami(&new)]
     );
 
-    // The same server under another name is not asked to renew.
     let other = board.url.replace("127.0.0.1", "localhost");
     let (out, kept) = board.whoami(&old, &other, false);
     assert_eq!(kept, None);
@@ -941,11 +929,9 @@ fn a_token_is_renewed_only_with_the_board_it_names_or_a_pinned_one() {
     assert!(out.stderr.contains("BOARD_FINGERPRINT"), "{}", out.stderr);
     assert!(!out.stderr.contains(&old), "{}", out.stderr);
 
-    // Unless its certificate is pinned.
     let (_, kept) = board.whoami(&old, &other, true);
     assert_eq!(kept.as_ref(), Some(&new));
 
-    // An answer that names another board, or none, is not kept or used.
     for elsewhere in [
         bind_token(&secret("2"), "https://elsewhere.example"),
         format!("obt_{}", secret("2")),
@@ -967,8 +953,6 @@ fn a_new_secret_that_could_not_be_saved_is_never_used() {
 
     let config = TempDir::new().unwrap();
     let renewed = config.path().join("renewed");
-    // Taking the temporary file away while the board renews makes the save
-    // fail, whoever runs the test.
     let board = Due::start(move |own| {
         for entry in std::fs::read_dir(&renewed).unwrap() {
             let path = entry.unwrap().path();

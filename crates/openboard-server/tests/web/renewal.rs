@@ -1,6 +1,3 @@
-//! Renewing an agent's token: the same credential gets a new secret and a
-//! later expiry.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::agents::worker;
@@ -28,7 +25,6 @@ fn now_ms() -> i64 {
     .unwrap()
 }
 
-/// A request for a token that lasts an hour and renews for a day.
 fn renewable_request() -> Value {
     let mut request = worker();
     request["ttl_secs"] = json!(HOUR);
@@ -52,8 +48,6 @@ fn id(token: &TokenMinted) -> &str {
 }
 
 impl Net {
-    /// A board, ada signed in and allowed `build/`, and a renewable token of
-    /// ada's agent.
     async fn renewal_board() -> (Self, Browser, TokenMinted) {
         let (board, _) = Net::agent_board().await;
         let ada = board.sign_in(ADA).await;
@@ -77,8 +71,6 @@ impl Net {
             .unwrap()
     }
 
-    /// Puts every renewable token past half of its lifetime, without moving
-    /// an expiry later.
     fn make_due(&self) {
         self.sql(&format!(
             "UPDATE credentials SET expires_ms = min(expires_ms, {})
@@ -87,7 +79,6 @@ impl Net {
         ));
     }
 
-    /// Renews a token that is made due first.
     async fn renewed(&self, token: &str) -> TokenMinted {
         self.make_due();
         let response = self.renew(token).await;
@@ -105,7 +96,6 @@ impl Net {
             .unwrap()
     }
 
-    /// Makes the token expire this long from now, or this long ago.
     fn expires_in(&self, token: &TokenMinted, ms: i64) {
         self.sql(&format!(
             "UPDATE credentials SET expires_ms = {} WHERE id = '{}'",
@@ -114,7 +104,6 @@ impl Net {
         ));
     }
 
-    /// Moves every replacement a minute and a second into the past.
     fn age_replaced_secrets(&self) {
         self.sql("UPDATE replaced_secrets SET replaced_ms = replaced_ms - 61000");
     }
@@ -133,8 +122,6 @@ impl Net {
         )) == 1
     }
 
-    /// The security log entries of one kind about one credential, as
-    /// `detail` texts.
     fn logged(&self, kind: &str, token: &TokenMinted) -> Vec<String> {
         operator::security_log(&self.data_dir(), None)
             .unwrap()
@@ -202,7 +189,6 @@ async fn a_renewed_token_never_expires_after_the_date_it_is_renewable_until() {
         Some(&credential.expires_at),
         credential.renewable_until.as_ref()
     );
-    // Past half of its lifetime, but another renewal would change nothing.
     let response = board.get_with(&renewed.token, "/v1/whoami").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!due(&response));
@@ -267,7 +253,6 @@ async fn only_a_renewable_token_can_renew() {
         .await;
         assert_eq!(board.token_status(token).await, StatusCode::OK);
     }
-    // A browser session is not a token.
     let response = board
         .browser(Method::POST, RENEW_PATH, &ada)
         .send()
@@ -275,8 +260,6 @@ async fn only_a_renewable_token_can_renew() {
         .unwrap();
     assert!(!due(&response));
     error_of(response, StatusCode::FORBIDDEN, codes::DERIVED_TOKEN).await;
-    // A fixed token past half of its life is not told to renew, and once
-    // expired it is refused like any other.
     board.expires_in(&fixed, 1000);
     assert!(!due(&board.get_with(&fixed.token, "/v1/whoami").await));
     board.expires_in(&fixed, -1000);
@@ -328,7 +311,6 @@ async fn a_replaced_secret_used_later_revokes_the_credential_and_its_children() 
             assert_eq!(board.token_status(token).await, StatusCode::UNAUTHORIZED);
         }
         assert_eq!(board.renew(&renewed.token).await.status(), 401);
-        // Once, however often it is tried.
         assert_eq!(board.token_status(&agent.token).await, 401);
         assert_eq!(
             board.logged("credential.revoked", &agent),
@@ -386,8 +368,6 @@ async fn two_renewals_with_one_secret_leave_one_working_token_and_revoke_nothing
     for _ in 0..10 {
         board.make_due();
         let (first, second) = tokio::join!(board.renew(&current), board.renew(&current));
-        // The loser of the race is refused. One that the board only saw after
-        // the other had won repeats the renewal, as after a lost answer.
         let mut issued = Vec::new();
         for response in [first, second] {
             if response.status() == StatusCode::OK {
@@ -441,7 +421,6 @@ async fn a_token_whose_owner_lost_all_access_is_not_renewed() {
     .unwrap();
     let agent = board.renewable(&ada).await;
     operator::ungrant(&board.data_dir(), &grant.id).unwrap();
-    // A grant outside the token's scope does not keep it alive either.
     board.allow("ops/", ADA, "read,post");
     error_of(
         board.renew(&agent.token).await,
@@ -449,12 +428,10 @@ async fn a_token_whose_owner_lost_all_access_is_not_renewed() {
         codes::FORBIDDEN,
     )
     .await;
-    // The refusal changed nothing.
     assert_eq!(board.token_status(&agent.token).await, StatusCode::OK);
     board.expires_in(&agent, -1000);
     assert_eq!(board.renew(&agent.token).await.status(), 403);
     assert_eq!(board.count("SELECT count(*) FROM replaced_secrets"), 0);
-    // One verb anywhere in the scope is enough.
     board.allow("build/deep", ADA, "read");
     board.renewed(&agent.token).await;
 }
@@ -469,11 +446,9 @@ async fn an_answer_says_a_token_is_due_past_half_of_its_life() {
     let response = board.get_with(&agent.token, "/v1/whoami").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(due(&response));
-    // A refusal that has nothing to do with the token's life says it too.
     let response = board.get_with(&agent.token, "/v1/nowhere").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(due(&response));
-    // Unknown and revoked tokens are told nothing.
     assert!(!due(&board.get_with("obt_nonsense", "/v1/whoami").await));
     board.sql(&format!(
         "UPDATE credentials SET revoked_ms = 1 WHERE id = '{}'",
@@ -491,8 +466,6 @@ async fn a_long_poll_that_ends_because_the_token_expired_says_it_is_due() {
         .json()
         .await
         .unwrap();
-    // Not due when the wait starts: the lifetime is made short, not the
-    // expiry near.
     board.sql(&format!(
         "UPDATE credentials SET renew_ttl_ms = 100, expires_ms = {} WHERE id = '{}'",
         now_ms() + 1000,
@@ -516,7 +489,6 @@ async fn an_open_stream_goes_on_across_a_renewal() {
         .await;
     assert_eq!(stream.status(), StatusCode::OK);
     let renewed = board.renewed(&agent.token).await;
-    // Several rechecks of the credential.
     tokio::time::sleep(Duration::from_millis(400)).await;
     let posted = board
         .post_as(
@@ -583,7 +555,6 @@ async fn a_renewable_token_is_asked_for_within_limits() {
         .await;
         assert!(error.error.message.contains(&said), "{error:?}");
     }
-    // The default lifetime counts when none is asked for.
     let mut request = worker();
     request["renew_secs"] = json!(8 * HOUR);
     assert_eq!(board.connect(&ada, request).await.status(), 400);
@@ -596,7 +567,6 @@ async fn a_renewable_token_is_asked_for_within_limits() {
     assert!(agent.info.credential.renewable_until.is_some());
     assert!(board.logged("token.derived", &agent)[0].contains("renewable until "));
 
-    // Neither an agent's token nor an agent of its own can ask.
     for parent in [&agent.token, &lead] {
         let error = error_of(
             board.mint_with(parent, request.clone()).await,
@@ -634,8 +604,6 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
     operator::revoke_credential(&data_dir, id(&doomed)).unwrap();
 
     let board = Net::start_in(dir).await;
-    // The board has a new port, so the old tokens name another board: that
-    // is what a move does, and nothing to do with the upgrade.
     assert_eq!(
         board.count("SELECT count(*) FROM credentials WHERE renewable_until_ms IS NOT NULL"),
         0
@@ -684,14 +652,11 @@ async fn replaced_secrets_are_forgotten_once_their_token_cannot_renew() {
     assert_eq!(board.count("SELECT count(*) FROM replaced_secrets"), 1);
 }
 
-/// The answer of a renewal that never arrived: the board renewed, and the
-/// agent still holds the old secret.
 #[tokio::test]
 async fn a_lost_renewal_answer_does_not_cost_the_token() {
     let (board, _, agent) = Net::renewal_board().await;
     let s0 = &agent.token;
     let s1 = board.renewed(s0).await.token;
-    // Refused and told to renew, however long ago it was replaced.
     for _ in 0..2 {
         let response = board.get_with(s0, "/v1/whoami").await;
         assert!(due(&response));
@@ -699,7 +664,6 @@ async fn a_lost_renewal_answer_does_not_cost_the_token() {
         board.age_replaced_secrets();
     }
     assert!(!board.revoked(&agent));
-    // It renews again, though the new secret is nowhere near due.
     let response = board.renew(s0).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!due(&response));
@@ -707,21 +671,18 @@ async fn a_lost_renewal_answer_does_not_cost_the_token() {
     let details = board.logged("token.renewed", &agent);
     assert_eq!(details.len(), 2);
     assert!(details[1].contains("never used"), "{details:?}");
-    // The secret in between is refused and revokes nothing.
     board.age_replaced_secrets();
     let response = board.get_with(&s1, "/v1/whoami").await;
     assert!(!due(&response));
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(board.renew(&s1).await.status(), 401);
     assert!(!board.revoked(&agent));
-    // Lost again, and then it arrives.
     let response = board.renew(s0).await;
     assert_eq!(response.status(), StatusCode::OK);
     let s3 = response.json::<TokenMinted>().await.unwrap().token;
     assert_eq!(board.token_status(&s2).await, StatusCode::UNAUTHORIZED);
     assert!(!board.revoked(&agent));
     assert_eq!(board.token_status(&s3).await, StatusCode::OK);
-    // Now the old secret is one like any other.
     board.age_replaced_secrets();
     let response = board.get_with(s0, "/v1/whoami").await;
     assert!(!due(&response));
@@ -732,12 +693,10 @@ async fn a_lost_renewal_answer_does_not_cost_the_token() {
 async fn the_grace_of_the_old_secret_starts_when_the_new_one_is_first_used() {
     let (board, _, agent) = Net::renewal_board().await;
     let s0 = &agent.token;
-    // The answer is lost, and it is long before the agent asks again.
     board.renewed(s0).await;
     board.age_replaced_secrets();
     let s2 = board.renewed(s0).await.token;
     assert_eq!(board.token_status(&s2).await, StatusCode::OK);
-    // Another process of the agent was still sending the old one.
     assert_eq!(board.token_status(s0).await, StatusCode::UNAUTHORIZED);
     assert!(!board.revoked(&agent));
     board.age_replaced_secrets();
@@ -746,8 +705,42 @@ async fn the_grace_of_the_old_secret_starts_when_the_new_one_is_first_used() {
 }
 
 #[tokio::test]
+async fn first_use_restarts_the_grace_of_secrets_overtaken_since_the_previous_one_only() {
+    let (board, _, agent) = Net::renewal_board().await;
+    let s0 = &agent.token;
+    let overtaken = board.renewed(s0).await.token;
+    board.age_replaced_secrets();
+    board.renewed(s0).await;
+    board.age_replaced_secrets();
+    let current = board.renewed(s0).await.token;
+    assert_eq!(board.token_status(&current).await, StatusCode::OK);
+    assert_eq!(
+        board.token_status(&overtaken).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(!board.revoked(&agent));
+    board.age_replaced_secrets();
+    assert_eq!(
+        board.token_status(&overtaken).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(board.revoked(&agent));
+
+    let (board, _, agent) = Net::renewal_board().await;
+    let confirmed = board.renewed(&agent.token).await.token;
+    assert_eq!(board.token_status(&confirmed).await, StatusCode::OK);
+    board.age_replaced_secrets();
+    let next = board.renewed(&confirmed).await.token;
+    assert_eq!(board.token_status(&next).await, StatusCode::OK);
+    assert_eq!(
+        board.token_status(&agent.token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(board.revoked(&agent));
+}
+
+#[tokio::test]
 async fn the_old_secret_repeats_a_renewal_only_until_the_new_one_is_accepted() {
-    // The renew route accepts it too, even to say that it is not due.
     let (board, _, agent) = Net::renewal_board().await;
     let renewed = board.renewed(&agent.token).await;
     error_of(
@@ -760,7 +753,6 @@ async fn the_old_secret_repeats_a_renewal_only_until_the_new_one_is_accepted() {
     assert_eq!(board.renew(&agent.token).await.status(), 401);
     assert!(board.revoked(&agent));
 
-    // Expired, it is not accepted by anything but a renewal.
     let (board, _, agent) = Net::renewal_board().await;
     let renewed = board.renewed(&agent.token).await;
     board.expires_in(&renewed, -1000);
@@ -786,8 +778,6 @@ async fn a_secret_replaced_two_renewals_ago_revokes_nothing_until_the_current_on
 
 #[tokio::test]
 async fn a_thief_who_uses_what_a_stolen_secret_got_is_found_out() {
-    // The agent renewed but has not used the answer, and may hold either the
-    // secret it sent or the one it got.
     for agent_holds_the_new_one in [false, true] {
         let (board, _, agent) = Net::renewal_board().await;
         let s1 = board.renewed(&agent.token).await.token;
@@ -821,7 +811,6 @@ async fn a_thief_who_never_uses_what_a_stolen_secret_got_locks_nobody_out() {
 
 #[tokio::test]
 async fn repeating_a_renewal_passes_the_same_checks_as_renewing() {
-    // Revoked: the token, its agent, or its owner.
     for revoked in ["token", "agent", "owner"] {
         let (board, ada, agent) = Net::renewal_board().await;
         board.renewed(&agent.token).await;
@@ -841,7 +830,6 @@ async fn repeating_a_renewal_passes_the_same_checks_as_renewing() {
         assert!(!due(&response), "{revoked}");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{revoked}");
     }
-    // Past its date: refused, however late, and nothing is revoked.
     let (board, _, agent) = Net::renewal_board().await;
     board.renewed(&agent.token).await;
     board.age_replaced_secrets();
@@ -857,7 +845,6 @@ async fn repeating_a_renewal_passes_the_same_checks_as_renewing() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     assert!(!board.revoked(&agent));
-    // The owner lost all access.
     let (board, _) = Net::agent_board().await;
     let ada = board.sign_in(ADA).await;
     let grant = operator::grant(
@@ -914,7 +901,6 @@ async fn a_renewable_token_lasts_at_least_ten_minutes() {
     request["ttl_secs"] = json!(MIN_RENEWABLE_TTL_SECS);
     let response = board.connect(&ada, request).await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    // A token that does not renew may still be short.
     let mut fixed = worker();
     fixed["ttl_secs"] = json!(60);
     let response = board.connect(&ada, fixed).await;
