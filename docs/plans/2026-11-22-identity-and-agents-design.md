@@ -735,13 +735,13 @@ The author of this plan also confirmed the ownership rule that #23 built: an
 agent belongs to the person, not to a login. Requirement 6 in section 8 was
 reworded after the maintainer's review, so an agent can act on an approval.
 
+A person's agent keeps the handle that 0.6.0 writes, `ada@example.com/worker`.
+The machine shows in the token listing only. This replaces the earlier
+proposal, "worker-1 (laptop) via ada@example.com".
+
 ### Open
 
-1. **How a person's agent is named.** 0.6.0 writes `ada@example.com/worker`.
-   This plan first proposed "worker-1 (laptop) via ada@example.com", and
-   ROADMAP.md has a similar form. Proposed: keep the shipped handle, and show
-   the machine in the token listing only.
-2. **Order of the remaining steps.** Section 11 proposes one.
+**Order of the remaining steps.** Section 11 proposes one.
 
 ## 11. Implementation order
 
