@@ -162,7 +162,6 @@ impl Net {
         Self::start_on(TempDir::new().unwrap(), network, tweak).await
     }
 
-    /// A network board on a data directory that may hold one already.
     async fn start_in(dir: TempDir) -> Self {
         Self::start_on(dir, true, |config| config.open = false).await
     }

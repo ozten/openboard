@@ -1,19 +1,11 @@
-// The Agents dialog: a signed-in person connects an agent of their own,
-// adds a machine to one, and revokes a machine or a whole agent.
-//
-// A token exists in one answer and nowhere else. It is held only by the
-// result view's text box, which is emptied when the dialog closes.
-
 import * as api from "./api.js";
 import { h, keepFocus, timeElement } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
 
 const HOUR = 3600;
 const DAY = 24 * HOUR;
-/** The lifetimes offered, up to the longest the operator allows. */
 const LIFETIMES = [HOUR, 8 * HOUR, DAY, 7 * DAY, 30 * DAY, 90 * DAY];
 const DEFAULT_LIFETIME = 8 * HOUR;
-/** At most this many channels are offered as buttons. */
 const MAX_SUGGESTIONS = 12;
 
 function plural(count, unit) {
@@ -30,22 +22,18 @@ function durationText(seconds) {
   return seconds >= 60 ? plural(Math.floor(seconds / 60), "minute") : plural(seconds, "second");
 }
 
-/** The lifetimes a person may choose under the operator's limit. */
 function lifetimes(max) {
   const allowed = LIFETIMES.filter((seconds) => seconds < max);
   return [...allowed, max];
 }
 
-/** `value` as one word of a POSIX shell, as the CLI writes it. */
 function shellQuote(value) {
   return /^[A-Za-z0-9_\-./:=@%+,]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-/** The lines `openboard agent token` prints for the agent's shell. */
 function shellLines(minted, { url, fingerprint }) {
   return [
     `export BOARD_URL=${shellQuote(url)}`,
-    // A pin left over from another board would refuse this one.
     fingerprint ? `export BOARD_FINGERPRINT=${shellQuote(fingerprint)}` : "unset BOARD_FINGERPRINT",
     `export BOARD_TOKEN=${shellQuote(minted.token)}`,
     `export BOARD_NAME=${shellQuote(minted.board)}`,
@@ -54,23 +42,15 @@ function shellLines(minted, { url, fingerprint }) {
   ].join("\n");
 }
 
-/** The channel patterns in a text box, separated by spaces or commas. */
 function patternsIn(text) {
   return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
 }
 
-/**
- * Whether the agent minted `token` itself. The board records the scope such
- * a token asked for, which can be wider than what it gets.
- */
+// The board stores the scope a token asked for, which can be wider than what it gets.
 function mintedByAgent(agent, token) {
   return agent.tokens.some((other) => other.credential.id === token.credential.parent);
 }
 
-/**
- * `getSession` is the signed-in session, or null. `getBoard` and
- * `getChannels` say what is on screen, for the board a new agent works on.
- */
 export function createAgentsView({ getSession, getBoard, getChannels }) {
   const byId = (id) => document.getElementById(id);
   const el = {
@@ -101,15 +81,10 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     copyStatus: byId("agent-copy-status"),
     done: byId("agent-done"),
   };
-  /** The last `AgentList`, or null before it was read. */
   let listing = null;
-  /** The board the form connects to. It stays the same while the form is open. */
   let board = null;
-  /** What is asking to be confirmed: an agent's or a token's ID. */
   let confirming = null;
-  /** True while a token is being minted: closing now would lose it. */
   let minting = false;
-  /** Goes up when the dialog closes, so that late answers are dropped. */
   let visit = 0;
 
   const boxes = () => [...el.verbs.querySelectorAll("input[type=checkbox]")];
@@ -130,7 +105,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     render();
   }
 
-  /** Reads the agents again. Returns whether the answer is on screen. */
   async function refresh() {
     const current = visit;
     try {
@@ -159,7 +133,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     await refresh();
   }
 
-  /** Closes the dialog and forgets everything in it, the token first. */
   function close() {
     visit += 1;
     minting = false;
@@ -177,8 +150,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.suggestions.replaceChildren();
     el.dialog.close();
   }
-
-  // ----- The list --------------------------------------------------------
 
   function render() {
     el.connect.disabled = !listing;
@@ -237,10 +208,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     );
   }
 
-  /**
-   * One live token, listed as `name`. `of` is what holds it, for the revoke
-   * question, and `minted` says that the agent made it.
-   */
   function tokenItem(token, { of, name, minted = false }) {
     const { credential } = token;
     const which = credential.agent_id ? `${of} on ${name}` : `${of} ${name}`;
@@ -312,7 +279,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
             if (current !== visit) {
               return;
             }
-            // Ended meanwhile, here or elsewhere: the list will show it.
             if (error.status !== 404) {
               answered();
               showError(el.error, error);
@@ -357,9 +323,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     );
   }
 
-  // ----- Connecting ------------------------------------------------------
-
-  /** Opens the form, for a new agent or for another machine of `agent`. */
   function openForm(agent = null) {
     board = getBoard();
     el.form.reset();
@@ -384,7 +347,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.lifetime.value = String(Math.min(DEFAULT_LIFETIME, max));
   }
 
-  /** A button for each top-level part of the board, and one for all of it. */
   function fillSuggestions() {
     const roots = [...new Set(getChannels().map((channel) => channel.path.split("/")[0]))].sort();
     const patterns = [...roots.slice(0, MAX_SUGGESTIONS).map((root) => `${root}/`), "*"];
@@ -404,11 +366,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     );
   }
 
-  /**
-   * Starts the form from what the person last gave the agent on this board,
-   * when the form can say it: the same verbs in every channel. What the agent
-   * asked for in a token of its own making is not a choice of the person's.
-   */
   function copyScope(agent) {
     const last = agent.tokens.filter((token) => token.board === board && !mintedByAgent(agent, token)).at(-1);
     if (!last) {
@@ -504,7 +461,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   }
 
   async function backToList() {
-    // The form may have failed after the board had acted, so read again.
     showList();
     el.title.focus();
     await refresh();
@@ -521,7 +477,6 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
       close();
     }
   });
-  // A browser may close a dialog without asking, on a second Escape.
   el.dialog.addEventListener("close", () => {
     if (listing) {
       close();
