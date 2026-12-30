@@ -435,17 +435,19 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   removal, so it must also pass what removing the grant takes. A manager whose
   own authority expires cannot extend the grant that gives it.
 - **Previewing** a change (`POST /v1/boards/{board}/grants/preview`) takes
-  what the change takes and is refused as it would be. It writes nothing.
+  what the change takes and is refused as it would be. It writes nothing. It
+  compares the access before and after now and each time a grant ends.
 - **Issued grants outlive their issuer.** Revoking the administrator who
   made a grant does not remove it. The grant log records who made each one.
   (Tokens are the opposite: they end with their parent.)
-- **Admin self-grants are visible (Z9).** A grant that gives its own issuer
-  `read` somewhere they could not read before posts a notice, written as the
-  issuer and labelled `board.notice=access_granted`, in each existing channel
-  it opens. Changing or removing a grant does the same when it gives the
-  person who did it `read` somewhere they could not read before. The notice cannot be turned
-  off, and a message labelled `board.notice` cannot be edited or deleted by
-  anyone, its author and holders of `delete` included.
+- **Admin self-grants are visible (Z9).** Adding, changing or removing a grant
+  posts a notice when it gives the person who did it `read` somewhere they
+  would not have had it: at once, or later, when a grant ends. The access
+  before and after the change is compared now and at each such end. The notice
+  is posted at the change, written as that person and labelled
+  `board.notice=access_granted`, in each existing channel it opens. It cannot
+  be turned off, and a message labelled `board.notice` cannot be edited or
+  deleted by anyone, its author and holders of `delete` included.
 
 ## Private channels (Z7)
 
@@ -539,11 +541,20 @@ as they do to `openboard grant`.
 
 Before anything is saved, the page shows what the change does: at its pattern,
 and at each narrower one inside it where the access differs. For a group it
-describes a member with no grant of its own. The page asks a second time when
-the change would end your own right to manage there, leave nobody managing
-the whole board, or give you `read` where you have none. The first two are
-allowed, and only the operator can then restore the right, on the board's
-host.
+describes a member with no grant of its own that reaches there. It adds your
+own access where that differs, because a grant to a group at a narrower place
+replaces its members' own wider grants. If you manage `*`, it names each other
+principal with a grant on the board whose access differs, up to 50, and says
+when there are more. Otherwise it names nobody else, and says when someone
+whose grants you do not see is affected. A grant with an end also shows what
+happens when it ends.
+
+The page asks a second time when, now or once a grant ends, the change would
+end your own right to manage there, leave nobody managing the whole board,
+take `read` from you, or give it to you where you would not have had it. All
+are allowed. Where only your own right to manage ends, someone else who
+manages there, or the operator, can restore it. Where nobody manages the whole
+board, only the operator can, on the board's host.
 
 **Check access** shows what one person or agent may do in one channel. It goes
 by the grants, so it does not say whether that person or agent has since been

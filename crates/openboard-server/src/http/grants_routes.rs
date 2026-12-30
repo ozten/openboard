@@ -315,17 +315,23 @@ pub(super) async fn preview_grant(
                 .preview_grants(&board, &writer, &issuer, &request)
         })
         .await?;
-    Ok(Json(GrantPreview {
-        effects: forecast
-            .effects
+    let listed = |effects: Vec<(String, grants::Effect)>| {
+        effects
             .into_iter()
             .map(|(who, effect)| GrantEffect {
                 who,
                 pattern: effect.pattern.to_string(),
                 before: effect.before.to_string(),
                 after: effect.after.to_string(),
+                varies: effect.varies,
             })
-            .collect(),
+            .collect()
+    };
+    Ok(Json(GrantPreview {
+        effects: listed(forecast.effects),
+        ending: listed(forecast.ending),
+        others_affected: forecast.others_affected,
+        loses_read: forecast.loses_read,
         opens_reading: forecast.opens_reading,
         loses_manage: forecast.loses_manage,
         leaves_unmanaged: forecast.leaves_unmanaged,

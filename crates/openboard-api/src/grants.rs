@@ -137,22 +137,38 @@ pub struct GrantEffect {
     pub pattern: String,
     pub before: String,
     pub after: String,
+    /// Somewhere narrower inside `pattern` the access afterwards is not
+    /// `after`.
+    #[serde(default)]
+    pub varies: bool,
 }
 
 /// What a change of grants would do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantPreview {
     /// For each one the grant is for: the grant's pattern, and each narrower
-    /// place inside it where the access differs.
+    /// place inside it where the access differs. Then, where their access
+    /// differs, the caller, and for a caller who manages `*` each other
+    /// principal with a grant on the board.
     pub effects: Vec<GrantEffect>,
-    /// The caller would gain `read` somewhere it had none.
+    /// What changes when the added or changed grant ends, listed the same
+    /// way, from just before that moment to it. Empty without an end.
+    #[serde(default)]
+    pub ending: Vec<GrantEffect>,
+    /// The flags compare the grants before and after the change at the same
+    /// moment, now and each time a grant ends. The caller would gain `read`
+    /// somewhere it had none.
     pub opens_reading: bool,
-    /// The caller could no longer manage grants at the grant's pattern, now
-    /// or when the changed grant ends.
+    /// The caller would lose `read` somewhere.
+    #[serde(default)]
+    pub loses_read: bool,
+    /// The caller could no longer manage grants at the grant's pattern.
     pub loses_manage: bool,
-    /// Nobody would manage the whole board, now or when the changed grant
-    /// ends.
+    /// Nobody would manage the whole board.
     pub leaves_unmanaged: bool,
+    /// Principals that are not listed are affected too.
+    #[serde(default)]
+    pub others_affected: bool,
 }
 
 /// What adding, changing or removing a grant did.

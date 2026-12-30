@@ -2,7 +2,7 @@
 //! the grants a new board starts with, and the snapshot requests are
 //! authorized against. The rules themselves are in [`crate::grants`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -355,6 +355,99 @@ pub(crate) fn principal_by_handle(
     })
 }
 
+/// The most principals a preview names besides the grantee and the caller.
+const MAX_OTHERS: usize = 50;
+
+/// Whose access a preview describes.
+struct Affected {
+    /// The name, the subject, and whether the grant is for it.
+    listed: Vec<(String, crate::grants::Subject, bool)>,
+    /// Someone affected is not listed.
+    others_affected: bool,
+}
+
+/// The grantee, the caller if affected, and the other principals with a grant
+/// on the board that are. Only a caller who manages `*`, and so sees every
+/// grant, is told their names. Anyone else is told only whether one with a
+/// grant it does not see is affected.
+fn affected(
+    conn: &Connection,
+    applied: &Applied,
+    by: &super::Writer,
+    issuer: &IssuerSpec,
+    now: i64,
+) -> super::Result<Affected> {
+    use crate::grants::{affects, authority, subjects_of, Subject};
+    use openboard_api::ActorKind;
+    let (before, after) = (&applied.before, &applied.after);
+    let grant = &applied.grant.grant;
+    let subject_of = |id: &str| -> rusqlite::Result<Option<Subject>> {
+        Ok(principal_kind(conn, id)?.map(|kind| Subject {
+            id: id.to_owned(),
+            kind,
+        }))
+    };
+    let grantee = match &grant.grantee {
+        Grantee::Principal(id) => subject_of(id)?,
+        _ => None,
+    };
+    let mut listed: Vec<(String, Subject, bool)> = subjects_of(&grant.grantee, grantee.as_ref())
+        .into_iter()
+        .map(|subject| {
+            let who = match (&grant.grantee, subject.kind) {
+                (Grantee::Everyone, ActorKind::Person) => "people".to_owned(),
+                (Grantee::Everyone, ActorKind::Agent) => "agents".to_owned(),
+                (Grantee::Everyone, _) => "services".to_owned(),
+                _ => grantee_name(&applied.grant),
+            };
+            (who, subject, true)
+        })
+        .collect();
+    let caller = &issuer.subject;
+    let is_grantee = grantee.as_ref().is_some_and(|one| one.id == caller.id);
+    if !is_grantee && affects(before, after, caller, &grant.pattern, now) {
+        listed.push((by.actor.handle.clone(), caller.clone(), false));
+    }
+    let manages = |pattern: &Pattern| {
+        issuer.check(|iss| authority(before, iss, pattern, Verbs::NONE, now).is_ok())
+    };
+    let names_others = manages(&Pattern::Board);
+    let mut others: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    for stored in applied.stored.iter().chain([&applied.grant]) {
+        let Grantee::Principal(id) = &stored.grant.grantee else {
+            continue;
+        };
+        if *id == caller.id || grantee.as_ref().is_some_and(|one| one.id == *id) {
+            continue;
+        }
+        let name = stored.grantee_handle.as_deref().unwrap_or(id);
+        *others.entry((name, id)).or_default() |= !manages(&stored.grant.pattern);
+    }
+    let mut named = 0;
+    let mut others_affected = false;
+    for ((name, id), unseen) in others {
+        if !names_others && !unseen {
+            continue;
+        }
+        let Some(subject) = subject_of(id)? else {
+            continue;
+        };
+        if !affects(before, after, &subject, &grant.pattern, now) {
+            continue;
+        }
+        if names_others && named < MAX_OTHERS {
+            named += 1;
+            listed.push((name.to_owned(), subject, false));
+        } else {
+            others_affected = true;
+        }
+    }
+    Ok(Affected {
+        listed,
+        others_affected,
+    })
+}
+
 fn principal_kind(
     conn: &Connection,
     id: &str,
@@ -484,13 +577,18 @@ pub(crate) struct GrantOutcome {
 pub(crate) struct GrantForecast {
     /// With the name of whose access each one is.
     pub effects: Vec<(String, crate::grants::Effect)>,
+    pub ending: Vec<(String, crate::grants::Effect)>,
+    pub others_affected: bool,
     pub opens_reading: bool,
+    pub loses_read: bool,
     pub loses_manage: bool,
     pub leaves_unmanaged: bool,
 }
 
 /// A change checked and written in a transaction that is not committed yet.
 struct Applied {
+    /// The grants before the change, as stored.
+    stored: Vec<StoredGrant>,
     before: Vec<Grant>,
     after: Vec<Grant>,
     /// The grant added, the replacement, or the one removed.
@@ -610,6 +708,7 @@ fn apply(
         }
     };
     Ok(Applied {
+        stored,
         before,
         after,
         grant,
@@ -666,8 +765,8 @@ fn notice_text(by: &str, request: &GrantRequest, applied: &Applied) -> String {
         ),
     };
     format!(
-        "**Admin access:** {by} {did}, so they can now read this channel. The board posts \
-         this notice whenever an administrator {rest}, and it cannot be turned off."
+        "**Admin access:** {by} {did}, so they can read this channel, now or once a grant \
+         ends. The board posts this notice whenever an administrator {rest}, and it cannot be turned off."
     )
 }
 
@@ -722,14 +821,13 @@ fn post_notices(
     after: &[Grant],
     text: &str,
 ) -> super::Result<(Vec<String>, Option<i64>)> {
-    use crate::grants::{evaluate, Verb};
+    use crate::grants::{opens_reading, Pattern};
     let now = now_ms();
     let mut notices = Vec::new();
     let mut seq = None;
     for channel in channel_paths(tx, board.id)? {
-        let was = evaluate(before, subject, &channel, now);
-        let is = evaluate(after, subject, &channel, now);
-        if was.verbs.contains(Verb::Read) || !is.verbs.contains(Verb::Read) {
+        let here = Pattern::Channel(channel.clone());
+        if opens_reading(before, after, subject, &here, now).is_empty() {
             continue;
         }
         let inserted = super::insert_message(
@@ -805,46 +903,50 @@ impl super::Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
-        let Applied {
-            before,
-            after,
-            grant: stored,
-            ..
-        } = apply(&tx, board.id, by, issuer, request, now)?;
-        let grant = &stored.grant;
-        let principal = match &grant.grantee {
-            Grantee::Principal(id) => principal_kind(&tx, id)?.map(|kind| rules::Subject {
-                id: id.clone(),
-                kind,
-            }),
-            _ => None,
-        };
-        let subjects = rules::subjects_of(&grant.grantee, principal.as_ref());
-        let effects = rules::effects(&before, &after, &grant.pattern, &subjects, now)
-            .into_iter()
-            .map(|effect| {
-                let who = match (&grant.grantee, effect.subject.kind) {
-                    (Grantee::Everyone, openboard_api::ActorKind::Person) => "people".to_owned(),
-                    (Grantee::Everyone, openboard_api::ActorKind::Agent) => "agents".to_owned(),
-                    (Grantee::Everyone, _) => "services".to_owned(),
-                    _ => grantee_name(&stored),
-                };
-                (who, effect)
-            })
-            .collect();
+        let applied = apply(&tx, board.id, by, issuer, request, now)?;
+        let (before, after) = (&applied.before, &applied.after);
+        let grant = &applied.grant.grant;
         let end = match request {
             GrantRequest::Remove { .. } => None,
             _ => grant.expires_at,
         };
+        let Affected {
+            listed,
+            others_affected,
+        } = affected(&tx, &applied, by, issuer, now)?;
+        let mut effects = Vec::new();
+        let mut ending = Vec::new();
+        for (who, subject, is_grantee) in listed {
+            let one = std::slice::from_ref(&subject);
+            let shown = |effect: &rules::Effect| is_grantee || effect.before != effect.after;
+            let named = |effect| (who.clone(), effect);
+            effects.extend(
+                rules::effects(before, after, &grant.pattern, one, now)
+                    .into_iter()
+                    .filter(shown)
+                    .map(named),
+            );
+            if let Some(end) = end {
+                ending.extend(
+                    rules::ending(after, &grant.pattern, one, end, now)
+                        .into_iter()
+                        .filter(shown)
+                        .map(named),
+                );
+            }
+        }
+        let caller = &issuer.subject;
         let opens_reading =
-            !rules::opens_reading(&before, &after, &issuer.subject, &grant.pattern, now).is_empty();
-        let loses_manage =
-            issuer.check(|iss| rules::loses_manage(&before, &after, iss, &grant.pattern, end, now));
+            !rules::opens_reading(before, after, caller, &grant.pattern, now).is_empty();
         Ok(GrantForecast {
             effects,
+            ending,
+            others_affected,
             opens_reading,
-            loses_manage,
-            leaves_unmanaged: rules::leaves_unmanaged(&before, &after, &grant.pattern, end, now),
+            loses_read: rules::loses_read(before, after, caller, &grant.pattern, now),
+            loses_manage: issuer
+                .check(|iss| rules::loses_manage(before, after, iss, &grant.pattern, now)),
+            leaves_unmanaged: rules::leaves_unmanaged(before, after, &grant.pattern, now),
         })
     }
 

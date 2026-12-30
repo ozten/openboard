@@ -384,6 +384,14 @@ async fn an_area_manager_changes_only_within_what_it_holds() {
             codes::NO_AUTHORITY,
         )
         .await;
+        if message.contains("expire") {
+            let end = refused.error.message.rsplit_once('(').unwrap().1;
+            assert!(
+                end.ends_with("Z)") && end.contains('T'),
+                "{}",
+                refused.error.message
+            );
+        }
         assert!(
             refused.error.message.contains(message),
             "{}",
@@ -516,9 +524,12 @@ async fn a_preview_tells_the_effect_and_changes_nothing() {
         [
             "people ops/ none > none",
             "agents ops/ none > none",
-            "services ops/ none > none"
+            "services ops/ none > none",
+            "admin ops/ all > none",
+            "worker ops/ read,post > none",
         ]
     );
+    assert!(everyone.loses_read && !everyone.others_affected);
 
     let own = before.iter().find(|g| g.grantee == "admin").unwrap();
     for body in [
@@ -533,6 +544,114 @@ async fn a_preview_tells_the_effect_and_changes_nothing() {
 
     assert_eq!(all_grants(&board, &admin).await, before);
     assert_eq!(last().await, events);
+}
+
+async fn notices_of(response: reqwest::Response) -> usize {
+    assert!(response.status().is_success(), "{}", response.status());
+    response.json::<GrantChanged>().await.unwrap().notices.len()
+}
+
+#[tokio::test]
+async fn reading_that_starts_when_a_grant_ends_is_announced_at_the_change() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.grant("*", "admin", "all");
+    board.posted(&admin, "hr/pay", "payroll").await;
+    board.posted(&admin, "ops/run", "rota").await;
+
+    let shut = board.grant("hr/", "admin", "none");
+    let change = json!({ "change": { "id": shut, "expires_in_secs": 3600 } });
+    let told = previewed(&board, &admin, change).await;
+    assert!(told.opens_reading && !told.loses_read);
+    assert_eq!(effects(&told), ["admin hr/ none > none"]);
+    assert_eq!(
+        told.ending
+            .iter()
+            .map(|e| format!("{} {} {} > {}", e.who, e.pattern, e.before, e.after))
+            .collect::<Vec<_>>(),
+        ["admin hr/ none > all"]
+    );
+    let changed = put_grant(&board, &admin, &shut, json!({ "expires_in_secs": 3600 })).await;
+    assert_eq!(notices_of(changed).await, 1);
+
+    let closed = board.grant("ops/", "everyone", "none");
+    let own =
+        json!({ "pattern": "ops/", "grantee": "admin", "verbs": "none", "expires_in_secs": 3600 });
+    let added = board
+        .post_json(&admin, "/v1/boards/general/grants", own)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notices_of(added).await, 0);
+    let removal = json!({ "remove": { "id": closed } });
+    assert!(previewed(&board, &admin, removal).await.opens_reading);
+    let removed = board
+        .http
+        .delete(board.at(&format!("/v1/boards/general/grants/{closed}")))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notices_of(removed).await, 1);
+}
+
+#[tokio::test]
+async fn a_board_left_to_a_manager_who_ends_is_left_unmanaged() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("other").await;
+    let own = board.grant("*", "admin", "all");
+    operator::grant(
+        &board.data_dir(),
+        "general",
+        "*",
+        "other",
+        "all",
+        Some(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let told = previewed(&board, &admin, json!({ "remove": { "id": own } })).await;
+    assert!(told.leaves_unmanaged && told.loses_manage);
+}
+
+#[tokio::test]
+async fn a_preview_names_others_only_to_who_manages_the_board() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    let lead = board.enrol("lead").await;
+    board.enrol("worker").await;
+    board.enrol("inside").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "worker", "read,post");
+    board.grant("build/", "lead", "read,grant.manage");
+    board.grant("build/x", "inside", "read");
+    let new = json!({ "add": { "pattern": "build/", "grantee": "agents", "verbs": "read" } });
+
+    let all = previewed(&board, &admin, new.clone()).await;
+    assert_eq!(
+        effects(&all),
+        [
+            "agents build/ none > read",
+            "agents build/x none > read",
+            "admin build/ all > read",
+            "admin build/x all > read",
+            "inside build/ none > read",
+            "worker build/ read,post > read",
+            "worker build/x read,post > read",
+        ]
+    );
+    assert!(!all.others_affected);
+    assert!(!all.effects[0].varies);
+
+    let some = previewed(&board, &lead, new).await;
+    assert_eq!(
+        effects(&some),
+        ["agents build/ none > read", "agents build/x none > read"]
+    );
+    assert!(some.others_affected);
+
+    let own = json!({ "add": { "pattern": "build/", "grantee": "inside", "verbs": "post" } });
+    assert!(!previewed(&board, &lead, own).await.others_affected);
 }
 
 #[tokio::test]

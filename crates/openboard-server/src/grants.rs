@@ -739,10 +739,58 @@ fn regions(before: &[Grant], after: &[Grant], pattern: &Pattern, now: i64) -> Ve
     narrower
 }
 
+/// `now` and each later moment at which one of `grants` ends. No access that
+/// they decide changes between two of them.
+fn moments<'a>(grants: impl Iterator<Item = &'a Grant>, now: i64) -> Vec<i64> {
+    let mut moments: Vec<i64> = grants
+        .filter_map(|grant| grant.expires_at)
+        .filter(|end| *end > now)
+        .collect();
+    moments.push(now);
+    moments.sort_unstable();
+    moments.dedup();
+    moments
+}
+
+/// The moments at which `subject`'s access under either set can change.
+fn moments_for(before: &[Grant], after: &[Grant], subject: &Subject, now: i64) -> Vec<i64> {
+    let applying = before
+        .iter()
+        .chain(after)
+        .filter(|grant| grant.grantee.applies_to(subject));
+    moments(applying, now)
+}
+
+/// The regions at and inside `pattern` where, at `now` or a later moment,
+/// `differs` holds of `subject`'s verbs before and after at that moment.
+fn regions_where(
+    before: &[Grant],
+    after: &[Grant],
+    subject: &Subject,
+    pattern: &Pattern,
+    now: i64,
+    differs: impl Fn(Verbs, Verbs) -> bool,
+) -> Vec<Pattern> {
+    let moments = moments_for(before, after, subject, now);
+    regions(before, after, pattern, now)
+        .into_iter()
+        .filter(|region| {
+            let probe = probe(region);
+            moments.iter().any(|&at| {
+                differs(
+                    evaluate(before, subject, &probe, at).verbs,
+                    evaluate(after, subject, &probe, at).verbs,
+                )
+            })
+        })
+        .collect()
+}
+
 /// The patterns at which going from `before` to `after`, by a change at
-/// `pattern`, gives `subject` `read` where it had none: one per region of the
-/// board, each named by its pattern. An administrator's change that does so
-/// for themselves announces itself there (Z9).
+/// `pattern`, gives `subject` `read` where it would have had none, now or once
+/// a grant ends: one per region of the board, each named by its pattern. An
+/// administrator's change that does so for themselves announces itself there
+/// (Z9).
 pub fn opens_reading(
     before: &[Grant],
     after: &[Grant],
@@ -750,18 +798,36 @@ pub fn opens_reading(
     pattern: &Pattern,
     now: i64,
 ) -> Vec<Pattern> {
-    let reads = |grants, probe: &str| {
-        evaluate(grants, subject, probe, now)
-            .verbs
-            .contains(Verb::Read)
-    };
-    regions(before, after, pattern, now)
-        .into_iter()
-        .filter(|region| {
-            let probe = probe(region);
-            !reads(before, &probe) && reads(after, &probe)
-        })
-        .collect()
+    regions_where(before, after, subject, pattern, now, |was, is| {
+        !was.contains(Verb::Read) && is.contains(Verb::Read)
+    })
+}
+
+/// Whether the change takes `read` from `subject` somewhere, now or once a
+/// grant ends.
+pub fn loses_read(
+    before: &[Grant],
+    after: &[Grant],
+    subject: &Subject,
+    pattern: &Pattern,
+    now: i64,
+) -> bool {
+    !regions_where(before, after, subject, pattern, now, |was, is| {
+        was.contains(Verb::Read) && !is.contains(Verb::Read)
+    })
+    .is_empty()
+}
+
+/// Whether the change alters `subject`'s access somewhere, now or once a
+/// grant ends.
+pub fn affects(
+    before: &[Grant],
+    after: &[Grant],
+    subject: &Subject,
+    pattern: &Pattern,
+    now: i64,
+) -> bool {
+    !regions_where(before, after, subject, pattern, now, |was, is| was != is).is_empty()
 }
 
 /// Whose access a grant to `grantee` is about: the principal itself, a member
@@ -789,6 +855,42 @@ pub struct Effect {
     pub pattern: Pattern,
     pub before: Verbs,
     pub after: Verbs,
+    /// Somewhere narrower inside `pattern` the access afterwards is not
+    /// `after`.
+    pub varies: bool,
+}
+
+/// For each of `subjects`, its access in the first of `regions` and in each
+/// other where it differs between the two states, a set of grants at a time.
+fn compare(
+    regions: &[Pattern],
+    (before, was_at): (&[Grant], i64),
+    (after, is_at): (&[Grant], i64),
+    subjects: &[Subject],
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    for subject in subjects {
+        let later: Vec<Verbs> = regions
+            .iter()
+            .map(|region| evaluate(after, subject, &probe(region), is_at).verbs)
+            .collect();
+        for (n, (region, &is)) in regions.iter().zip(&later).enumerate() {
+            let was = evaluate(before, subject, &probe(region), was_at).verbs;
+            if n == 0 || was != is {
+                effects.push(Effect {
+                    subject: subject.clone(),
+                    pattern: region.clone(),
+                    before: was,
+                    after: is,
+                    varies: regions
+                        .iter()
+                        .zip(&later)
+                        .any(|(inner, &other)| region.contains(inner) && other != is),
+                });
+            }
+        }
+    }
+    effects
 }
 
 /// The effect on `subjects` of going from `before` to `after` by a change at
@@ -802,50 +904,43 @@ pub fn effects(
     now: i64,
 ) -> Vec<Effect> {
     let regions = regions(before, after, pattern, now);
-    let mut effects = Vec::new();
-    for subject in subjects {
-        for region in &regions {
-            let probe = probe(region);
-            let was = evaluate(before, subject, &probe, now).verbs;
-            let is = evaluate(after, subject, &probe, now).verbs;
-            if region == pattern || was != is {
-                effects.push(Effect {
-                    subject: subject.clone(),
-                    pattern: region.clone(),
-                    before: was,
-                    after: is,
-                });
-            }
-        }
+    compare(&regions, (before, now), (after, now), subjects)
+}
+
+/// What happens to `subjects` under `after` when the grant at `pattern` that
+/// ends at `end` does, as [`effects`] lists it. Nothing once it has ended.
+pub fn ending(
+    after: &[Grant],
+    pattern: &Pattern,
+    subjects: &[Subject],
+    end: i64,
+    now: i64,
+) -> Vec<Effect> {
+    if end <= now {
+        return Vec::new();
     }
-    effects
+    let regions = regions(after, after, pattern, end - 1);
+    compare(&regions, (after, end - 1), (after, end), subjects)
 }
 
 /// Whether `issuer` could manage grants at `pattern` under `before` and cannot
-/// under `after`, now or at `end`, when the changed grant expires.
+/// under `after`, at the same moment, now or once a grant ends.
 pub fn loses_manage(
     before: &[Grant],
     after: &[Grant],
     issuer: &Issuer<'_>,
     pattern: &Pattern,
-    end: Option<i64>,
     now: i64,
 ) -> bool {
     let manages = |grants, at| authority(grants, issuer, pattern, Verbs::NONE, at).is_ok();
-    std::iter::once(now)
-        .chain(end)
+    moments_for(before, after, issuer.subject, now)
+        .into_iter()
         .any(|at| manages(before, at) && !manages(after, at))
 }
 
-/// Whether a change at `pattern` leaves nobody managing the whole board where
-/// somebody did, now or at `end`, when the changed grant expires.
-pub fn leaves_unmanaged(
-    before: &[Grant],
-    after: &[Grant],
-    pattern: &Pattern,
-    end: Option<i64>,
-    now: i64,
-) -> bool {
+/// Whether a change at `pattern` leaves nobody managing the whole board at a
+/// moment, now or once a grant ends, when somebody otherwise would.
+pub fn leaves_unmanaged(before: &[Grant], after: &[Grant], pattern: &Pattern, now: i64) -> bool {
     let managed = |grants: &[Grant], at| {
         grants.iter().any(|grant| {
             grant.is_active(at)
@@ -854,9 +949,13 @@ pub fn leaves_unmanaged(
                 && grant.verbs.contains(Verb::GrantManage)
         })
     };
+    let at_board = before
+        .iter()
+        .chain(after)
+        .filter(|grant| grant.pattern == Pattern::Board);
     *pattern == Pattern::Board
-        && std::iter::once(now)
-            .chain(end)
+        && moments(at_board, now)
+            .into_iter()
             .any(|at| managed(before, at) && !managed(after, at))
 }
 
@@ -911,7 +1010,8 @@ impl fmt::Display for GrantError {
             }
             GrantError::OutlivesAuthority { limit } => write!(
                 f,
-                "the grant that authorizes this expires; the new grant must expire by then ({limit})"
+                "the grant that authorizes this expires; the new grant must expire by then ({})",
+                crate::time::rfc3339_from_ms(*limit)
             ),
             GrantError::NoSuchGrant => f.write_str("no such grant"),
             GrantError::AlreadyReached => f.write_str(
@@ -1530,32 +1630,66 @@ mod tests {
         let grants = table("* boss all\n build/ lead read,grant.manage");
         let boss = person("boss");
         let without = &grants[1..];
-        let loses = |after: &[Grant], end| {
+        let loses = |after: &[Grant]| {
             (
-                loses_manage(&grants, after, &issuer(&boss), &Pattern::Board, end, 0),
-                leaves_unmanaged(&grants, after, &Pattern::Board, end, 0),
+                loses_manage(&grants, after, &issuer(&boss), &Pattern::Board, 0),
+                leaves_unmanaged(&grants, after, &Pattern::Board, 0),
             )
         };
-        assert_eq!(loses(without, None), (true, true));
-        assert_eq!(loses(&grants, None), (false, false));
+        assert_eq!(loses(without), (true, true));
+        assert_eq!(loses(&grants), (false, false));
         let mut ending = grants.clone();
         ending[0].expires_at = Some(100);
-        assert_eq!(loses(&ending, Some(100)), (true, true));
+        assert_eq!(loses(&ending), (true, true));
         let other = [ending.clone(), table("* other grant.manage")].concat();
-        assert!(!leaves_unmanaged(
-            &other,
-            &other,
-            &Pattern::Board,
-            Some(100),
-            0
-        ));
-        assert!(!leaves_unmanaged(
-            &grants,
-            without,
-            &pattern("build/"),
-            None,
-            0
-        ));
+        assert!(!leaves_unmanaged(&other, &other, &Pattern::Board, 0));
+        assert!(!leaves_unmanaged(&grants, without, &pattern("build/"), 0));
+        // Another manager only until a later moment.
+        let brief = table("* boss all\n * other all 60");
+        assert!(leaves_unmanaged(&brief, &brief[1..], &Pattern::Board, 0));
+    }
+
+    #[test]
+    fn reading_that_starts_or_stops_later_counts() {
+        let boss = person("boss");
+        let before = table("* boss all\n hr/ boss none");
+        let mut after = before.clone();
+        after[1].expires_at = Some(50);
+        let hr = pattern("hr/");
+        assert_eq!(
+            opens_reading(&before, &after, &boss, &hr, 0),
+            [pattern("hr/")]
+        );
+        assert!(!loses_read(&before, &after, &boss, &hr, 0));
+        assert!(loses_read(&after, &before, &boss, &hr, 0));
+        assert!(affects(&before, &after, &boss, &hr, 0));
+        assert!(!affects(&before, &after, &person("p"), &hr, 0));
+        // A closing grant removed under one that ends.
+        let before = table("* boss all\n ops/ everyone none\n ops/ boss none 50");
+        let after = [before[0].clone(), before[2].clone()];
+        assert_eq!(
+            opens_reading(&before, &after, &boss, &pattern("ops/"), 0),
+            [pattern("ops/")]
+        );
+    }
+
+    #[test]
+    fn an_ending_grant_says_what_follows_it() {
+        let after = table("* a read,post\n build/ a read 50\n build/api a read");
+        let a = [agent("a")];
+        let found = ending(&after, &pattern("build/"), &a, 50, 0);
+        assert_eq!(shown(&found), ["Agent build/ read > read,post"]);
+        assert!(found[0].varies);
+        assert!(ending(&after, &pattern("build/"), &a, 50, 50).is_empty());
+    }
+
+    #[test]
+    fn an_entry_says_when_a_narrower_grant_differs() {
+        let before = table("build/api a post");
+        let after = table("build/api a post\n * a read");
+        let found = effects(&before, &after, &Pattern::Board, &[agent("a")], 0);
+        assert_eq!(shown(&found), ["Agent * none > read"]);
+        assert!(found[0].varies);
     }
 
     #[test]
