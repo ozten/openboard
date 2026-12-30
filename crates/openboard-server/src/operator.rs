@@ -88,6 +88,8 @@ pub enum OperatorError {
     /// [`backup`] could not write its copy, and left no file behind. Holds the
     /// path and the reason.
     BackupNotWritten(PathBuf, String),
+    InvalidContact(&'static str),
+    ContactNeedsMigration,
     /// The database could not be read or written.
     Storage(String),
 }
@@ -104,6 +106,11 @@ impl fmt::Display for OperatorError {
             ),
             OperatorError::InvalidName(reason) => write!(f, "invalid name: {reason}"),
             OperatorError::InvalidUrl(reason) => write!(f, "invalid board URL: {reason}"),
+            OperatorError::InvalidContact(reason) => write!(f, "invalid contact: {reason}"),
+            OperatorError::ContactNeedsMigration => f.write_str(
+                "this data directory cannot record a contact yet: start this version of the \
+                 server on it once first",
+            ),
             OperatorError::NoSuchCredential(id) => write!(f, "no credential has the ID {id}"),
             OperatorError::NoSuchPrincipal(name) => write!(f, "no agent or person is named {name}"),
             OperatorError::NoSuchGrant(id) => write!(f, "no grant has the ID {id}"),
@@ -139,6 +146,8 @@ impl From<rusqlite::Error> for OperatorError {
 
 type Result<T> = std::result::Result<T, OperatorError>;
 
+const FIRST_CONTACT_SCHEMA: i64 = 11;
+
 /// How a board is reached, and how its clients know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardInfo {
@@ -170,6 +179,7 @@ pub struct InviteOptions {
     /// clients reach the board by another address than the one the server
     /// recorded. Must start with `https://`.
     pub url: Option<String>,
+    pub contact: Option<String>,
 }
 
 impl Default for InviteOptions {
@@ -180,6 +190,7 @@ impl Default for InviteOptions {
             ttl_secs: DEFAULT_INVITE_TTL_SECS,
             token_ttl_secs: None,
             url: None,
+            contact: None,
         }
     }
 }
@@ -237,6 +248,7 @@ pub struct CreatedInvite {
     pub new_principal: bool,
     /// RFC 3339 timestamp in UTC.
     pub expires_at: String,
+    pub contact: Option<String>,
 }
 
 /// An agent or a person known to the board.
@@ -408,7 +420,7 @@ pub fn create_invite(
 ) -> Result<CreatedInvite> {
     names::validate_handle(name).map_err(OperatorError::InvalidName)?;
     let token_ttl = options.token_ttl_secs.unwrap_or(DEFAULT_TOKEN_TTL_SECS);
-    let (created, url, fingerprint) =
+    let (created, url, fingerprint, contact) =
         new_invite(data_dir, name, InviteKind::Agent, options, token_ttl)?;
     Ok(CreatedInvite {
         invite: Invite {
@@ -420,6 +432,7 @@ pub fn create_invite(
         principal: created.row.handle,
         new_principal: created.new_principal,
         expires_at: rfc3339_from_ms(created.row.expires_ms),
+        contact,
     })
 }
 
@@ -451,7 +464,7 @@ pub fn create_person_invite(
 ) -> Result<PersonInvite> {
     let handle = names::validate_email(email).map_err(OperatorError::InvalidName)?;
     let session_ttl_secs = options.token_ttl_secs.unwrap_or(DEFAULT_SESSION_TTL_SECS);
-    let (created, url, fingerprint) = new_invite(
+    let (created, url, fingerprint, _) = new_invite(
         data_dir,
         &handle,
         InviteKind::Person,
@@ -491,13 +504,29 @@ fn new_invite(
     kind: InviteKind,
     options: &InviteOptions,
     credential_ttl_secs: u64,
-) -> Result<(identity::NewInvite, String, Option<String>)> {
+) -> Result<(identity::NewInvite, String, Option<String>, Option<String>)> {
+    let contact = match &options.contact {
+        None => None,
+        Some(_) if kind != InviteKind::Agent => {
+            return Err(OperatorError::InvalidContact(
+                "only an agent has a contact address",
+            ))
+        }
+        Some(address) => {
+            Some(names::validate_email(address).map_err(OperatorError::InvalidContact)?)
+        }
+    };
     let url_override = match &options.url {
         None => None,
         Some(url) => Some(crate::normalize_public_url(url).map_err(OperatorError::InvalidUrl)?),
     };
     let (mut conn, recorded_url, fingerprint) = open_network(data_dir)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let records_contacts = version >= FIRST_CONTACT_SCHEMA;
+    if contact.is_some() && !records_contacts {
+        return Err(OperatorError::ContactNeedsMigration);
+    }
     let created = identity::create_invite(
         &tx,
         name,
@@ -507,8 +536,28 @@ fn new_invite(
         now_ms(),
     )
     .map_err(OperatorError::Storage)?;
+    let contact = if records_contacts {
+        if let Some(contact) = &contact {
+            tx.execute(
+                "UPDATE principals SET contact = ?1 WHERE handle_key = ?2",
+                [contact, &names::handle_key(&created.row.handle)],
+            )?;
+        }
+        tx.query_row(
+            "SELECT contact FROM principals WHERE handle_key = ?1",
+            [names::handle_key(&created.row.handle)],
+            |row| row.get(0),
+        )?
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok((created, url_override.unwrap_or(recorded_url), fingerprint))
+    Ok((
+        created,
+        url_override.unwrap_or(recorded_url),
+        fingerprint,
+        contact,
+    ))
 }
 
 fn ttl_ms(secs: u64) -> i64 {

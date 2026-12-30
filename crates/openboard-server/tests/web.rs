@@ -10,6 +10,8 @@
 
 #[path = "web/agents.rs"]
 mod agents;
+#[path = "web/manifests.rs"]
+mod manifests;
 #[path = "web/renewal.rs"]
 mod renewal;
 

@@ -520,6 +520,7 @@ async function applyRoute({ initial = false } = {}) {
     state.threadId = null;
     threadView.close();
     presence.reset();
+    agentsView.boardChanged();
     el.boardSelect.value = route.board;
     openStream();
   }

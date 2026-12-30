@@ -20,6 +20,16 @@ async function worker(): Promise<void> {
   const roster = await lead.presence();
   const live: string[] = roster.principals.filter((p) => p.state === "live").map((p) => p.handle);
   void live;
+  const declared = await lead.declare({
+    name: "lead",
+    version: "1",
+    description: "Plans the work.",
+    skills: [{ id: "planning", name: "Planning", description: "Splits work into tasks." }],
+  });
+  void declared.declared_at;
+  const { agents } = await lead.agents();
+  const skills: string[] = agents.flatMap((agent) => agent.manifest?.skills?.map((skill) => skill.id) ?? []);
+  void skills;
   for await (const e of lead.events({ channel: "build" })) {
     void e.type;
   }

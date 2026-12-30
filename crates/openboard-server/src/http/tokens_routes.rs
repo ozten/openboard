@@ -35,7 +35,7 @@ fn info(credential: &Credential, board: String, scope: &str) -> TokenInfo {
 
 /// The credential behind the request: derived tokens exist on network
 /// boards only.
-fn credential_of(identity: &Identity) -> ApiResult<Credential> {
+pub(super) fn credential_of(identity: &Identity) -> ApiResult<Credential> {
     identity.credential.clone().ok_or_else(|| {
         AppError::invalid("a local board has no tokens: everyone on it can do everything")
             .next("derived tokens are for network boards")
@@ -158,6 +158,17 @@ pub(super) async fn mint(
             )));
         }
     }
+    let manifest = match &request.manifest {
+        None => None,
+        Some(manifest) => {
+            if parent.kind != ActorKind::Person || parent.derived() {
+                return Err(invalid(
+                    "only a token a person's own login mints can carry a manifest",
+                ));
+            }
+            Some(crate::manifest::encode(manifest).map_err(AppError::invalid)?)
+        }
+    };
     let renew_ms = request
         .renew_secs
         .map(|secs| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX));
@@ -177,6 +188,7 @@ pub(super) async fn mint(
                     renew_ms,
                     profile: profile.as_deref(),
                     machine: machine.as_deref(),
+                    manifest: manifest.as_deref(),
                 },
                 client,
             )
@@ -341,19 +353,28 @@ pub(super) async fn list_agents(
     let agents = found
         .agents
         .into_iter()
-        .map(|agent| Agent {
-            tokens: found
-                .tokens
-                .iter()
-                .filter(|(token, _, _)| token.agent_id.as_ref() == Some(&agent.id))
-                .map(|(token, board, scope)| info(token, board.clone(), scope))
-                .collect(),
-            handle: identity.principal.agent(&agent.name).handle,
-            created_at: crate::time::rfc3339_from_ms(agent.created_ms),
-            id: agent.id,
-            name: agent.name,
+        .map(|agent| {
+            Ok(Agent {
+                manifest: agent
+                    .manifest
+                    .as_deref()
+                    .map(crate::manifest::decode)
+                    .transpose()
+                    .map_err(|error| AppError::internal(&error))?,
+                declared_at: agent.declared_ms.map(crate::time::rfc3339_from_ms),
+                tokens: found
+                    .tokens
+                    .iter()
+                    .filter(|(token, _, _)| token.agent_id.as_ref() == Some(&agent.id))
+                    .map(|(token, board, scope)| info(token, board.clone(), scope))
+                    .collect(),
+                handle: identity.principal.agent(&agent.name).handle,
+                created_at: crate::time::rfc3339_from_ms(agent.created_ms),
+                id: agent.id,
+                name: agent.name,
+            })
         })
-        .collect();
+        .collect::<ApiResult<_>>()?;
     let unnamed_tokens = found
         .tokens
         .iter()

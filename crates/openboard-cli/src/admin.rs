@@ -100,6 +100,10 @@ fn failure_of(error: OperatorError, data_dir: &Path) -> Failure {
             )),
         OperatorError::InvalidGrant(_) => Failure::usage(message)
             .next("see `openboard admin grant --help` for patterns, names and verbs"),
+        OperatorError::InvalidContact(_) => Failure::usage(message),
+        OperatorError::ContactNeedsMigration => {
+            Failure::new(codes::OPERATOR_FAILED, message).next(start)
+        }
         OperatorError::NotMigrated => Failure::new(codes::OPERATOR_FAILED, message).next(format!(
             "run `openboard admin upgrade-check --data-dir {dir}`, then start the server once"
         )),
@@ -149,10 +153,15 @@ pub async fn invite(global: &Global, args: &InviteArgs) -> Result<(), Failure> {
         // Only the flag: BOARD_URL says which board a client talks to, not
         // what an invite should carry.
         url: global.url_flag().map(str::to_owned),
+        contact: args.contact.clone(),
     };
     let name = args.name.clone();
     // As the board decides it: an `@` makes the name an email address.
     let email = name.contains('@');
+    if email && args.contact.is_some() {
+        return Err(Failure::usage("only an agent has a contact address")
+            .next("invite a person without --contact"));
+    }
     let invited = operate(&args.data.data_dir, move |dir| {
         operator::invite(dir, &name, &options)
     })
@@ -208,10 +217,16 @@ pub async fn invite(global: &Global, args: &InviteArgs) -> Result<(), Failure> {
                 "token_ttl_secs": options_token_ttl(args),
                 "join_command": join,
                 "has_access": has_access,
+                "contact": created.contact,
             })
             .to_string(),
         );
     }
+    let contact = created
+        .contact
+        .as_ref()
+        .map(|contact| format!("contact: {}\n", render::safe(contact)))
+        .unwrap_or_default();
     let who = if created.new_principal {
         format!("{} (a new agent)", created.principal)
     } else {
@@ -228,6 +243,7 @@ pub async fn invite(global: &Global, args: &InviteArgs) -> Result<(), Failure> {
         "invite {} for {who}\n\
          board: {}\n\
          {certificate}\n\
+         {contact}\
          expires: {} (in {}); it works once and is a secret until then\n\
          \n\
          {invite}\n\

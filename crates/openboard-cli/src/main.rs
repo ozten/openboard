@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use openboard_api::agents::Manifest;
 use openboard_api::{
     EditMessageRequest, Event, EventsQuery, LabelsRequest, Message, PostMessageRequest,
     ThreadsQuery, CURSOR_START, MAX_WAIT_SECS,
@@ -20,6 +21,7 @@ use tokio::sync::watch;
 
 mod about;
 mod admin;
+mod agents;
 mod cli;
 mod client;
 mod compat;
@@ -137,6 +139,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }) => tasks::create_input(args)?,
         _ => tasks::CreateInput::None,
     };
+    let manifest = match &cli.command {
+        Command::Agent(cli::AgentCommand::Declare(args)) => {
+            Some(agents::read_manifest(&args.file)?)
+        }
+        _ => None,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -147,7 +155,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             )
         })?;
     runtime.block_on(async {
-        let done = dispatch(cli, text, task_input).await;
+        let done = dispatch(cli, text, task_input, manifest).await;
         renewal::finish_renewals().await;
         done
     })
@@ -433,6 +441,7 @@ async fn dispatch(
     cli: Cli,
     text: Option<String>,
     task_input: tasks::CreateInput,
+    manifest: Option<Manifest>,
 ) -> Result<(), Failure> {
     let mut signals = listen_for_signals()?;
     let global = &cli.global;
@@ -558,7 +567,11 @@ async fn dispatch(
             Command::Tail(args) => tail(&ctx, args).await,
             Command::Whoami => session::whoami(&ctx).await,
             Command::Logout(_) => session::logout(&ctx).await,
-            Command::Agent(command) => grants::agent(&ctx, command).await,
+            Command::Agent(command) => match &manifest {
+                Some(manifest) => agents::declare(&ctx, manifest).await,
+                None => grants::agent(&ctx, command).await,
+            },
+            Command::Agents => agents::list(&ctx).await,
             Command::Tasks(args) => tasks::run(&ctx, args, task_input).await,
             Command::Serve(_)
             | Command::Admin(_)

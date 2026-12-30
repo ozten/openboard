@@ -229,6 +229,7 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                     profile: ctx.global.profile.clone().filter(|p| !p.is_empty()),
                     machine: args.machine.clone(),
                     renew_secs: args.renew.map(|renew| renew.as_secs()),
+                    manifest: None,
                 })
                 .await?;
             if args.machine.is_some() && minted.info.credential.machine.is_none() {
@@ -282,6 +283,7 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                 lines.join("\n")
             })
         }
+        AgentCommand::Declare(_) => Ok(()),
         AgentCommand::Tokens => {
             let list = ctx.client.tokens().await?;
             ctx.print(&list, || {

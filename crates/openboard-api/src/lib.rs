@@ -28,6 +28,9 @@
 //! | DELETE | `/v1/tokens/{token_id}` | | [`tokens::TokenInfo`], now revoked |
 //! | GET | `/v1/agents` | | [`tokens::AgentList`] |
 //! | DELETE | `/v1/agents/{agent_id}` | | `204` |
+//! | PUT | `/v1/manifest` | [`agents::Manifest`] | [`agents::DeclaredManifest`] |
+//! | GET | `/v1/boards/{board}/agents` | | [`agents::BoardAgents`] |
+//! | GET | `/v1/boards/{board}/agents/{id}/card` | | [`agents::AgentCard`] |
 //! | | `/v1/boards/{board}/tasks...` | | see [`tasks`] |
 //!
 //! The server also serves the web UI: `GET /` and `GET /join` return the
@@ -90,6 +93,7 @@
 //!   route or parameter, and can tell why from [`API_LEVEL_HEADER`].
 //! - Breaking changes are listed in the changelog's upgrade notes.
 
+pub mod agents;
 pub mod auth;
 pub mod build;
 pub mod grants;
@@ -169,7 +173,11 @@ pub const CURSOR_START: &str = "start";
 /// [`tokens::AgentList`]), and the machine a token is for.
 ///
 /// Level 7 is token renewal.
-pub const API_LEVEL: u32 = 7;
+///
+/// Level 8 is agent manifests: `PUT /v1/manifest`, the agents listed on a
+/// board with their cards (see [`agents`]), and the manifest of a token and
+/// of an agent.
+pub const API_LEVEL: u32 = 8;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

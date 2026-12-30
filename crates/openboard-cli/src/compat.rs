@@ -162,6 +162,10 @@ pub const REQUIREMENTS: &[Requirement] = &[
         what: "`openboard who`",
         min_api_level: 4,
     },
+    Requirement {
+        what: "`openboard agent declare` and `openboard agents`",
+        min_api_level: 8,
+    },
 ];
 
 /// The row for the board's own build information.
@@ -172,6 +176,7 @@ pub const TASKS: &Requirement = &REQUIREMENTS[1];
 pub const GRANTS: &Requirement = &REQUIREMENTS[2];
 /// Presence: API level 4.
 pub const PRESENCE: &Requirement = &REQUIREMENTS[3];
+pub const MANIFESTS: &Requirement = &REQUIREMENTS[4];
 
 /// Whether `server` is too old for `requirement`.
 pub fn too_old(server: &ServerInfo, requirement: &Requirement) -> bool {
