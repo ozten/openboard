@@ -62,4 +62,5 @@ Most requirements are promises that the board cannot see. It acts on these:
 | A person's agent | Its own. |
 | A worker on a token that an agent minted | The minting agent's manifest covers it. |
 | A person | Not checked. |
+| A token a person made before agents had names | Not checked. It expires. |
 | Anyone on a local board | Not checked. |
