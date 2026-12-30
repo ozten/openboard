@@ -397,6 +397,50 @@ test("a grant's actions sit on its line on a wide screen", async ({ page, pageEr
   expect(await top(remove)).toBeGreaterThan((await top(name)) + 40);
 });
 
+test("an unconfirmed removal's message goes once the effect is read again", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await page.clock.install();
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["docs/", "agents", "read"],
+  ]);
+  await page.route("**/v1/boards/general/grants/grt_*", (route) => {
+    pageErrors.allow(503, new URL(route.request().url()).pathname);
+    return route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "The board is busy." } } });
+  });
+  await row(page, "docs and everything under it", "All agents").getByRole("button", { name: /^Remove/ }).click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(removal(page).getByRole("alert")).toContainText("Check the list before you try again.");
+  await expect(removal(page).getByRole("button", { name: "Remove", exact: true })).toBeEnabled();
+
+  await networkBoard.grant("ops/", "agents", "read");
+  await page.clock.fastForward(61_000);
+
+  await expect(group(page, "ops and everything under it")).toBeVisible();
+  await expect(removal(page).getByRole("alert")).toHaveCount(0);
+});
+
+test("an area manager is told that others are affected, without names", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "read,post"],
+    ["*", GRACE, "read,post"],
+    ["build/", ADA, "read,post,grant.manage"],
+  ]);
+
+  await give(page, "All people", "build", "Read only");
+
+  await expect(form(page)).toContainText("Others with grants of their own are affected too.");
+  await expect(form(page)).not.toContainText(GRACE);
+});
+
 test("leaving the view closes the form", async ({ page, pageErrors, networkBoard }) => {
   await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
   await give(page, "All agents", "docs", "Read only");

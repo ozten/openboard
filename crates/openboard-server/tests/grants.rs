@@ -655,6 +655,25 @@ async fn a_preview_names_others_only_to_who_manages_the_board() {
 }
 
 #[tokio::test]
+async fn a_preview_names_at_most_fifty_others() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.grant("*", "admin", "all");
+    for n in 0..51 {
+        let name = format!("worker-{n:02}");
+        board.enrol(&name).await;
+        board.grant("*", &name, "read,post");
+    }
+
+    let new = json!({ "add": { "pattern": "build/", "grantee": "agents", "verbs": "read" } });
+    let told = previewed(&board, &admin, new).await;
+
+    let named = told.effects.iter().filter(|e| e.who.starts_with("worker-"));
+    assert_eq!(named.count(), 50);
+    assert!(told.others_affected);
+}
+
+#[tokio::test]
 async fn a_change_that_opens_a_channel_to_its_maker_posts_a_notice() {
     let board = Board::closed().await;
     let admin = board.enrol("admin").await;
