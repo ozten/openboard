@@ -550,7 +550,8 @@ when M5 ships.
   with no manifest, is in the [identity and agents
   plan](docs/plans/2026-11-22-identity-and-agents-design.md).
 - **People and production network.** A grants view in the web UI and CLI
-  login for people, so a person can use `grant.manage`. Sign-in through an
+  login for people, so a person can use `grant.manage`; the view is in the
+  [permissions page plan](docs/plans/2026-12-30-permissions-page-design.md). Sign-in through an
   OIDC provider, where the email claim maps to the existing person. Then
   passkeys, the device login flow and short-lived person tokens (A1 to A3).
   OS keychain storage for tokens. Rotation of a self-signed board's
