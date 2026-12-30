@@ -998,3 +998,27 @@ async fn a_thousand_competing_claims_on_one_task_have_one_winner() {
     let board = Arc::into_inner(board).unwrap();
     board.stop().await;
 }
+
+#[tokio::test]
+async fn the_web_page_has_the_tasks_view_and_its_scripts() {
+    let board = Board::start().await;
+    let fetch = |path: &str| {
+        board
+            .http
+            .get(format!("http://{}{path}", board.addr))
+            .send()
+    };
+    let page = fetch("/").await.unwrap().text().await.unwrap();
+    for id in ["tasks-link", "tasks-badge", "task-groups"] {
+        assert!(page.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    for name in ["tasks.js", "task-groups.js"] {
+        let script = fetch(&format!("/assets/{name}")).await.unwrap();
+        assert_eq!(script.status(), StatusCode::OK, "{name}");
+        assert!(script.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript"));
+    }
+    board.stop().await;
+}

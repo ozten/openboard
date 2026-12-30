@@ -3,16 +3,16 @@
 
 import { createAgentsView } from "./agents.js";
 import * as api from "./api.js";
-import { TASK_LABEL, h, keepFocus, kindBadge, refreshTimes, taskBadge, timeElement } from "./dom.js";
+import { TASK_LABEL, h, keepFocus, kindBadge, refreshTimes, snippet, taskBadge, timeElement } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
 import { createPresenceView } from "./presence.js";
+import { createTasksView } from "./tasks.js";
 import { createThreadView } from "./thread.js";
 
 const DEFAULT_BOARD = "general";
 const WEB_CODE_PREFIX = "obw1_";
 const THREADS_PER_PAGE = 50;
 const MAX_THREADS_PER_PAGE = 500;
-const SNIPPET_CHARS = 200;
 const LABELS_IN_LIST = 3;
 /** Events arriving within this time are answered by one round of reads. */
 const REFRESH_DELAY_MS = 300;
@@ -21,11 +21,16 @@ const RETRY_DELAY_MS = 5000;
 const MAX_RETRY_DELAY_MS = 60000;
 const SESSION_CHECK_INTERVAL_MS = 10000;
 const MAX_REOPEN_DELAY_MS = 30000;
+/**
+ * Renewing a lease appends no event, so while the tasks view is open it is
+ * read this often to keep the leases of busy workers right.
+ */
+const TASKS_REFRESH_MS = 60000;
 /** A tab hidden for longer than this gives up its event stream. */
 const HIDDEN_GRACE_MS = 3000;
 /** At this width all three panes show at once; below it, one at a time. */
 const wideLayout = window.matchMedia("(min-width: 900px)");
-const EVERYTHING = { channels: true, threads: true, thread: true };
+const EVERYTHING = { channels: true, threads: true, thread: true, tasks: true };
 
 const byId = (id) => document.getElementById(id);
 const el = {
@@ -66,6 +71,8 @@ const el = {
   newThreadText: byId("new-thread-text"),
   newThreadError: byId("new-thread-error"),
   newThreadCancel: byId("new-thread-cancel"),
+  tasksLink: byId("tasks-link"),
+  tasksBody: byId("tasks-body"),
   threadList: byId("thread-list"),
   threadsEmpty: byId("threads-empty"),
   moreThreads: byId("more-threads"),
@@ -80,6 +87,8 @@ const state = {
   me: null,
   boards: [],
   board: null,
+  /** "tasks" while the middle pane lists the board's tasks, else null. */
+  view: null,
   channels: [],
   channelsLoaded: false,
   channel: null,
@@ -107,6 +116,12 @@ const threadView = createThreadView({
   getMe: () => state.me,
   onLoaded: threadLoaded,
   dotFor: presence.dotFor,
+});
+
+const tasksView = createTasksView({
+  getBoard: () => state.board,
+  taskUrl: (id) => routeUrl({ board: state.board, view: "tasks", thread: id }),
+  isShown: threadView.showing,
 });
 
 // ----- Sign-in -----------------------------------------------------------
@@ -266,8 +281,10 @@ function endSession(lead) {
   refreshTimer = null;
   stale = {};
   threadView.reset();
+  tasksView.reset();
   state.boards = [];
   state.board = null;
+  state.view = null;
   state.channels = [];
   state.channelsLoaded = false;
   state.channel = null;
@@ -463,23 +480,29 @@ async function boot() {
 
 // ----- The address bar ---------------------------------------------------
 //
-// The selected board, channel and thread live in the query string, so a
+// The selected board, view, channel and thread live in the query string, so a
 // reload and the back and forward buttons work. The fragment is left to
 // the sign-in link.
 
 function readRoute() {
   const query = new URLSearchParams(location.search);
+  const view = query.get("view") === "tasks" ? "tasks" : null;
   return {
     board: query.get("board") || DEFAULT_BOARD,
-    channel: query.get("channel") || null,
+    view,
+    // The tasks view covers every channel.
+    channel: view ? null : query.get("channel") || null,
     thread: query.get("thread") || null,
   };
 }
 
-function routeUrl({ board, channel = null, thread = null }) {
+function routeUrl({ board, view = null, channel = null, thread = null }) {
   const query = new URLSearchParams();
   if (board && board !== DEFAULT_BOARD) {
     query.set("board", board);
+  }
+  if (view) {
+    query.set("view", view);
   }
   if (channel) {
     query.set("channel", channel);
@@ -518,7 +541,7 @@ async function applyRoute({ initial = false } = {}) {
       : state.boards.length > 0
         ? state.boards[0].name
         : DEFAULT_BOARD;
-    route = { board: fallback, channel: null, thread: null };
+    route = { board: fallback, view: route.view, channel: null, thread: null };
     history.replaceState(null, "", routeUrl(route));
   }
 
@@ -533,8 +556,16 @@ async function applyRoute({ initial = false } = {}) {
     threadView.close();
     presence.reset();
     agentsView.boardChanged();
+    tasksView.reset();
     el.boardSelect.value = route.board;
     openStream();
+  }
+  const viewChanged = route.view !== state.view;
+  state.view = route.view;
+  if (route.view) {
+    // The form belongs to the thread list. What was typed stays in it.
+    el.newThreadForm.hidden = true;
+    el.newThread.setAttribute("aria-expanded", "false");
   }
   const channelChanged = boardChanged || route.channel !== state.channel;
   if (channelChanged) {
@@ -559,6 +590,9 @@ async function applyRoute({ initial = false } = {}) {
   if (boardChanged) {
     loads.push(["channels", refreshChannels()]);
   }
+  if (boardChanged || (viewChanged && route.view)) {
+    loads.push(["tasks", tasksView.refresh()]);
+  }
   if (channelChanged && route.channel) {
     loads.push(["threads", refreshThreads()]);
   }
@@ -566,6 +600,8 @@ async function applyRoute({ initial = false } = {}) {
     loads.push(["thread", threadView.open(route.board, route.thread)]);
   } else if (threadChanged) {
     threadView.close();
+    // The list was drawn while the thread was still open, and marked it.
+    renderThreads();
   }
   const results = await Promise.allSettled(loads.map(([, load]) => load));
   let rejected = false;
@@ -585,7 +621,7 @@ async function applyRoute({ initial = false } = {}) {
 
   // First arrival with room for every pane: open the liveliest channel
   // rather than leaving two panes empty.
-  if (initial && !route.channel && !route.thread && wideLayout.matches && state.channels.length > 0) {
+  if (initial && !route.view && !route.channel && !route.thread && wideLayout.matches && state.channels.length > 0) {
     const latest = state.channels.reduce((a, b) =>
       Date.parse(b.last_activity_at) > Date.parse(a.last_activity_at) ? b : a,
     );
@@ -612,7 +648,7 @@ function selectionFailed(route, part, error) {
   showNotice(error);
   let corrected = null;
   if (part === "thread" && state.threadId === route.thread) {
-    corrected = { board: route.board, channel: route.channel };
+    corrected = { board: route.board, view: route.view, channel: route.channel };
   } else if (part === "threads" && state.channel === route.channel) {
     corrected = { board: route.board, thread: route.thread };
   } else if (part === "channels" && state.board === route.board && route.board !== DEFAULT_BOARD) {
@@ -628,6 +664,11 @@ function selectionFailed(route, part, error) {
 /** A thread opened by its ID alone tells us which channel it is in. */
 function threadLoaded(thread) {
   state.unseenThreads.delete(thread.root.id);
+  if (state.view) {
+    // The list covers every channel, so it stays as it is.
+    tasksView.render();
+    return;
+  }
   if (state.channel !== thread.root.channel) {
     history.replaceState(
       null,
@@ -643,10 +684,17 @@ function threadLoaded(thread) {
 /** Which pane a narrow screen shows, the page title and the back links. */
 function updateView() {
   const composing = !el.newThreadForm.hidden;
-  el.panes.dataset.view = state.threadId ? "thread" : state.channel || composing ? "threads" : "channels";
-  document.title = [state.channel, state.board, "Openboard"].filter(Boolean).join(" · ");
+  el.panes.dataset.view = state.threadId ? "thread" : state.view || state.channel || composing ? "threads" : "channels";
+  document.title = [state.view ? "Tasks" : state.channel, state.board, "Openboard"].filter(Boolean).join(" · ");
   el.backToChannels.href = routeUrl({ board: state.board });
-  el.backToThreads.href = routeUrl({ board: state.board, channel: state.channel });
+  el.backToThreads.href = routeUrl({ board: state.board, view: state.view, channel: state.channel });
+  el.backToThreads.textContent = state.view ? "Tasks" : "Threads";
+  el.tasksLink.href = routeUrl({ board: state.board, view: "tasks" });
+  if (state.view) {
+    el.tasksLink.setAttribute("aria-current", "true");
+  } else {
+    el.tasksLink.removeAttribute("aria-current");
+  }
 }
 
 // ----- Boards and channels -----------------------------------------------
@@ -753,7 +801,20 @@ async function showOlderThreads() {
   }
 }
 
+/** Fills the middle pane: the channel's threads, or the board's tasks. */
 function renderThreads() {
+  const tasks = Boolean(state.view);
+  el.tasksBody.hidden = !tasks;
+  el.threadList.hidden = tasks;
+  el.newThread.hidden = tasks;
+  if (tasks) {
+    el.threadsTitle.textContent = "Tasks";
+    el.threadList.replaceChildren();
+    el.threadsEmpty.hidden = true;
+    el.moreThreads.hidden = true;
+    tasksView.render();
+    return;
+  }
   el.threadsTitle.textContent = state.channel || (el.newThreadForm.hidden ? "Threads" : "New thread");
   keepFocus(el.threadList, () => {
     el.threadList.replaceChildren(...state.threads.map(threadItem));
@@ -802,12 +863,6 @@ function threadItem(summary) {
       ),
     ),
   );
-}
-
-/** The start of a message's Markdown source, on one line. */
-function snippet(text) {
-  const line = text.slice(0, SNIPPET_CHARS * 4).replace(/\s+/g, " ").trim();
-  return line.length > SNIPPET_CHARS ? `${line.slice(0, SNIPPET_CHARS)}…` : line;
 }
 
 // ----- Starting a thread -------------------------------------------------
@@ -1015,10 +1070,20 @@ function boardEvent(data) {
       state.unseenThreads.add(event.thread_id);
     }
   }
-  scheduleRefresh({ channels: true, threads: event.channel === state.channel, thread: inOpenThread });
+  // Changing a listed brief changes its line in the tasks view.
+  const briefChanged =
+    Boolean(state.view) &&
+    (event.type === "message.edited" || event.type === "message.deleted") &&
+    tasksView.lists(event.message_id);
+  scheduleRefresh({
+    channels: true,
+    threads: event.channel === state.channel,
+    thread: inOpenThread,
+    tasks: event.type.startsWith("task.") || briefChanged,
+  });
 }
 
-/** What needs reading again: any of `channels`, `threads` and `thread`. */
+/** What needs reading again: any of `channels`, `threads`, `thread` and `tasks`. */
 let stale = {};
 let refreshTimer = null;
 let refreshing = false;
@@ -1047,6 +1112,7 @@ async function refreshStale() {
     parts.channels && refreshChannels(),
     parts.threads && refreshThreads(),
     parts.thread && threadView.refresh(),
+    parts.tasks && tasksView.refresh(),
   ]);
   refreshing = false;
   const failed = results.find((result) => result.status === "rejected");
@@ -1113,8 +1179,14 @@ byId("cli-copy").addEventListener("click", copyCliCode);
 byId("cli-done").addEventListener("click", closeCliSetup);
 el.cliSetup.addEventListener("cancel", closeCliSetup);
 
-el.boardSelect.addEventListener("change", () => navigate({ board: el.boardSelect.value }));
-el.newChannel.addEventListener("click", () => openNewThread(""));
+el.boardSelect.addEventListener("change", () => navigate({ board: el.boardSelect.value, view: state.view }));
+el.newChannel.addEventListener("click", async () => {
+  if (state.view) {
+    // The form is in the thread list's place, which the tasks have taken.
+    await navigate({ board: state.board });
+  }
+  openNewThread("");
+});
 el.newThread.addEventListener("click", () => {
   if (el.newThreadForm.hidden) {
     openNewThread(state.channel || "");
@@ -1180,5 +1252,10 @@ window.addEventListener("hashchange", () => {
 });
 
 setInterval(refreshTimes, 60000);
+setInterval(() => {
+  if (state.view && stream) {
+    scheduleRefresh({ tasks: true }, 0);
+  }
+}, TASKS_REFRESH_MS);
 
 boot();

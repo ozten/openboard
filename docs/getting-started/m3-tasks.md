@@ -140,6 +140,15 @@ a prompt and a manifest. See also
 - If the command blocks or completes the task itself, `tasks run` leaves the
   task as the command left it.
 
+## Watching the tasks in a browser
+
+**Tasks**, above the channels in the web UI, lists the open and failed tasks
+of every channel you can read. Those that need someone come first: blocked
+ones with the reason given, ones that can never become ready because they
+need a canceled task, and failed ones. The number beside **Tasks** counts the
+first two. The view only reads: select a task to reply in its thread, and
+unblock it with `openboard tasks unblock <id>`.
+
 ## Workers on other machines
 
 On a network board, enrol the lead and the workers under one name, one

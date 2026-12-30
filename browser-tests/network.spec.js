@@ -65,7 +65,7 @@ test("a person does not see a channel they have no grant on", async ({ page, pag
   await signIn(page, pageErrors, networkBoard);
 
   await expect(channels(page).getByRole("link", { name: /team\/general/ })).toBeVisible();
-  await expect(channels(page).getByRole("link")).toHaveCount(1);
+  await expect(page.locator("#channel-list").getByRole("link")).toHaveCount(1);
   await expect(threadList(page).getByRole("link", { name: /For the team/ })).toBeVisible();
 
   // Nor by naming the thread in the address.

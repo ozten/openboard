@@ -102,6 +102,9 @@ the machines that use it.
   `DELETE /v1/agents/{id}` revokes one with every token it has. `POST
   /v1/tokens` takes `machine`. A credential carries `agent_id` and `machine`.
   API level 6.
+- The web UI has a **Tasks** view above the channels. It lists the open and
+  failed tasks of every channel you can read, those that need someone first,
+  and a badge counts the tasks that are blocked or need a canceled task.
 
 ### Changed
 
@@ -138,6 +141,8 @@ the machines that use it.
 
 ### Fixed
 
+- In the web UI, going back from a thread no longer leaves it marked as open
+  in the list.
 - Every write to a board (messages, tasks, channels, grants and profile
   limits) checks the caller's credential in its own transaction. Posting,
   creating tasks or channels, and changing a channel's mode check the caller's

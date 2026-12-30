@@ -258,3 +258,41 @@ async fn forbidden_names_the_missing_verb_only_where_the_caller_can_read() {
     assert_eq!(hidden, refused("ghost").await);
     assert!(!hidden.to_string().contains("secret"), "{hidden}");
 }
+
+/// The web UI's tasks view depends on this: channels the caller cannot read
+/// are taken out after the page is cut, so an empty page is not the end.
+#[tokio::test]
+async fn paging_through_tasks_gets_past_unreadable_ones() {
+    let board = Board::closed().await;
+    let ada = board.enrol("ada").await;
+    let reader = board.enrol("reader").await;
+    board.grant("*", "ada", "read,post,create,task.create");
+    board.grant("public", "reader", "read");
+    for channel in ["secret", "secret", "secret", "public"] {
+        let made = board
+            .post_json(
+                &ada,
+                "/v1/boards/general/tasks",
+                json!({ "channel": channel, "text": channel }),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(made.status(), StatusCode::CREATED);
+    }
+
+    let path = "/v1/boards/general/tasks?state=open,failed,canceled&limit=2";
+    let (status, first) = answer(&board, &reader, path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["tasks"], json!([]));
+    let cursor = first["next_cursor"].as_str().expect("there is more");
+    let (_, second) = answer(&board, &reader, &format!("{path}&cursor={cursor}")).await;
+    let channels: Vec<_> = second["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| &task["root"]["channel"])
+        .collect();
+    assert_eq!(channels, ["public"]);
+    assert!(second["next_cursor"].is_null());
+}
