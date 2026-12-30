@@ -1,7 +1,7 @@
-import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, draftOperation, differs, effectText, endingEffectText, endingText, presetVerbs, warningTexts } from "./access-form.js";
+import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, datedEffectText, draftOperation, differs, effectText, endingEffectText, endingText, presetVerbs, warningTexts } from "./access-form.js";
 import { PRESETS, VERBS, patternTitle, presetName, verbList, whoText } from "./access-groups.js";
 import * as api from "./api.js";
-import { focusKey, h } from "./dom.js";
+import { focusKey, h, timeElement } from "./dom.js";
 import { clearError, showError } from "./forms.js";
 
 const PREVIEW_DELAY_MS = 300;
@@ -24,10 +24,14 @@ function save(board, { add, change, remove }) {
 function effectParts(operation, preview) {
   const end = endingText(operation);
   const { effects, ending, others_affected: others } = preview;
-  const later = (effect) => ending.some((other) => other.who === effect.who && differs(other));
+  const dated = new Map(effects.filter((e) => e.at).map((e) => [e.who, timeElement(e.at, "clock").textContent]));
+  const until = ({ who }) =>
+    dated.get(who) || (ending.some((other) => other.who === who && differs(other)) ? "the grant ends" : null);
   const line = (text) => h("p", { text });
   return [
-    ...effects.map((effect) => line(effectText(effect, later(effect)))),
+    ...effects.map((effect) =>
+      line(effect.at ? datedEffectText(effect, dated.get(effect.who)) : effectText(effect, until(effect))),
+    ),
     end && line(end),
     ending.length > 0 && h("p", { class: "access-when", text: "When it ends:" }),
     ...ending.map((effect) => line(endingEffectText(effect))),
@@ -414,7 +418,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
 
   const reveal = () => el.list.querySelector(".access-confirm")?.scrollIntoView({ block: "nearest" });
 
-  async function previewRemoval() {
+  /** With `keep`, what was said about a failed removal stays. */
+  async function previewRemoval({ keep = false } = {}) {
     const current = visit;
     const mine = removal;
     if (mine.preview) {
@@ -440,13 +445,13 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (!answer || (mine.preview && String(warningTexts(mine.preview)) !== String(warningTexts(answer)))) {
       mine.confirming = false;
     }
-    if (answer) {
+    if (answer && !keep) {
       mine.unsure = null;
     }
     mine.pending = false;
     const first = !mine.preview && !mine.error;
     mine.preview = answer;
-    mine.error = failure;
+    mine.error = failure || (keep ? mine.error : null);
     redraw();
     if (first) {
       reveal();
@@ -495,6 +500,11 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       focusKey(el.list, `cancel ${mine.grant.id}`);
       if (unsure) {
         await reload();
+      }
+      // The list changed while the removal was on its way.
+      if (current === visit && mine === removal && mine.stale) {
+        mine.stale = false;
+        previewRemoval({ keep: true });
       }
       return;
     }
@@ -568,6 +578,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       el.saved.textContent = CHANGED;
     } else if (removal && changed && !busy) {
       previewRemoval();
+    } else if (removal && changed) {
+      removal.stale = true;
     } else if (removal && recovered) {
       redraw();
     }

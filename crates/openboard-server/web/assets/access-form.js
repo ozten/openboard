@@ -103,8 +103,14 @@ export function differs({ before, after }) {
 
 const exception = (varies) => (varies ? ", except where a narrower grant applies" : "");
 
-/** `later` says that something follows when the grant ends. */
-export function effectText(effect, later = false) {
+function outcomeText(effect) {
+  const { before, after, varies } = effect;
+  const outcome = differs(effect) ? `goes from ${canText(before)} to ${canText(after)}` : `keeps ${canText(after)}`;
+  return `${outcome}${exception(varies)}`;
+}
+
+/** `until` says what a difference that is not there yet waits for. */
+export function effectText(effect, until = null) {
   const { who, pattern, before, after, varies } = effect;
   const subject = subjectText(who);
   const now = `${placeText(pattern)}, ${subject} can now: ${canText(before)}.`;
@@ -112,15 +118,19 @@ export function effectText(effect, later = false) {
   if (differs(effect) || varies) {
     return `${now} After this change: ${canText(after)}${exception(varies)}.`;
   }
-  return later
-    ? `${now} Nothing changes for ${them} there until the grant ends.`
+  return until
+    ? `${now} Nothing changes for ${them} there until ${until}.`
     : `${now} This changes nothing for ${them} there.`;
 }
 
 export function endingEffectText(effect) {
-  const { who, pattern, before, after, varies } = effect;
-  const outcome = differs(effect) ? `goes from ${canText(before)} to ${canText(after)}` : `keeps ${canText(after)}`;
-  return `${placeText(pattern)}, ${subjectText(who)} ${outcome}${exception(varies)}.`;
+  return `${placeText(effect.pattern)}, ${subjectText(effect.who)} ${outcomeText(effect)}.`;
+}
+
+/** A difference that starts on `date`. */
+export function datedEffectText(effect, date) {
+  const text = endingEffectText(effect);
+  return `From ${date}: ${text[0].toLowerCase()}${text.slice(1)}`;
 }
 
 export function endingText({ change: altered }) {

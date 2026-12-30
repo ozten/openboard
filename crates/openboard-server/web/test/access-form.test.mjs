@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   activeGrantFor,
+  datedEffectText,
   draftOperation,
   effectText,
   endingEffectText,
@@ -107,7 +108,16 @@ test("an effect that narrower grants or the end qualify says so", () => {
     "On the whole board, ada can now: read. After this change: nothing, except where a narrower grant applies.",
   );
   const same = { who: "ada", pattern: "ops", before: "none", after: "none", varies: false };
-  assert.equal(effectText(same, true), "In ops only, ada can now: nothing. Nothing changes for ada there until the grant ends.");
+  assert.equal(effectText(same, "the grant ends"), "In ops only, ada can now: nothing. Nothing changes for ada there until the grant ends.");
   assert.equal(endingEffectText({ ...same, after: "read" }), "In ops only, ada goes from nothing to read.");
   assert.equal(endingEffectText(same), "In ops only, ada keeps nothing.");
+});
+
+test("a difference that starts later says from when", () => {
+  const effect = { who: "ada", pattern: "*", before: "none", after: "read", varies: false, at: "2027-01-06T00:00:00Z" };
+  assert.equal(datedEffectText(effect, "6 Jan"), "From 6 Jan: on the whole board, ada goes from nothing to read.");
+  assert.equal(
+    effectText({ ...effect, after: "none" }, "6 Jan"),
+    "On the whole board, ada can now: nothing. Nothing changes for ada there until 6 Jan.",
+  );
 });

@@ -485,3 +485,50 @@ test("names and channels are shown as text", async ({ page, pageErrors, networkB
   await expect(form(page).getByRole("alert")).toContainText("invalid pattern");
   await expect(pane(page).locator("img")).toHaveCount(0);
 });
+
+test("a difference that starts later is shown with its date", async ({ page, pageErrors, networkBoard }) => {
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await networkBoard.grant("*", GRACE, "read", ["--expires", "1d"]);
+
+  await give(page, GRACE, "build", "Read only");
+
+  await expect(form(page)).toContainText(`${GRACE} can now: read. Nothing changes for ${GRACE} there until `);
+  await expect(form(page)).toContainText(
+    new RegExp(`From .+: in build and everything under it, ${GRACE} goes from nothing to read\\.`),
+  );
+  await expect(form(page)).not.toContainText("This changes nothing");
+  await save(page).scrollIntoViewIfNeeded();
+  await shot(page, "change-access-later");
+});
+
+test("a removal that fails after the list changed reads its effect again", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["docs/", "agents", "read"],
+  ]);
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route("**/v1/boards/general/grants/grt_*", async (route) => {
+    pageErrors.allow(409, new URL(route.request().url()).pathname);
+    await held;
+    await route.fulfill({ status: 409, json: { error: { code: "conflict", message: "Not now." } } });
+  });
+  await row(page, "docs and everything under it", "All agents").getByRole("button", { name: /^Remove/ }).click();
+  await expect(removal(page)).toContainText("After this change: nothing.");
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+
+  await networkBoard.grant("*", "agents", "post");
+  await setHidden(page, true);
+  await setHidden(page, false);
+  await expect(group(page, "Whole board")).toContainText("All agents");
+  release();
+
+  await expect(removal(page)).toContainText("After this change: post.");
+  await expect(removal(page).getByRole("alert")).toContainText("Not now.");
+  await expect(removal(page).getByRole("button", { name: "Remove", exact: true })).toBeEnabled();
+});
