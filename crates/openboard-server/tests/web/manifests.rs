@@ -391,6 +391,94 @@ async fn a_listed_agent_with_a_manifest_has_a_card() {
 }
 
 #[tokio::test]
+async fn a_person_has_at_most_100_live_agents() {
+    let (board, _, ada) = Net::people_board().await;
+    board.mint_as(&ada, request("general", "worker")).await;
+    board.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+         INSERT INTO agents (id, owner_id, name, created_ms)
+         SELECT 'agt_filler' || i, a.owner_id, 'filler' || i, 0 FROM n, agents a
+          WHERE a.name = 'worker'",
+    );
+    let error = error_of(
+        board.connect(&ada, request("general", "extra")).await,
+        StatusCode::BAD_REQUEST,
+        codes::INVALID_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        error.error.message,
+        "you have 100 agents, the most one person may have"
+    );
+    assert_eq!(
+        error.error.next.as_deref(),
+        Some("revoke an agent you no longer use, in the web page's Agents window")
+    );
+    assert_eq!(board.count("SELECT count(*) FROM agents"), 100);
+    board.mint_as(&ada, request("general", "worker")).await;
+
+    board.sql("UPDATE agents SET revoked_ms = 1 WHERE name = 'filler1'");
+    board.mint_as(&ada, request("general", "extra")).await;
+}
+
+#[tokio::test]
+async fn a_token_from_before_schema_8_is_its_agents_own() {
+    let (board, lead, ada) = Net::people_board().await;
+    let agent = board.mint_as(&ada, request("general", "worker")).await;
+    let mut narrower = request("general", "worker");
+    narrower.as_object_mut().unwrap().remove("profile");
+    let response = board.mint_with(&agent.token, narrower).await;
+    let child: TokenMinted = response.json().await.unwrap();
+    board.sql("UPDATE credentials SET owned = 0");
+
+    error_of(
+        board.declare(&child.token, &manifest("1")).await,
+        StatusCode::FORBIDDEN,
+        codes::DERIVED_TOKEN,
+    )
+    .await;
+    board.declared(&agent.token, &manifest("1")).await;
+    let worker = "ada@example.com/worker";
+    let agents = board.listed(&lead, "general").await;
+    assert_eq!(agents[0].handle, worker);
+    assert!(agents[0].connected);
+
+    let login = "id IN (SELECT parent_id FROM credentials WHERE agent_id IS NOT NULL)
+                 AND agent_id IS NULL";
+    board.sql(&format!(
+        "UPDATE credentials SET expires_ms = 0 WHERE {login}"
+    ));
+    let agents = board.listed(&lead, "general").await;
+    assert_eq!(agents[0].handle, worker);
+    assert!(!agents[0].connected);
+
+    board.sql(&format!(
+        "UPDATE credentials SET revoked_ms = 1 WHERE {login}"
+    ));
+    assert_eq!(board.handles(&lead, "general").await, ["lead"]);
+}
+
+#[tokio::test]
+async fn revoking_an_agent_deletes_its_manifests() {
+    let (board, _, ada) = Net::people_board().await;
+    let gone = board.mint_as(&ada, request("general", "worker")).await;
+    let kept = board.mint_as(&ada, request("general", "helper")).await;
+    for version in ["1", "2"] {
+        board.declared(&gone.token, &manifest(version)).await;
+    }
+    board.declared(&kept.token, &manifest("1")).await;
+    assert_eq!(board.rows(), 3);
+    let id = gone.info.credential.agent_id.unwrap();
+    let revoked = board
+        .browser(Method::DELETE, &agent_path(&id), &ada)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    assert_eq!(board.rows(), 1);
+}
+
+#[tokio::test]
 async fn a_local_board_lists_no_agents() {
     let board = Net::start_as(false, |_| {}).await;
     let response = board

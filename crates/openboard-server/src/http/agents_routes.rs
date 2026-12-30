@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Extension, Path, State};
@@ -14,6 +16,7 @@ use crate::authz::{Action, Principal};
 use crate::grants::Subject;
 use crate::manifest;
 use crate::store::manifests::{ListedAgent, ManifestOwner, NoManifest};
+use crate::store::Snapshot;
 use crate::time::rfc3339_from_ms;
 use crate::Mode;
 
@@ -91,6 +94,7 @@ async fn listed_on(
     identity: &Identity,
     headers: &HeaderMap,
     board: String,
+    only: Option<String>,
 ) -> ApiResult<Vec<ListedAgent>> {
     let caller = state.caller(identity, headers).await?;
     let board = state.board(&caller, Ok(Path(board))).await?;
@@ -98,10 +102,20 @@ async fn listed_on(
     if state.mode == Mode::Local {
         return Ok(Vec::new());
     }
-    let name = board.name.clone();
-    let (snapshot, mut agents) = state
-        .db(move |state| state.store.board_agents(&name))
-        .await?;
+    let name = board.name;
+    state
+        .db(move |state| {
+            let (snapshot, mut agents) = state.store.board_agents(&name)?;
+            if let Some(only) = only {
+                agents.retain(|agent| agent.id == only);
+            }
+            keep_with_access(snapshot, &name, &mut agents);
+            state.store.with_manifests(agents)
+        })
+        .await
+}
+
+fn keep_with_access(snapshot: Snapshot, board: &str, agents: &mut Vec<ListedAgent>) {
     let mut authority = Authority::new(
         snapshot,
         Subject {
@@ -109,18 +123,20 @@ async fn listed_on(
             kind: ActorKind::Agent,
         },
     );
+    let mut holds: HashMap<String, bool> = HashMap::new();
     agents.retain(|agent| {
-        authority.subject = Subject {
-            id: agent.principal_id.clone(),
-            kind: if agent.personal {
-                ActorKind::Person
-            } else {
-                ActorKind::Agent
-            },
-        };
-        authority.holds_anything(&board.name)
+        *holds.entry(agent.principal_id.clone()).or_insert_with(|| {
+            authority.subject = Subject {
+                id: agent.principal_id.clone(),
+                kind: if agent.personal {
+                    ActorKind::Person
+                } else {
+                    ActorKind::Agent
+                },
+            };
+            authority.holds_anything(board)
+        })
     });
-    Ok(agents)
 }
 
 fn entry(agent: ListedAgent) -> ApiResult<BoardAgent> {
@@ -159,7 +175,7 @@ pub(super) async fn list(
     board: Result<Path<String>, PathRejection>,
 ) -> ApiResult<Json<BoardAgents>> {
     let Path(board) = board.map_err(|_| bad_path())?;
-    let mut agents = listed_on(&state, &identity, &headers, board)
+    let mut agents = listed_on(&state, &identity, &headers, board, None)
         .await?
         .into_iter()
         .map(entry)
@@ -175,10 +191,10 @@ pub(super) async fn card(
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> ApiResult<Json<AgentCard>> {
     let Path((board, id)) = path.map_err(|_| bad_path())?;
-    let json = listed_on(&state, &identity, &headers, board)
+    let json = listed_on(&state, &identity, &headers, board, Some(id))
         .await?
         .into_iter()
-        .find(|agent| agent.id == id)
+        .next()
         .and_then(|agent| agent.manifest)
         .ok_or_else(|| AppError::new(codes::NOT_FOUND, "no such agent card on this board"))?;
     let manifest = stored(&json)?;

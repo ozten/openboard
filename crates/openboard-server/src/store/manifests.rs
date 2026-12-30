@@ -77,8 +77,10 @@ fn owner_of(
         _ => return Ok(Err(NoManifest::Unnamed)),
     }
     let (owned, agent): (bool, Option<(String, String, Option<i64>)>) = conn.query_row(
-        "SELECT c.owned, a.id, a.name, a.revoked_ms
-           FROM credentials c LEFT JOIN agents a ON a.id = c.agent_id
+        "SELECT c.owned OR up.parent_id IS NULL, a.id, a.name, a.revoked_ms
+           FROM credentials c
+           JOIN credentials up ON up.id = c.parent_id
+           LEFT JOIN agents a ON a.id = c.agent_id
           WHERE c.id = ?1",
         [&caller.id],
         |row| {
@@ -117,13 +119,13 @@ fn listed(conn: &Connection, board: &str, now_ms: i64) -> rusqlite::Result<Vec<L
     let key = board_key(board);
     let mut personal = conn.prepare(
         "SELECT a.id, a.name, o.id, o.handle, c.board, c.expires_ms, c.renewable_until_ms,
-                m.manifest, m.declared_ms
+                c.owned, up.expires_ms
            FROM credentials c
+           JOIN credentials up ON up.id = c.parent_id
            JOIN agents a ON a.id = c.agent_id
            JOIN principals o ON o.id = a.owner_id
-           LEFT JOIN agent_manifests m ON m.id =
-                (SELECT max(id) FROM agent_manifests WHERE agent_id = a.id)
-          WHERE c.revoked_ms IS NULL AND c.owned AND a.revoked_ms IS NULL",
+          WHERE c.revoked_ms IS NULL AND a.revoked_ms IS NULL
+            AND (c.owned OR (up.parent_id IS NULL AND up.revoked_ms IS NULL))",
     )?;
     let mut rows = personal.query([])?;
     while let Some(row) = rows.next()? {
@@ -132,7 +134,8 @@ fn listed(conn: &Connection, board: &str, now_ms: i64) -> rusqlite::Result<Vec<L
             continue;
         }
         let id: String = row.get(0)?;
-        let connected = alive(row.get(5)?, row.get(6)?);
+        let owned: bool = row.get(7)?;
+        let connected = alive(row.get(5)?, row.get(6)?) && (owned || now_ms < row.get(8)?);
         if let Some(agent) = agents.get_mut(&id) {
             agent.connected |= connected;
             continue;
@@ -145,18 +148,15 @@ fn listed(conn: &Connection, board: &str, now_ms: i64) -> rusqlite::Result<Vec<L
             personal: true,
             contact: None,
             connected,
-            manifest: row.get(7)?,
-            declared_ms: row.get(8)?,
+            manifest: None,
+            declared_ms: None,
         };
         agents.insert(id, agent);
     }
     let mut standalone = conn.prepare(
-        "SELECT p.id, p.handle, p.contact, c.expires_ms, c.renewable_until_ms,
-                m.manifest, m.declared_ms
+        "SELECT p.id, p.handle, p.contact, c.expires_ms, c.renewable_until_ms
            FROM principals p
            JOIN credentials c ON c.principal_id = p.id
-           LEFT JOIN agent_manifests m ON m.id =
-                (SELECT max(id) FROM agent_manifests WHERE principal_id = p.id)
           WHERE p.kind = 'agent' AND c.parent_id IS NULL AND c.revoked_ms IS NULL",
     )?;
     let mut rows = standalone.query([])?;
@@ -176,12 +176,57 @@ fn listed(conn: &Connection, board: &str, now_ms: i64) -> rusqlite::Result<Vec<L
             personal: false,
             contact: row.get(2)?,
             connected,
-            manifest: row.get(5)?,
-            declared_ms: row.get(6)?,
+            manifest: None,
+            declared_ms: None,
         };
         agents.insert(id, agent);
     }
     Ok(agents.into_values().collect())
+}
+
+fn drop_revoked(conn: &Connection, agents: &mut Vec<ListedAgent>) -> rusqlite::Result<()> {
+    let mut personal =
+        conn.prepare("SELECT EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND revoked_ms IS NULL)")?;
+    let mut standalone = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM credentials
+                         WHERE principal_id = ?1 AND parent_id IS NULL AND revoked_ms IS NULL)",
+    )?;
+    let mut kept = Vec::with_capacity(agents.len());
+    for agent in agents.drain(..) {
+        let statement = if agent.personal {
+            &mut personal
+        } else {
+            &mut standalone
+        };
+        if statement.query_row([&agent.id], |row| row.get(0))? {
+            kept.push(agent);
+        }
+    }
+    *agents = kept;
+    Ok(())
+}
+
+fn load_manifests(conn: &Connection, agents: &mut [ListedAgent]) -> rusqlite::Result<()> {
+    let current = |column: &str| {
+        conn.prepare(&format!(
+            "SELECT manifest, declared_ms FROM agent_manifests
+              WHERE {column} = ?1 ORDER BY id DESC LIMIT 1"
+        ))
+    };
+    let mut personal = current("agent_id")?;
+    let mut standalone = current("principal_id")?;
+    for agent in agents {
+        let statement = if agent.personal {
+            &mut personal
+        } else {
+            &mut standalone
+        };
+        let found = statement
+            .query_row([&agent.id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        (agent.manifest, agent.declared_ms) = found.unzip();
+    }
+    Ok(())
 }
 
 impl Store {
@@ -219,5 +264,13 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         Ok((grants::snapshot(&tx)?, listed(&tx, board, now_ms())?))
+    }
+
+    pub(crate) fn with_manifests(&self, mut agents: Vec<ListedAgent>) -> Result<Vec<ListedAgent>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        drop_revoked(&tx, &mut agents)?;
+        load_manifests(&tx, &mut agents)?;
+        Ok(agents)
     }
 }
