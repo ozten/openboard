@@ -14,7 +14,7 @@ use openboard_api::tokens::{
 };
 use openboard_api::{codes, ActorKind};
 
-use super::grants_routes::network_credential;
+use super::grants_routes::{network_credential, no_grants_here};
 use super::{bad_path, bearer_token, read_json, ApiResult, AppError, Identity, Shared};
 use crate::authz::Action;
 use crate::grants::Ceiling;
@@ -480,6 +480,9 @@ pub(super) async fn set_profile(
     let Path((board, profile)) = path.map_err(|_| bad_path())?;
     let profile = profile_name(profile)?;
     let caller = state.caller(&identity, &headers).await?;
+    if state.mode == Mode::Local {
+        return Err(no_grants_here());
+    }
     let board = state.board(&caller, Ok(Path(board))).await?;
     let request: SetProfileLimit = read_json(&headers, body, "profile limit", || {
         AppError::invalid("the request body is too large for a profile limit")
@@ -487,9 +490,7 @@ pub(super) async fn set_profile(
     })?;
     let scope = parse_scope(&request.can)?;
     let principal_id = caller.principal.id.clone();
-    let credential_id = (state.mode == Mode::Network)
-        .then(|| network_credential(&caller))
-        .transpose()?;
+    let credential_id = Some(network_credential(&caller)?);
     let (stored_profile, stored_scope) = (profile.clone(), scope.clone());
     state
         .db(move |state| {

@@ -679,6 +679,7 @@ impl From<StoreError> for AppError {
             )
             .next("use a new idempotency key for a new message"),
             StoreError::CredentialNotUsable => AppError::unauthenticated(),
+            StoreError::Forbidden => AppError::forbidden(),
             StoreError::TooManyAgents => AppError::invalid(format!(
                 "you have {MAX_AGENTS_PER_PERSON} agents, the most one person may have"
             ))
@@ -2125,6 +2126,7 @@ async fn post_message(
     if let Some(board) = &found {
         state.seen(&caller, board);
     }
+    let issuer = grants_routes::network_issuer(&state, &caller, &board_name)?;
     let (target, channel, thread_id) = match (&request.channel, &request.thread_id) {
         (Some(channel), None) => {
             names::validate_channel(channel).map_err(|reason| invalid_channel(channel, reason))?;
@@ -2199,7 +2201,7 @@ async fn post_message(
     let posted = state
         .db(move |state| {
             post.mentions = state.mentions_in(&post.text);
-            let posted = state.store.post(target, post)?;
+            let posted = state.store.post(target, post, issuer.as_ref())?;
             state.hub.publish(posted.board.id, posted.seq);
             Ok(posted)
         })

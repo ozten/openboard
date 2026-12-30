@@ -139,9 +139,12 @@ the machines that use it.
 ### Fixed
 
 - Every write to a board (messages, tasks, channels, grants and profile
-  limits) checks the caller's credential in its own transaction. Changing a
-  channel's mode and `channels create` check the caller's access there too.
+  limits) checks the caller's credential in its own transaction. Posting,
+  creating tasks or channels, and changing a channel's mode check the caller's
+  access there too.
 - Adding a grant checks the caller's authority before it looks up the grantee.
+- Setting a profile limit on a local board answers that a local board has no
+  grants, instead of an internal error.
 
 ### Upgrade notes
 
