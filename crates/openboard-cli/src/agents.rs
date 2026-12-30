@@ -4,7 +4,7 @@ use openboard_api::agents::{Manifest, Skill, SkillRecord, VouchRequest};
 use openboard_api::codes as api_codes;
 use openboard_api::tokens::Agent;
 
-use crate::cli::{AgentSkillsArgs, SkillsArgs};
+use crate::cli::{AgentApproveArgs, AgentSkillsArgs, SkillsArgs};
 use crate::compat::SKILLS;
 use crate::error::{codes, Failure};
 use crate::{render, shell_quote, Ctx};
@@ -110,13 +110,16 @@ fn manifest_of(agent: &Agent) -> Result<(&Manifest, &str), Failure> {
 
 pub async fn show_skills(ctx: &Ctx<'_>, args: &AgentSkillsArgs) -> Result<(), Failure> {
     let agent = mine(ctx, &args.name).await?;
-    let (manifest, _) = manifest_of(&agent)?;
+    let (manifest, declared_at) = manifest_of(&agent)?;
     ctx.print(&agent_document(&agent), || {
         let mut out = render::own_skills(&agent.handle, Some(manifest), &agent.vouched);
+        let declared_at = render::safe(declared_at);
+        out.push_str(&format!("\ndeclared {declared_at}"));
         if !manifest.skills.is_empty() {
             out.push_str(&format!(
-                "\nto approve after reading: `openboard agent approve {name} <skill>` (or --all); \
-                 to undo: `openboard agent withdraw {name} <skill>`",
+                "\nto approve after reading: `openboard agent approve {name} --all --declared-at \
+                 {declared_at}` (or name skills in place of --all); to undo: \
+                 `openboard agent withdraw {name} <skill>`",
                 name = shell_quote(&agent.name)
             ));
         }
@@ -144,18 +147,22 @@ fn agent_document(agent: &Agent) -> OwnSkills<'_> {
     }
 }
 
-pub async fn approve(
-    ctx: &Ctx<'_>,
-    name: &str,
-    skills: &[String],
-    all: bool,
-) -> Result<(), Failure> {
-    let agent = mine(ctx, name).await?;
-    let (manifest, declared_at) = manifest_of(&agent)?;
-    let approve: Vec<String> = if all {
+pub async fn approve(ctx: &Ctx<'_>, args: &AgentApproveArgs) -> Result<(), Failure> {
+    let Some(declared_at) = &args.declared_at else {
+        return Err(Failure::usage(
+            "approving needs --declared-at, so that it covers only what you read",
+        )
+        .next(format!(
+            "read `openboard agent skills {}`; it prints the command",
+            shell_quote(&args.name)
+        )));
+    };
+    let agent = mine(ctx, &args.name).await?;
+    let (manifest, _) = manifest_of(&agent)?;
+    let approve: Vec<String> = if args.all {
         manifest.skills.iter().map(|s| s.id.clone()).collect()
     } else {
-        skills.to_vec()
+        args.skills.clone()
     };
     if approve.is_empty() {
         return Err(Failure::new(
@@ -165,36 +172,26 @@ pub async fn approve(
         .next("have the agent declare a manifest with skills"));
     }
     let request = VouchRequest {
-        declared_at: declared_at.to_owned(),
+        declared_at: Some(declared_at.clone()),
         approve: approve.clone(),
         withdraw: Vec::new(),
     };
-    send(ctx, &agent, manifest, &request, "approved", &approve).await
+    send(ctx, &agent, &request, "approved", &approve).await
 }
 
 pub async fn withdraw(ctx: &Ctx<'_>, name: &str, skills: &[String]) -> Result<(), Failure> {
     let agent = mine(ctx, name).await?;
-    let (manifest, declared_at) = manifest_of(&agent)?;
     let request = VouchRequest {
-        declared_at: declared_at.to_owned(),
+        declared_at: None,
         approve: Vec::new(),
         withdraw: skills.to_vec(),
     };
-    send(
-        ctx,
-        &agent,
-        manifest,
-        &request,
-        "withdrew approval of",
-        skills,
-    )
-    .await
+    send(ctx, &agent, &request, "withdrew approval of", skills).await
 }
 
 async fn send(
     ctx: &Ctx<'_>,
     agent: &Agent,
-    manifest: &Manifest,
     request: &VouchRequest,
     did: &str,
     named: &[String],
@@ -218,7 +215,7 @@ async fn send(
             }
         })?;
     ctx.print(&answer, || {
-        let shown = Manifest {
+        let declared = agent.manifest.as_ref().map(|manifest| Manifest {
             skills: manifest
                 .skills
                 .iter()
@@ -226,10 +223,19 @@ async fn send(
                 .cloned()
                 .collect(),
             ..manifest.clone()
-        };
-        format!(
+        });
+        let mut out = format!(
             "{did} for {}",
-            render::own_skills(&answer.handle, Some(&shown), &answer.vouched)
-        )
+            render::own_skills(&answer.handle, declared.as_ref(), &answer.vouched)
+        );
+        for id in named {
+            let shown = declared
+                .as_ref()
+                .is_some_and(|manifest| manifest.skills.iter().any(|skill| skill.id == *id));
+            if !shown {
+                out.push_str(&format!("\n  {}: not declared", render::safe(id)));
+            }
+        }
+        out
     })
 }

@@ -342,19 +342,27 @@ pub fn own_skills(handle: &str, manifest: Option<&Manifest>, vouched: &[SkillRec
         out.push_str("\n  no skills");
     }
     for skill in &manifest.skills {
-        let level = vouched
-            .iter()
-            .find(|record| record.id == skill.id)
-            .map_or(SkillLevel::SelfDeclared, |record| record.level);
         let _ = write!(
             out,
-            "\n  {} ({}): level {level}, {}",
+            "\n  {} [{}] {}",
             line(&skill.id),
-            line(&skill.name),
-            approval(vouched, &skill.id)
+            approval(vouched, &skill.id),
+            line(&skill.name)
         );
         for text in skill.description.lines() {
             let _ = write!(out, "\n      {}", line(text));
+        }
+        if !skill.tags.is_empty() {
+            let tags: Vec<String> = skill.tags.iter().map(|tag| line(tag)).collect();
+            let _ = write!(out, "\n      tags: {}", tags.join(", "));
+        }
+        for example in &skill.examples {
+            let mut texts = example.lines();
+            let first = texts.next().unwrap_or_default();
+            let _ = write!(out, "\n      example: {}", line(first));
+            for text in texts {
+                let _ = write!(out, "\n        {}", line(text));
+            }
         }
     }
     out
@@ -380,10 +388,10 @@ pub fn board_skills(skills: &BoardSkills, local: bool, only_wanted: bool) -> Str
             out.push(format!("  {}: {}", line(&skill.id), holders.join(", ")));
         }
     }
-    if skills.wanted.is_empty() {
-        out.push("no skill is wanted by the open tasks you can read".to_owned());
-    } else {
+    if !skills.wanted.is_empty() {
         out.push("wanted:".to_owned());
+    } else if !skills.wanted_more {
+        out.push("no skill is wanted by the open tasks you can read".to_owned());
     }
     for wanted in &skills.wanted {
         let (how, name) = if wanted.required {
@@ -394,6 +402,9 @@ pub fn board_skills(skills: &BoardSkills, local: bool, only_wanted: bool) -> Str
         };
         let tasks = if wanted.tasks == 1 { "task" } else { "tasks" };
         out.push(format!("  {name}: {how} by {} {tasks}", wanted.tasks));
+    }
+    if skills.wanted_more {
+        out.push("more skills are wanted than are listed here".to_owned());
     }
     out.join("\n")
 }
@@ -426,24 +437,25 @@ pub fn agents(list: &BoardAgents, local: bool, leveled: bool) -> String {
             continue;
         };
         let first = manifest.description.lines().next().unwrap_or_default();
-        let _ = writeln!(out, "    {}", line(first));
-        let skills: Vec<String> = manifest
-            .skills
-            .iter()
-            .map(|skill| {
-                let level = if leveled {
-                    format!(", {}", approval(&agent.vouched, &skill.id))
-                } else {
-                    String::new()
-                };
-                format!("{} ({}{level})", line(&skill.id), line(&skill.name))
-            })
-            .collect();
-        if skills.is_empty() {
+        let _ = writeln!(out, "    says: {}", line(first));
+        if manifest.skills.is_empty() {
             out.push_str("    no skills\n");
-        } else {
-            claimed = true;
-            let _ = writeln!(out, "    skills: {}", skills.join(", "));
+            continue;
+        }
+        claimed = true;
+        out.push_str("    skills:\n");
+        for skill in &manifest.skills {
+            let approval = if leveled {
+                format!(" [{}]", approval(&agent.vouched, &skill.id))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "      {}{approval} {}",
+                line(&skill.id),
+                line(&skill.name)
+            );
         }
     }
     if claimed {
@@ -780,6 +792,18 @@ mod tests {
             Some(951_825_600_000)
         );
         assert_eq!(super::parse_rfc3339_ms("yesterday"), None);
+    }
+
+    #[test]
+    fn a_cut_wanted_list_never_reads_as_nothing_wanted() {
+        let skills = openboard_api::agents::BoardSkills {
+            wanted_more: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::board_skills(&skills, false, true),
+            "more skills are wanted than are listed here"
+        );
     }
 
     #[test]
