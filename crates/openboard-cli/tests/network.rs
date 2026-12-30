@@ -4167,12 +4167,15 @@ fn a_declared_manifest_is_listed_with_the_agent_on_the_board() {
     assert!(
         listed.contains(
             "ada@example.com/worker  acts for ada@example.com\n    Writes Rust.\n    \
-             skills: coding/rust (Rust)\n"
+             skills: coding/rust (Rust, not approved)\n"
         ),
         "{listed}"
     );
     assert!(!listed.contains("Ask nicely"), "{listed}");
-    assert!(listed.contains("Nobody has checked them."), "{listed}");
+    assert!(
+        listed.contains("An approval is the word of its owner or the operator."),
+        "{listed}"
+    );
     let listed: Value = run(worker.cli().args(["--json", "agents"])).ok().json();
     assert_eq!(listed["agents"][0]["manifest"]["name"], "worker");
 
@@ -4434,7 +4437,10 @@ fn the_starter_template_works_one_task_and_fails_one_left_unsettled() {
     }
     assert!(!prompts.contains("{{TASK}}"), "{prompts}");
     let listed = run(worker.cli().arg("agents")).ok().stdout;
-    assert!(listed.contains("skills: coding (Coding)"), "{listed}");
+    assert!(
+        listed.contains("skills: coding (Coding, not approved)"),
+        "{listed}"
+    );
 }
 
 #[cfg(unix)]
@@ -4450,4 +4456,176 @@ fn the_starter_template_claims_nothing_on_a_persons_own_login() {
     assert!(out.stderr.contains("derived_token"), "{out:?}");
     assert!(!stub.path().join("prompts").exists(), "{out:?}");
     assert_eq!(build_tasks(&ada)[0]["root"]["task"]["state"], "ready");
+}
+
+const SKILLED: &str = r#"{"name": "worker", "version": "1", "description": "Writes Rust.",
+  "skills": [{"id": "coding/rust", "name": "Rust", "description": "Fixes crates.\nAsk nicely."}]}"#;
+
+#[test]
+fn an_owner_approves_a_skill_and_the_worker_can_then_claim() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+    run_with_stdin(
+        worker.cli().args(["agent", "declare", "--file", "-"]),
+        SKILLED,
+    )
+    .ok();
+
+    let created = run(ada.cli().args([
+        "--json",
+        "tasks",
+        "create",
+        "build",
+        "fix it",
+        "--requires",
+        "coding",
+        "--prefers",
+        "coding/rust",
+    ]))
+    .ok();
+    assert!(
+        created
+            .stderr
+            .contains("openboard: warning: no agent on this board has: coding:owner"),
+        "{created:?}"
+    );
+    let created: Value = created.json();
+    assert_eq!(created["warnings"][0]["code"], "skill_wanted");
+    let id = created["task"]["id"].as_str().unwrap().to_owned();
+
+    let listed = run(ada.cli().args(["tasks", "--requires", "coding"]))
+        .ok()
+        .stdout;
+    assert!(
+        listed.contains("requires coding  prefers coding/rust"),
+        "{listed}"
+    );
+    let shown = run(ada.cli().args(["tasks", "show", &id])).ok().stdout;
+    assert!(shown.contains("  requires: coding\n"), "{shown}");
+
+    run(worker.cli().args(["--json", "tasks", "claim", &id])).error(1, "not_eligible");
+    let ready = ["--json", "tasks", "claim", "--ready", "build"];
+    let from = ["--from", "ada@example.com"];
+    run(worker.cli().args(ready).args(from)).error(1, "nothing_ready");
+
+    let wanted = run(ada.cli().args(["skills", "--wanted"])).ok().stdout;
+    assert!(wanted.contains("coding: required by 1 task\n"), "{wanted}");
+    assert!(!wanted.contains("coding/rust"), "{wanted}");
+
+    let own = run(ada.cli().args(["agent", "skills", "worker"]))
+        .ok()
+        .stdout;
+    assert!(
+        own.contains(
+            "coding/rust (Rust): level self, not approved\n      Fixes crates.\n      Ask nicely."
+        ),
+        "{own}"
+    );
+    assert!(own.contains("openboard agent approve worker"), "{own}");
+    run(ada
+        .cli()
+        .args(["--json", "agent", "approve", "nobody", "--all"]))
+    .error(1, "not_found");
+    run(ada
+        .cli()
+        .args(["--json", "agent", "approve", "worker", "other"]))
+    .error(1, "invalid_request");
+    let both = run(ada
+        .cli()
+        .args(["agent", "approve", "worker", "coding/rust", "--all"]));
+    assert_eq!(both.code, Some(2), "{both:?}");
+    run(worker
+        .cli()
+        .args(["--json", "agent", "approve", "worker", "--all"]))
+    .error(1, "derived_token");
+
+    let approved = run(ada
+        .cli()
+        .args(["agent", "approve", "worker", "coding/rust"]))
+    .ok()
+    .stdout;
+    assert!(
+        approved.contains("level owner, approved by ada@example.com\n      Fixes crates."),
+        "{approved}"
+    );
+    let skills = run(ada.cli().arg("skills")).ok().stdout;
+    assert!(
+        skills.contains("coding/rust: ada@example.com/worker (owner)"),
+        "{skills}"
+    );
+    let listed = run(ada.cli().arg("agents")).ok().stdout;
+    assert!(
+        listed.contains("coding/rust (Rust, approved by ada@example.com)"),
+        "{listed}"
+    );
+    run(worker.cli().args(["tasks", "claim", &id])).ok();
+
+    run(ada
+        .cli()
+        .args(["agent", "withdraw", "worker", "coding/rust"]))
+    .ok();
+    let listed = run(ada.cli().arg("agents")).ok().stdout;
+    assert!(
+        listed.contains("coding/rust (Rust, not approved)"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_ready_claim_skips_tasks_and_the_operator_approves_an_invited_agent() {
+    let board = NetBoard::start();
+    let lead = board.enrol("lead");
+    let reviewer = board.enrol("reviewer");
+    let none = run(lead
+        .cli()
+        .args(["--json", "tasks", "claim", "msg_1", "--requires", "x"]));
+    assert_eq!(none.code, Some(2), "{none:?}");
+
+    run_with_stdin(
+        reviewer.cli().args(["agent", "declare", "--file", "-"]),
+        SKILLED,
+    )
+    .ok();
+    let plan = r#"[{"text": "hard", "requires": ["coding/rust"]}, {"text": "easy"}]"#;
+    let planned = run_with_stdin(
+        lead.cli()
+            .args(["--json", "tasks", "create", "build", "--file", "-"]),
+        plan,
+    )
+    .ok();
+    let planned: Value = planned.json();
+    assert_eq!(planned["warnings"][0]["code"], "skill_wanted");
+
+    let claim = [
+        "--json", "tasks", "claim", "--ready", "build", "--from", "lead",
+    ];
+    run(reviewer.cli().args(claim).args(["--requires", "coding"])).error(1, "nothing_ready");
+    let easy: Value = run(reviewer.cli().args(claim)).ok().json();
+    assert_eq!(easy["task"]["text"], "easy");
+
+    let admin = |args: &[&str]| {
+        run(openboard()
+            .args(["admin", "skills"])
+            .args(args)
+            .arg("--data-dir")
+            .arg(board.data_dir()))
+    };
+    let shown = admin(&["reviewer"]).ok().stdout;
+    assert!(shown.contains("level self, not approved"), "{shown}");
+    let approved = admin(&["reviewer", "--approve", "coding/rust"]).ok().stdout;
+    assert!(
+        approved.contains("level owner, approved by the operator"),
+        "{approved}"
+    );
+    let hard: Value = run(reviewer.cli().args(claim).args(["--requires", "coding"]))
+        .ok()
+        .json();
+    assert_eq!(hard["task"]["text"], "hard");
+    let withdrawn = admin(&["reviewer", "--withdraw", "coding/rust"])
+        .ok()
+        .stdout;
+    assert!(withdrawn.contains("not approved"), "{withdrawn}");
+    let missing = admin(&["nobody"]);
+    assert_eq!(missing.code, Some(1), "{missing:?}");
 }

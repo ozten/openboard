@@ -579,6 +579,7 @@ async fn dispatch(
                 None => grants::agent(&ctx, command).await,
             },
             Command::Agents => agents::list(&ctx).await,
+            Command::Skills(args) => agents::skills(&ctx, args).await,
             Command::Tasks(args) => tasks::run(&ctx, args, task_input).await,
             Command::Serve(_)
             | Command::Admin(_)

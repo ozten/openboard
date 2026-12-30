@@ -19,6 +19,7 @@ use openboard_api::{ActorKind, Message, Thread, ThreadSummary};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
+use super::skills::{self, TaskSkills};
 use super::{
     actor_from_row, append_event, channel_clause, ensure_board, fill_messages, head,
     insert_message, load_message, message_from_row, random_hex, upsert_actor, BoardRef,
@@ -48,6 +49,9 @@ pub(crate) enum TaskError {
     /// Holds what is wrong, without any message text.
     InvalidNeeds(String),
     InvalidAssignee,
+    NotEligible {
+        missing: Vec<String>,
+    },
 }
 
 impl From<TaskError> for StoreError {
@@ -113,6 +117,7 @@ pub(crate) struct NewTask {
     pub brief: Brief,
     pub labels: BTreeMap<String, String>,
     pub needs: Vec<String>,
+    pub skills: TaskSkills,
     pub assignee: Option<AssigneeSpec>,
     /// Claim it in the same write, with this lease in milliseconds.
     pub claim: Option<i64>,
@@ -132,6 +137,7 @@ pub(crate) struct BatchEntry {
     pub text: String,
     pub labels: BTreeMap<String, String>,
     pub needs: Vec<Need>,
+    pub skills: TaskSkills,
     pub assignee: Option<AssigneeSpec>,
     pub mentions: MentionInput,
 }
@@ -204,6 +210,7 @@ pub(crate) struct TaskQuery {
     pub states: Vec<&'static str>,
     pub label: Option<LabelFilter>,
     pub assignee: Option<String>,
+    pub requires: Option<String>,
     pub after: Option<i64>,
     pub limit: u32,
 }
@@ -286,6 +293,24 @@ fn may_claim_assigned(task: &Row, by: &Writer) -> bool {
                 }
         }
     }
+}
+
+fn check_eligible(conn: &Connection, by: &Writer, id: &str) -> Result<()> {
+    let Some(held) = skills::held(conn, by.credential_id.as_deref())? else {
+        return Ok(());
+    };
+    let missing = skills::missing(conn, id, &held)?;
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(TaskError::NotEligible { missing }.into())
+    }
+}
+
+fn requires_clause(skill: &str, values: &mut Vec<Value>) -> &'static str {
+    values.extend(std::iter::repeat_n(Value::Text(skill.to_owned()), 3));
+    " AND EXISTS (SELECT 1 FROM task_skills f WHERE f.task_id = t.id AND f.required \
+     AND (f.skill = ? OR substr(f.skill, 1, length(?) + 1) = ? || '/'))"
 }
 
 /// The error for a task that cannot be claimed because of its state.
@@ -930,6 +955,7 @@ impl Store {
             revision,
         )?;
         insert_needs(&tx, &id, &task.needs)?;
+        skills::insert_task_skills(&tx, &id, &task.skills)?;
         let claim = match task.claim {
             None => None,
             Some(lease) => {
@@ -939,6 +965,7 @@ impl Store {
                 if !may_claim_assigned(&row_now, by) {
                     return Err(TaskError::Assigned.into());
                 }
+                check_eligible(&tx, by, &id)?;
                 let claim = take(&tx, &board, &row_now, by, Some(lease))?;
                 seq = claim.seq.unwrap_or(seq);
                 Some(claim)
@@ -1091,6 +1118,7 @@ impl Store {
                 waiting,
                 1,
             )?;
+            skills::insert_task_skills(&tx, &inserted.id, &entry.skills)?;
             seq = created;
             ids.push(inserted.id);
         }
@@ -1133,6 +1161,7 @@ impl Store {
         if !may_claim_assigned(&task, by) {
             return Err(TaskError::Assigned.into());
         }
+        check_eligible(&tx, by, &task.id)?;
         let claim = take(&tx, board, &task, by, lease_ms)?;
         tx.commit()?;
         Ok(claim)
@@ -1149,6 +1178,7 @@ impl Store {
         channel: &ChannelSel,
         labels: &[LabelFilter],
         from: &[CreatorSel],
+        requires: Option<&str>,
         lease_ms: Option<i64>,
         can_claim: &dyn Fn(&str) -> bool,
         local: bool,
@@ -1223,10 +1253,30 @@ impl Store {
             }
             sql.push(')');
         }
+        if let Some(skill) = requires {
+            sql.push_str(requires_clause(skill, &mut values));
+        }
+        let mut preferred = String::new();
+        if let Some(held) = skills::held(&tx, by.credential_id.as_deref())? {
+            let held = serde_json::to_string(&held)
+                .map_err(|error| StoreError::Other(error.to_string()))?;
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM task_skills r WHERE r.task_id = t.id \
+                 AND r.required AND (r.skill || ':' || r.level) NOT IN \
+                 (SELECT value FROM json_each(?)))",
+            );
+            values.push(Value::Text(held.clone()));
+            preferred = " NOT EXISTS (SELECT 1 FROM task_skills w WHERE w.task_id = t.id \
+                 AND NOT w.required AND (w.skill || ':' || w.level) IN \
+                 (SELECT value FROM json_each(?))),"
+                .to_owned();
+            values.push(Value::Text(held));
+        }
         // The first in order that the caller may claim in its own channel; a
         // subtree selection can reach channels it may not claim in.
         sql.push_str(&format!(
-            " ORDER BY (t.assignee_principal IS NULL), t.created_seq LIMIT {MAX_CLAIM_SCAN}"
+            " ORDER BY (t.assignee_principal IS NULL),{preferred} t.created_seq \
+             LIMIT {MAX_CLAIM_SCAN}"
         ));
         let mut found: Option<String> = None;
         {
@@ -1568,6 +1618,9 @@ impl Store {
             sql.push_str(" AND lower(t.assignee_handle) = lower(?)");
             values.push(Value::Text(assignee.clone()));
         }
+        if let Some(skill) = &query.requires {
+            sql.push_str(requires_clause(skill, &mut values));
+        }
         if let Some(after) = query.after {
             sql.push_str(" AND t.created_seq > ?");
             values.push(Value::Integer(after));
@@ -1612,7 +1665,11 @@ pub(super) fn fill_tasks(
                 o.id, o.kind, o.handle, o.profile,
                 c.id, c.kind, c.handle, c.profile,
                 h.id, h.kind, h.handle, h.profile,
-                (SELECT json_group_array(n.needs_id) FROM task_needs n WHERE n.task_id = t.id)
+                (SELECT json_group_array(n.needs_id) FROM task_needs n WHERE n.task_id = t.id),
+                (SELECT json_group_array(s.skill || ':' || s.level) FROM task_skills s
+                  WHERE s.task_id = t.id AND s.required),
+                (SELECT json_group_array(s.skill) FROM task_skills s
+                  WHERE s.task_id = t.id AND NOT s.required)
          FROM tasks t
          JOIN actors o ON o.id = t.creator_actor
          JOIN actors c ON c.id = t.changed_actor
@@ -1628,9 +1685,13 @@ pub(super) fn fill_tasks(
         let state: String = r.get(1)?;
         let claimed = state == states::CLAIMED;
         let holder: Option<String> = r.get(18)?;
-        let needs: String = r.get(22)?;
-        let mut needs: Vec<String> = serde_json::from_str(&needs).unwrap_or_default();
-        needs.sort();
+        let list = |at: usize| -> rusqlite::Result<Vec<String>> {
+            let mut list: Vec<String> =
+                serde_json::from_str(&r.get::<_, String>(at)?).unwrap_or_default();
+            list.sort();
+            Ok(list)
+        };
+        let needs = list(22)?;
         let lease_until: Option<i64> = r.get(4)?;
         messages[*index].task = Some(openboard_api::tasks::Task {
             assignee: r.get(2)?,
@@ -1652,6 +1713,8 @@ pub(super) fn fill_tasks(
                 _ => None,
             },
             needs,
+            requires: list(23)?,
+            prefers: list(24)?,
             state,
         });
     }

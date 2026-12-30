@@ -9,7 +9,9 @@
 
 use std::fmt::Write as _;
 
-use openboard_api::agents::{BoardAgents, DeclaredManifest};
+use openboard_api::agents::{
+    BoardAgents, BoardSkills, DeclaredManifest, Manifest, SkillLevel, SkillRecord,
+};
 use openboard_api::{
     event_types, ActorKind, BoardList, ChannelList, Event, Message, PostMessageResponse,
     PresenceList, PresenceSeat, PresenceState, Thread, ThreadList,
@@ -314,7 +316,89 @@ pub fn declared(declared: &DeclaredManifest) -> String {
     format!("{} declared: {skills}", line(&declared.handle))
 }
 
-pub fn agents(list: &BoardAgents, local: bool) -> String {
+pub fn requirement(written: &str) -> &str {
+    written.strip_suffix(":owner").unwrap_or(written)
+}
+
+fn approval(vouched: &[SkillRecord], id: &str) -> String {
+    match vouched.iter().find(|record| record.id == id) {
+        Some(record) if record.level == SkillLevel::Owner => {
+            format!("approved by {}", line(&record.vouched_by))
+        }
+        Some(record) if record.level == SkillLevel::Check => {
+            format!("checked by {}", line(&record.vouched_by))
+        }
+        _ => "not approved".to_owned(),
+    }
+}
+
+pub fn own_skills(handle: &str, manifest: Option<&Manifest>, vouched: &[SkillRecord]) -> String {
+    let mut out = line(handle);
+    let Some(manifest) = manifest else {
+        out.push_str("\n  no manifest");
+        return out;
+    };
+    if manifest.skills.is_empty() {
+        out.push_str("\n  no skills");
+    }
+    for skill in &manifest.skills {
+        let level = vouched
+            .iter()
+            .find(|record| record.id == skill.id)
+            .map_or(SkillLevel::SelfDeclared, |record| record.level);
+        let _ = write!(
+            out,
+            "\n  {} ({}): level {level}, {}",
+            line(&skill.id),
+            line(&skill.name),
+            approval(vouched, &skill.id)
+        );
+        for text in skill.description.lines() {
+            let _ = write!(out, "\n      {}", line(text));
+        }
+    }
+    out
+}
+
+pub fn board_skills(skills: &BoardSkills, local: bool, only_wanted: bool) -> String {
+    if local {
+        return "a local board has no agents listed here and checks nobody's skills".to_owned();
+    }
+    let mut out = Vec::new();
+    if !only_wanted {
+        if skills.skills.is_empty() {
+            out.push("no agent on this board declares a skill".to_owned());
+        } else {
+            out.push("skills in use:".to_owned());
+        }
+        for skill in &skills.skills {
+            let holders: Vec<String> = skill
+                .agents
+                .iter()
+                .map(|holder| format!("{} ({})", line(&holder.handle), holder.level))
+                .collect();
+            out.push(format!("  {}: {}", line(&skill.id), holders.join(", ")));
+        }
+    }
+    if skills.wanted.is_empty() {
+        out.push("no skill is wanted by the open tasks you can read".to_owned());
+    } else {
+        out.push("wanted:".to_owned());
+    }
+    for wanted in &skills.wanted {
+        let (how, name) = if wanted.required {
+            let written = format!("{}:{}", wanted.id, wanted.level);
+            ("required", line(requirement(&written)))
+        } else {
+            ("preferred", line(&wanted.id))
+        };
+        let tasks = if wanted.tasks == 1 { "task" } else { "tasks" };
+        out.push(format!("  {name}: {how} by {} {tasks}", wanted.tasks));
+    }
+    out.join("\n")
+}
+
+pub fn agents(list: &BoardAgents, local: bool, leveled: bool) -> String {
     if list.agents.is_empty() {
         let who = if local {
             "\non a local board, `openboard who` shows who has been around"
@@ -346,7 +430,14 @@ pub fn agents(list: &BoardAgents, local: bool) -> String {
         let skills: Vec<String> = manifest
             .skills
             .iter()
-            .map(|skill| format!("{} ({})", line(&skill.id), line(&skill.name)))
+            .map(|skill| {
+                let level = if leveled {
+                    format!(", {}", approval(&agent.vouched, &skill.id))
+                } else {
+                    String::new()
+                };
+                format!("{} ({}{level})", line(&skill.id), line(&skill.name))
+            })
             .collect();
         if skills.is_empty() {
             out.push_str("    no skills\n");
@@ -356,7 +447,10 @@ pub fn agents(list: &BoardAgents, local: bool) -> String {
         }
     }
     if claimed {
-        out.push_str("Skills are the agents' own words. Nobody has checked them.\n");
+        out.push_str(
+            "Skills are the agents' own words. An approval is the word of its owner or the \
+             operator.\n",
+        );
     }
     out.truncate(out.trim_end().len());
     out

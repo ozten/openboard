@@ -30,7 +30,9 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 
-use crate::compat::{self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, TASKS};
+use crate::compat::{
+    self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, SKILLS, TASKS,
+};
 use crate::error::{codes, Failure};
 use crate::logins::Secret;
 use crate::render;
@@ -51,6 +53,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LONG_POLL_GRACE: Duration = Duration::from_secs(30);
 pub const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn skills_or_tasks(uses_skills: bool) -> &'static Requirement {
+    if uses_skills {
+        SKILLS
+    } else {
+        TASKS
+    }
+}
 
 pub struct Client {
     http: reqwest::Client,
@@ -204,6 +214,17 @@ impl Client {
     /// `requirement` explains; see [`compat::explain`].
     pub fn needs(&self, requirement: &Requirement, failure: Failure) -> Failure {
         compat::explain(failure, self.server().as_ref(), requirement)
+    }
+
+    pub fn require(&self, requirement: &Requirement) -> Result<(), Failure> {
+        match self.server() {
+            Some(server) if compat::too_old(&server, requirement) => Err(Failure::new(
+                api_codes::INVALID_REQUEST,
+                "the board does not know about skills, so it cannot do this",
+            )
+            .next(compat::older_board_hint(&server, requirement))),
+            _ => Ok(()),
+        }
     }
 
     fn is_network(&self) -> bool {
@@ -819,6 +840,35 @@ impl Client {
         .map_err(|failure| self.needs(MANIFESTS, self.board_missing(failure)))
     }
 
+    pub async fn board_skills(&self) -> Result<openboard_api::agents::BoardSkills, Failure> {
+        self.json(self.request(
+            Method::GET,
+            self.endpoint(&["skills"]),
+            Some(REQUEST_TIMEOUT),
+        ))
+        .await
+        .map_err(|failure| self.needs(SKILLS, self.board_missing(failure)))
+    }
+
+    pub async fn my_agents(&self) -> Result<openboard_api::tokens::AgentList, Failure> {
+        let url = self.root(&["agents"]);
+        self.json(self.request(Method::GET, url, Some(REQUEST_TIMEOUT)))
+            .await
+            .map_err(|failure| self.needs(SKILLS, failure))
+    }
+
+    pub async fn vouch(
+        &self,
+        agent_id: &str,
+        request: &openboard_api::agents::VouchRequest,
+    ) -> Result<openboard_api::agents::VouchedSkills, Failure> {
+        let url = self.root(&["agents", agent_id, "skills"]);
+        let http = self.request(Method::POST, url, Some(REQUEST_TIMEOUT));
+        self.json(Self::with_json(http, request)?)
+            .await
+            .map_err(|failure| self.needs(SKILLS, failure))
+    }
+
     pub async fn threads(&self, query: &ThreadsQuery) -> Result<ThreadList, Failure> {
         let mut url = self.endpoint(&["threads"]);
         {
@@ -938,9 +988,10 @@ impl Client {
             self.endpoint(&["tasks"]),
             Some(REQUEST_TIMEOUT),
         );
+        let needed = skills_or_tasks(!request.requires.is_empty() || !request.prefers.is_empty());
         self.json(Self::with_json(http, request)?)
             .await
-            .map_err(|failure| self.needs(TASKS, failure))
+            .map_err(|failure| self.needs(needed, failure))
     }
 
     /// `POST /v1/tokens`.
@@ -1113,9 +1164,15 @@ impl Client {
     ) -> Result<CreateTasksResponse, Failure> {
         let url = self.endpoint(&["tasks", "batch"]);
         let http = self.request(Method::POST, url, Some(REQUEST_TIMEOUT));
+        let needed = skills_or_tasks(
+            request
+                .tasks
+                .iter()
+                .any(|task| !task.requires.is_empty() || !task.prefers.is_empty()),
+        );
         self.json(Self::with_json(http, request)?)
             .await
-            .map_err(|failure| self.needs(TASKS, failure))
+            .map_err(|failure| self.needs(needed, failure))
     }
 
     /// `GET /tasks`.
@@ -1128,6 +1185,7 @@ impl Client {
                 ("state", &query.state),
                 ("label", &query.label),
                 ("for", &query.assignee),
+                ("requires", &query.requires),
                 ("cursor", &query.cursor),
             ] {
                 if let Some(value) = value {
@@ -1165,9 +1223,10 @@ impl Client {
         let hold = Duration::from_secs(request.wait.unwrap_or(0));
         let url = self.endpoint(&["tasks", "claim"]);
         let http = self.request(Method::POST, url, Some(hold + LONG_POLL_GRACE));
+        let needed = skills_or_tasks(request.requires.is_some());
         self.json(Self::with_json(http, request)?)
             .await
-            .map_err(|failure| self.needs(TASKS, failure))
+            .map_err(|failure| self.needs(needed, failure))
     }
 
     /// `POST /tasks/{id}/{action}`. A claim or a renewal answers with a

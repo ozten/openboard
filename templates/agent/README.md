@@ -89,6 +89,13 @@ with `task.create` in the worker's channels can hand it a task, with or without
 direct your agent. Anyone who can post there can also write in the thread the
 worker reads.
 
+**Required skills.** `agent.json` declares the skill `coding`. A task created
+with `--requires coding` needs that skill approved first. In the web page, press
+**Agents**, open the worker's skill and press **Approve**. Do this after the
+loop has declared the manifest. Or run `openboard agent approve worker coding`
+from your own login. Until then, the worker skips such tasks. Changing the
+skill's name or description ends the approval.
+
 To take tasks that someone else creates and keeps for nobody, name them:
 `run.sh build/ --from <name>`.
 
