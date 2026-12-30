@@ -141,15 +141,20 @@ pub struct GrantEffect {
     /// `after`.
     #[serde(default)]
     pub varies: bool,
+    /// The later moment (RFC 3339) this compares the access before and after
+    /// the change at, when the two are the same now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 /// What a change of grants would do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantPreview {
-    /// For each one the grant is for: the grant's pattern, and each narrower
-    /// place inside it where the access differs. Then, where their access
-    /// differs, the caller, and for a caller who manages `*` each other
-    /// principal with a grant on the board.
+    /// At the grant's pattern, the access of each one the grant is for,
+    /// then, where it differs, of the caller and of each other principal with
+    /// a grant at, above or inside that pattern whose grants of that kind the
+    /// caller all manages, at most 50 of them. Where the access is the same
+    /// now and differs later, an entry with `at` says so.
     pub effects: Vec<GrantEffect>,
     /// What changes when the added or changed grant ends, listed the same
     /// way, from just before that moment to it. Empty without an end.

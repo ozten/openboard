@@ -315,21 +315,26 @@ pub(super) async fn preview_grant(
                 .preview_grants(&board, &writer, &issuer, &request)
         })
         .await?;
-    let listed = |effects: Vec<(String, grants::Effect)>| {
-        effects
-            .into_iter()
-            .map(|(who, effect)| GrantEffect {
-                who,
-                pattern: effect.pattern.to_string(),
-                before: effect.before.to_string(),
-                after: effect.after.to_string(),
-                varies: effect.varies,
-            })
-            .collect()
+    let pattern = forecast.pattern.to_string();
+    let listed = |who: String, at: Option<i64>, effect: grants::Effect| GrantEffect {
+        who,
+        pattern: pattern.clone(),
+        before: effect.before.to_string(),
+        after: effect.after.to_string(),
+        varies: effect.varies,
+        at: at.map(rfc3339_from_ms),
     };
     Ok(Json(GrantPreview {
-        effects: listed(forecast.effects),
-        ending: listed(forecast.ending),
+        effects: forecast
+            .effects
+            .into_iter()
+            .map(|(who, at, effect)| listed(who, at, effect))
+            .collect(),
+        ending: forecast
+            .ending
+            .into_iter()
+            .map(|(who, effect)| listed(who, None, effect))
+            .collect(),
         others_affected: forecast.others_affected,
         loses_read: forecast.loses_read,
         opens_reading: forecast.opens_reading,

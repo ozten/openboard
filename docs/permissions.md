@@ -436,7 +436,10 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   own authority expires cannot extend the grant that gives it.
 - **Previewing** a change (`POST /v1/boards/{board}/grants/preview`) takes
   what the change takes and is refused as it would be. It writes nothing. It
-  compares the access before and after now and each time a grant ends.
+  compares the access before and after now and each time a grant ends. It
+  judges the principals holding an active grant at, above or inside the
+  changed pattern, besides the grantee and the caller; a grant elsewhere on the
+  board has no part in it.
 - **Issued grants outlive their issuer.** Revoking the administrator who
   made a grant does not remove it. The grant log records who made each one.
   (Tokens are the opposite: they end with their parent.)
@@ -445,7 +448,9 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   would not have had it: at once, or later, when a grant ends. The access
   before and after the change is compared now and at each such end. The notice
   is posted at the change, written as that person and labelled
-  `board.notice=access_granted`, in each existing channel it opens. It cannot
+  `board.notice=access_granted`. It goes to the channels that exist when the
+  change is made and that the change opens, at once or later; a channel
+  created afterwards gets none. It cannot
   be turned off, and a message labelled `board.notice` cannot be edited or
   deleted by anyone, its author and holders of `delete` included.
 
@@ -539,15 +544,16 @@ and where exists, the page offers to change it instead of adding a second.
 The [rules for changing grants](#administration-who-may-change-grants) apply
 as they do to `openboard grant`.
 
-Before anything is saved, the page shows what the change does: at its pattern,
-and at each narrower one inside it where the access differs. For a group it
+Before anything is saved, the page shows what the change does at its pattern,
+and says where a narrower grant leaves something else in place. For a group it
 describes a member with no grant of its own that reaches there. It adds your
 own access where that differs, because a grant to a group at a narrower place
-replaces its members' own wider grants. If you manage `*`, it names each other
-principal with a grant on the board whose access differs, up to 50, and says
-when there are more. Otherwise it names nobody else, and says when someone
-whose grants you do not see is affected. A grant with an end also shows what
-happens when it ends.
+replaces its members' own wider grants. It names each other principal with a
+grant at, above or inside the pattern whose access differs, when you manage
+the patterns of all of that principal's own such grants, up to 50. It says
+when others are affected too. Where the access is the same now and differs
+later, it says from when. A grant with an end also shows what happens when it
+ends.
 
 The page asks a second time when, now or once a grant ends, the change would
 end your own right to manage there, leave nobody managing the whole board,
