@@ -93,10 +93,7 @@ function refuseElsewhere(token, url, { pinned, replacedFetch }) {
   if (named === null) {
     return;
   }
-  let origin = named;
-  try {
-    origin = new URL(named).origin;
-  } catch {}
+  const origin = URL.canParse(named) ? new URL(named).origin : named;
   const secure = url.protocol === "https:";
   if (secure && (pinned || origin === url.origin)) {
     return;
