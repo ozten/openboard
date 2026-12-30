@@ -40,15 +40,18 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use openboard_api::agents::{Manifest, SkillRecord};
 use openboard_api::auth::{
     CredentialInfo, Invite, DEFAULT_INVITE_TTL_SECS, DEFAULT_TOKEN_TTL_SECS,
 };
 use openboard_api::web::{sign_in_link, DEFAULT_SESSION_TTL_SECS};
 use openboard_api::ActorKind;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::identity::{self, InviteKind, LogEntry};
 use crate::names;
+use crate::store::manifests::{self, Of};
+use crate::store::skills::{self, VouchError, VouchLog};
 use crate::store::{
     CopyError, BACKUP_PREFIX, DB_FILE_NAME, OLDEST_IDENTITY_SCHEMA, ON_DEMAND_BACKUP_PREFIX,
     SCHEMA_VERSION,
@@ -57,6 +60,14 @@ use crate::time::{now_ms, now_rfc3339, rfc3339_from_ms};
 use crate::Mode;
 
 pub use crate::identity::{log_kinds, PeopleSettings};
+
+mod signin;
+
+pub use signin::{
+    add_signin_provider, link_signin, list_signin_providers, remove_signin_provider,
+    set_signin_provider, unlink_signin, NewSignInProvider, SignInLink, SignInProviderChange,
+    SignInProviderInfo, SignInRemoved, SignInUnlinked,
+};
 
 /// Why an operator function failed.
 #[derive(Debug)]
@@ -90,6 +101,22 @@ pub enum OperatorError {
     BackupNotWritten(PathBuf, String),
     InvalidContact(&'static str),
     ContactNeedsMigration,
+    /// A sign-in provider or link that is not accepted. Holds the reason.
+    SignIn(String),
+    /// No sign-in provider has this name.
+    NoSuchSignInProvider(String),
+    /// A sign-in provider already has this name.
+    SignInProviderExists(String),
+    /// The database is older than sign-in providers.
+    SignInNeedsStart,
+    /// The database is older than skill records: start the server on it once.
+    SkillsNeedMigration,
+    /// The name is a person's. People approve their own agents' skills.
+    PersonSkills(String),
+    /// The skills cannot be vouched for as asked. Holds the reason.
+    InvalidSkills(String),
+    /// The named agent declared again since its skills were read.
+    SkillsChanged(String),
     /// The database could not be read or written.
     Storage(String),
 }
@@ -111,6 +138,28 @@ impl fmt::Display for OperatorError {
                 "this data directory cannot record a contact yet: start this version of the \
                  server on it once first",
             ),
+            OperatorError::SignIn(reason) => f.write_str(reason),
+            OperatorError::NoSuchSignInProvider(name) => {
+                write!(f, "no sign-in provider is named {name}")
+            }
+            OperatorError::SignInProviderExists(name) => {
+                write!(f, "a sign-in provider named {name} exists already")
+            }
+            OperatorError::SignInNeedsStart => {
+                f.write_str("start the board once with this version first")
+            }
+            OperatorError::SkillsNeedMigration => f.write_str(
+                "this data directory has no skill records yet: start this version of the \
+                 server on it once first",
+            ),
+            OperatorError::PersonSkills(name) => write!(
+                f,
+                "{name} is a person: people approve their own agents' skills"
+            ),
+            OperatorError::InvalidSkills(reason) => write!(f, "invalid skills: {reason}"),
+            OperatorError::SkillsChanged(name) => {
+                write!(f, "{name} changed its manifest since you read it")
+            }
             OperatorError::NoSuchCredential(id) => write!(f, "no credential has the ID {id}"),
             OperatorError::NoSuchPrincipal(name) => write!(f, "no agent or person is named {name}"),
             OperatorError::NoSuchGrant(id) => write!(f, "no grant has the ID {id}"),
@@ -147,6 +196,7 @@ impl From<rusqlite::Error> for OperatorError {
 type Result<T> = std::result::Result<T, OperatorError>;
 
 const FIRST_CONTACT_SCHEMA: i64 = 11;
+const FIRST_SKILLS_SCHEMA: i64 = 12;
 
 /// How a board is reached, and how its clients know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +577,9 @@ fn new_invite(
     if contact.is_some() && !records_contacts {
         return Err(OperatorError::ContactNeedsMigration);
     }
+    if kind == InviteKind::Person {
+        signin::refuse_waiting_address(&tx, name)?;
+    }
     let created = identity::create_invite(
         &tx,
         name,
@@ -565,6 +618,144 @@ fn ttl_ms(secs: u64) -> i64 {
     // could overflow.
     const MAX_SECS: u64 = 1000 * 366 * 24 * 60 * 60;
     (secs.min(MAX_SECS) * 1000) as i64
+}
+
+/// A standalone agent's skills, as the operator reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSkills {
+    pub handle: String,
+    pub manifest: Option<Manifest>,
+    /// When `manifest` was declared: what [`vouch`] needs to approve.
+    pub declared_at: Option<String>,
+    /// The skill records, in the manifest's order.
+    pub vouched: Vec<SkillRecord>,
+}
+
+struct Standalone {
+    id: String,
+    handle: String,
+    manifest: Option<String>,
+    declared_ms: Option<i64>,
+}
+
+fn standalone(conn: &Connection, name: &str) -> Result<Standalone> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < FIRST_SKILLS_SCHEMA {
+        return Err(OperatorError::SkillsNeedMigration);
+    }
+    let (id, kind, handle): (String, String, String) = conn
+        .query_row(
+            "SELECT id, kind, handle FROM principals WHERE handle_key = ?1",
+            [names::handle_key(name)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| OperatorError::NoSuchPrincipal(name.to_owned()))?;
+    match identity::parse_actor_kind(&kind) {
+        Some(ActorKind::Agent) => {}
+        Some(ActorKind::Person) => return Err(OperatorError::PersonSkills(handle)),
+        _ => return Err(OperatorError::NoSuchPrincipal(name.to_owned())),
+    }
+    let (manifest, declared_ms) = manifests::latest(conn, &Of::Principal(&id))?.unzip();
+    Ok(Standalone {
+        id,
+        handle,
+        manifest,
+        declared_ms,
+    })
+}
+
+fn skills_of(conn: &Connection, agent: Standalone) -> Result<AgentSkills> {
+    let vouched = skills::records(conn, &Of::Principal(&agent.id), agent.manifest.as_deref())?;
+    let manifest = agent
+        .manifest
+        .as_deref()
+        .map(crate::manifest::decode)
+        .transpose()
+        .map_err(|error| OperatorError::Storage(error.to_string()))?;
+    Ok(AgentSkills {
+        handle: agent.handle,
+        manifest,
+        declared_at: agent.declared_ms.map(rfc3339_from_ms),
+        vouched,
+    })
+}
+
+/// A standalone agent's manifest and skill records.
+pub fn agent_skills(data_dir: &Path, name: &str) -> Result<AgentSkills> {
+    let (mut conn, schema) = open(data_dir, false)?;
+    if matches!(schema, Schema::Old) {
+        return Err(OperatorError::SkillsNeedMigration);
+    }
+    let tx = conn.transaction()?;
+    let agent = standalone(&tx, name)?;
+    skills_of(&tx, agent)
+}
+
+/// Approves skills of a standalone agent, or withdraws the approval, as the
+/// operator. Returns what [`agent_skills`] would afterwards.
+///
+/// Approving needs `declared_at` as [`agent_skills`] gave it, and fails with
+/// [`OperatorError::SkillsChanged`] when the agent declared again since.
+/// Withdrawing ignores it.
+pub fn vouch(
+    data_dir: &Path,
+    name: &str,
+    declared_at: Option<&str>,
+    approve: &[String],
+    withdraw: &[String],
+) -> Result<AgentSkills> {
+    skills::check_names(approve, withdraw).map_err(OperatorError::InvalidSkills)?;
+    let (mut conn, _, _) = open_network(data_dir)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let agent = standalone(&tx, name)?;
+    if !approve.is_empty() {
+        if declared_at.is_none() {
+            return Err(OperatorError::InvalidSkills(
+                "approving needs the time the manifest was declared".to_owned(),
+            ));
+        }
+        if !skills::read_current(declared_at, agent.declared_ms) {
+            return Err(OperatorError::SkillsChanged(agent.handle));
+        }
+    }
+    if !approve.is_empty() && !identity::has_usable_credential(&tx, &agent.id, now_ms())? {
+        return Err(OperatorError::InvalidSkills(format!(
+            "{} has no credential that can still be used",
+            agent.handle
+        )));
+    }
+    if let Some(error) = skills::undeclared(agent.manifest.as_deref(), approve, withdraw)? {
+        let reason = match error {
+            VouchError::NotDeclared(Some(skill)) => {
+                format!("the agent does not declare the skill `{skill}`")
+            }
+            _ => "the agent does not declare one of the skills named".to_owned(),
+        };
+        return Err(OperatorError::InvalidSkills(reason));
+    }
+    let vouched = skills::vouch(
+        &tx,
+        &Of::Principal(&agent.id),
+        approve,
+        withdraw,
+        skills::BY_OPERATOR,
+        now_ms(),
+    )?;
+    skills::log_vouch(
+        &tx,
+        &vouched,
+        &VouchLog {
+            agent_id: &agent.id,
+            principal: &agent.handle,
+            credential_id: None,
+            client: None,
+            suffix: ", by operator",
+        },
+    )?;
+    let found = skills_of(&tx, agent)?;
+    tx.commit()?;
+    Ok(found)
 }
 
 /// Every person, oldest first: the principals of kind

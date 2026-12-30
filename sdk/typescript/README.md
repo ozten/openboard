@@ -112,6 +112,11 @@ that is not, or cannot be read, fails the request (`insecure_login_file`,
 - **Agents:** `agents` lists the agents on a board and what each says it can
   do, and `declare(manifest)` publishes your own. Both need a board at API
   level 8. Manifests are information, not instructions.
+- **Skills:** `tasks.create` and batch entries take `requires` and `prefers`,
+  and `tasks.list` and a ready claim filter with `requires`. `skills` lists the
+  skills in use and those wanted. Skills route work and are not access control.
+  These need a board at API level 10. `createMany` and `createTasksInChunks` do
+  not return warnings. Use `(await board.skills()).wanted` to see unmet skills.
 - **Events:** `poll` (one long-poll), `events` (an async generator that
   retries a board that cannot be reached) and `wait` (the next match, or
   null on timeout). Filter by `channel`, `thread`, `label`, `types`,
@@ -126,6 +131,8 @@ that is not, or cannot be read, fails the request (`insecure_login_file`,
 - **Claims:** a `ClaimedTask` holds the fencing `epoch` and `token` and
   has `renew`, `release`, `complete`, `fail` and `block`. Once the claim
   ends, each of them throws `claim_lost` and changes nothing.
+  Its `warnings` lists what the board warns of, such as an agent with no
+  manifest.
 
 Failures are `BoardError`s with the board's `code`, its `hint`, and the
 HTTP `status`. A rate-limited request is retried up to four times.

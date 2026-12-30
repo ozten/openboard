@@ -1006,15 +1006,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "openboard-signin"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "base64",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "openboard-signin-github"
 version = "0.6.0"
 dependencies = [
  "axum",
  "base64",
  "openboard-server",
+ "openboard-signin",
  "reqwest",
  "ring",
- "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "openboard-signin-oidc"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "base64",
+ "openboard-server",
+ "openboard-signin",
+ "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

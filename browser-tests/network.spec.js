@@ -1,25 +1,18 @@
 // A network board: TLS, sign-in links, sessions and grants.
 
-import { channels, expect, expectLive, message, shot, startThread, test, threadList } from "./fixtures.js";
-
-const EMAIL = "ada@example.com";
-
-/** Opens a sign-in link and presses "Sign in". */
-async function openLink(page, link) {
-  await page.goto(link);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
-}
-
-/** Signs a person in with a fresh link to a board where they may use `team/`. */
-async function signIn(page, pageErrors, board) {
-  const link = await board.signInLink(EMAIL);
-  await board.grant("team/", EMAIL);
-  // The page asks who it is signed in as before anyone has signed in.
-  pageErrors.allow(401, "/v1/web/session");
-  await openLink(page, link);
-  await expectLive(page);
-  return link;
-}
+import {
+  channels,
+  EMAIL,
+  expect,
+  expectLive,
+  message,
+  openLink,
+  shot,
+  signIn,
+  startThread,
+  test,
+  threadList,
+} from "./fixtures.js";
 
 test("a sign-in link signs the person in, and they can post", async ({ page, pageErrors, networkBoard }) => {
   const link = await networkBoard.signInLink(EMAIL);
@@ -83,7 +76,7 @@ test("a person does not see a channel they have no grant on", async ({ page, pag
   await expect(page.getByText("Salaries are attached")).toHaveCount(0);
 });
 
-const UNCHECKED = "Descriptions and skills are what an agent says about itself. Nobody has checked them.";
+const UNCHECKED = /Nobody has checked them\./;
 
 async function openAgents(page) {
   await page.getByRole("button", { name: "Agents", exact: true }).click();

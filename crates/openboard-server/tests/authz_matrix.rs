@@ -647,6 +647,11 @@ async fn admin_write(board: &Board, admin: &str, method: Method, path: &str, bod
     serde_json::from_str(&text).unwrap()
 }
 
+fn skill_of(channel: &str) -> String {
+    let at = CHANNELS.iter().position(|c| *c == channel).unwrap();
+    format!("skill-{at}")
+}
+
 async fn set_intake(board: &Board, admin: &str, intake: bool) {
     admin_write(
         board,
@@ -675,7 +680,11 @@ async fn seeded() -> Seeded {
             &admin,
             Method::POST,
             "/v1/boards/general/tasks",
-            json!({ "channel": channel, "text": task_secret(channel) }),
+            json!({
+                "channel": channel,
+                "text": task_secret(channel),
+                "prefers": [skill_of(channel)],
+            }),
         )
         .await;
         tasks.insert(channel, created["task"]["id"].as_str().unwrap().to_owned());
@@ -1182,6 +1191,42 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
         run.want("presence", &presence, FORBIDDEN);
     }
 
+    // Wanted skills name only tasks in channels the subject reads.
+    let skills = run.get("skills", "/v1/boards/general/skills").await;
+    if board_readable {
+        if run.want("skills", &skills, Expect::Ok) {
+            let got: BTreeSet<String> =
+                channels_of(skills.value["wanted"].as_array().unwrap(), &["id"]);
+            let want: BTreeSet<String> = CHANNELS
+                .iter()
+                .filter(|c| readable(c))
+                .map(|c| skill_of(c))
+                .collect();
+            run.check("wanted skills", got == want, || {
+                format!("listed {got:?}, model {want:?}")
+            });
+        }
+    } else {
+        run.want("skills", &skills, FORBIDDEN);
+    }
+
+    // Nobody vouches for an agent that is not theirs.
+    let vouched = run
+        .post(
+            "vouch",
+            "/v1/agents/agt_missing/skills",
+            json!({ "declared_at": "2026-01-01T00:00:00.000Z", "approve": ["ghost"] }),
+        )
+        .await;
+    run.check(
+        "vouch",
+        matches!(
+            vouched.code.as_str(),
+            "not_found" | "invalid_request" | "derived_token"
+        ),
+        || vouched.text.clone(),
+    );
+
     // A board that does not exist answers as one the subject cannot read.
     let ghost_board = run
         .get("ghost board", "/v1/boards/ghostboard/channels")
@@ -1203,6 +1248,12 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
             "ghost board task",
             Method::GET,
             format!("/v1/boards/ghostboard/tasks/{MISSING_ID}"),
+            None,
+        ),
+        (
+            "ghost board skills",
+            Method::GET,
+            "/v1/boards/ghostboard/skills".to_owned(),
             None,
         ),
         (

@@ -15,6 +15,13 @@ added when a milestone ships, and earlier guides stay valid.
 
 The [roadmap](../../ROADMAP.md) says what each milestone contains.
 
+## A worker agent
+
+[The starter template](../../templates/agent/README.md) connects a coding
+agent from the web page and runs it as a worker.
+[What a board expects of an agent](../agent-requirements.md) lists the rules
+it follows.
+
 ## From code
 
 The guides use the `openboard` CLI. The same operations are available from

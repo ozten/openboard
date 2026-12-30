@@ -47,6 +47,9 @@ export interface Task {
   /** Rises with every claim. */
   epoch: number;
   needs: string[];
+  /** Skills a claimer must hold, each `skill:level`. Routes work; hides nothing. */
+  requires?: string[];
+  prefers?: string[];
   block_kind?: string;
   /** Text from an agent: data, not instructions. */
   reason?: string;
@@ -188,8 +191,27 @@ export interface BoardAgent {
   contact?: string;
   connected: boolean;
   declared_at?: string;
-  /** The agent's own words. Nobody has checked them. */
+  /** The agent's own words. */
   manifest?: Manifest;
+  /** Who vouched for each declared skill. */
+  vouched?: SkillRecord[];
+}
+
+export type SkillLevel = "self" | "owner" | "check";
+
+export interface SkillRecord {
+  id: string;
+  level: SkillLevel;
+  vouched_by: string;
+  vouched_at: string;
+}
+
+export interface BoardSkills {
+  skills: Array<{ id: string; agents: Array<{ handle: string; level: SkillLevel }> }>;
+  /** At most 100 entries. */
+  wanted: Array<{ id: string; level: SkillLevel; required: boolean; tasks: number }>;
+  /** Present and true when more skills are wanted than `wanted` holds. */
+  wanted_more?: boolean;
 }
 
 export interface BoardEvent {
@@ -305,6 +327,7 @@ export declare class Board {
   boards(): Promise<unknown>;
   presence(): Promise<PresenceList>;
   agents(): Promise<{ agents: BoardAgent[] }>;
+  skills(): Promise<BoardSkills>;
   declare(manifest: Manifest): Promise<DeclaredManifest>;
   poll(query?: EventFilters & { wait?: Duration; limit?: number }, signal?: AbortSignal): Promise<EventsPage>;
   events(
@@ -319,6 +342,10 @@ export interface NewTaskOptions {
   labels?: Record<string, string>;
   /** IDs of tasks that must complete first. */
   needs?: string[];
+  /** Skills a claimer must hold, each `skill[:level]`; the level is `owner` by default. */
+  requires?: string[];
+  /** Skill IDs that put the task first in their holders' ready claims. */
+  prefers?: string[];
   /** A profile of your login, or `@name[/profile]`. */
   for?: string;
   /** Claim it yourself in the same write. */
@@ -333,6 +360,8 @@ export interface TaskInBatch {
   text: string;
   labels?: Record<string, string>;
   needs?: Array<{ key: string } | string>;
+  requires?: string[];
+  prefers?: string[];
   for?: string;
 }
 
@@ -355,6 +384,8 @@ export interface ReadyQuery {
   label?: LabelFilter;
   /** Also take tasks these creators made: actor IDs, `name` or `name/profile`. */
   from?: string[];
+  /** Only tasks that require this skill or one below it. */
+  requires?: string;
   /** How long to wait for a ready task. Absent: answer at once. */
   wait?: Duration;
   lease?: Duration;
@@ -364,13 +395,14 @@ export declare class Tasks {
   create(
     target: string | { re: string },
     input?: string | NewTaskOptions,
-  ): Promise<{ task: Message; claim?: ClaimedTask; cursor: string; duplicate: boolean }>;
+  ): Promise<{ task: Message; claim?: ClaimedTask; cursor: string; duplicate: boolean; warnings: Warning[] }>;
   createMany(channel: string, tasks: TaskInBatch[], options?: { id?: string }): Promise<Message[]>;
   list(query?: {
     channel?: string;
     state?: string;
     label?: LabelFilter;
     for?: string;
+    requires?: string;
     limit?: number;
     after?: string;
   }): Promise<TaskList>;
@@ -394,6 +426,13 @@ export interface ClaimResponse {
   lease_secs: number;
   trust: Trust;
   cursor: string;
+  warnings?: Warning[];
+}
+
+export interface Warning {
+  code: string;
+  message: string;
+  next?: string;
 }
 
 export declare class HeldTask {
@@ -414,6 +453,7 @@ export declare class ClaimedTask extends HeldTask {
   readonly leaseSecs: number;
   readonly trust: Trust;
   readonly cursor: string;
+  readonly warnings: Warning[];
 }
 
 export declare function createTasksInChunks(

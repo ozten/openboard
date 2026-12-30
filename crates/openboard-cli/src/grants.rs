@@ -212,6 +212,11 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
     }
 
     match command {
+        AgentCommand::Skills(args) => crate::agents::show_skills(ctx, args).await,
+        AgentCommand::Approve(args) => crate::agents::approve(ctx, args).await,
+        AgentCommand::Withdraw(args) => {
+            crate::agents::withdraw(ctx, &args.name, &args.skills).await
+        }
         AgentCommand::Token(args) => {
             if !ctx.target.is_network() {
                 return Err(Failure::usage(

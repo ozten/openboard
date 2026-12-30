@@ -34,6 +34,8 @@ use crate::Mode;
 pub mod grants;
 pub(crate) mod manifests;
 mod presence;
+pub(crate) mod signin;
+pub(crate) mod skills;
 mod tasks;
 
 pub(crate) use grants::{Access, Snapshot};
@@ -47,7 +49,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 13;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -137,6 +139,38 @@ CREATE INDEX agent_manifests_by_agent ON agent_manifests(agent_id, id)
     WHERE agent_id IS NOT NULL;
 CREATE INDEX agent_manifests_by_principal ON agent_manifests(principal_id, id)
     WHERE principal_id IS NOT NULL;
+";
+
+const MIGRATE_V11_TO_V12: &str = "
+CREATE TABLE agent_skills (
+    agent_id     TEXT REFERENCES agents(id),
+    principal_id TEXT REFERENCES principals(id),
+    skill        TEXT NOT NULL,
+    level        TEXT NOT NULL CHECK (level IN ('self', 'owner', 'check')),
+    vouched_by   TEXT NOT NULL,
+    vouched_ms   INTEGER NOT NULL,
+    CHECK ((agent_id IS NULL) <> (principal_id IS NULL))
+);
+CREATE UNIQUE INDEX agent_skills_by_agent ON agent_skills(agent_id, skill)
+    WHERE agent_id IS NOT NULL;
+CREATE UNIQUE INDEX agent_skills_by_principal ON agent_skills(principal_id, skill)
+    WHERE principal_id IS NOT NULL;
+CREATE TABLE task_skills (
+    task_id  TEXT NOT NULL REFERENCES tasks(id),
+    required INTEGER NOT NULL,
+    skill    TEXT NOT NULL,
+    level    TEXT NOT NULL CHECK (level IN ('self', 'owner', 'check')),
+    PRIMARY KEY (task_id, required, skill)
+) WITHOUT ROWID;
+INSERT INTO agent_skills (agent_id, principal_id, skill, level, vouched_by, vouched_ms)
+    SELECT m.agent_id, m.principal_id, json_extract(s.value, '$.id'), 'self',
+           coalesce(
+               (SELECT p.handle || '/' || a.name FROM agents a
+                  JOIN principals p ON p.id = a.owner_id WHERE a.id = m.agent_id),
+               (SELECT handle FROM principals WHERE id = m.principal_id)),
+           m.declared_ms
+      FROM agent_manifests m, json_each(m.manifest, '$.skills') s
+     WHERE m.id IN (SELECT max(id) FROM agent_manifests GROUP BY agent_id, principal_id);
 ";
 
 const REPLACED_SECRET_GRACE_MS: i64 = 60_000;
@@ -441,6 +475,7 @@ pub(crate) enum StoreError {
     Grant(grants::GrantFailure),
     CredentialNotUsable,
     TooManyAgents,
+    Vouch(skills::VouchError),
     /// Another server holds the lock on the data directory.
     DataDirInUse,
     Sqlite(rusqlite::Error),
@@ -463,6 +498,7 @@ impl fmt::Display for StoreError {
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
             StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
             StoreError::TooManyAgents => f.write_str("too many agents"),
+            StoreError::Vouch(error) => write!(f, "vouch: {error:?}"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
@@ -640,6 +676,8 @@ pub(crate) struct Endpoint<'a> {
     /// The pin of a self-signed certificate. `None` when the certificate
     /// was supplied.
     pub fingerprint: Option<&'a str>,
+    /// Whether the URL was given at start rather than derived.
+    pub url_configured: bool,
 }
 
 pub(crate) struct Store {
@@ -761,6 +799,12 @@ impl Store {
         }
         if version < 11 {
             tx.execute_batch(MIGRATE_V10_TO_V11)?;
+        }
+        if version < 12 {
+            tx.execute_batch(MIGRATE_V11_TO_V12)?;
+        }
+        if version < 13 {
+            tx.execute_batch(signin::MIGRATE_V12_TO_V13)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -895,6 +939,11 @@ impl Store {
         }
         if let Some(endpoint) = endpoint {
             identity::meta_set(&tx, identity::META_URL, endpoint.url)?;
+            identity::meta_set(
+                &tx,
+                identity::META_URL_CONFIGURED,
+                if endpoint.url_configured { "1" } else { "0" },
+            )?;
             match endpoint.fingerprint {
                 Some(fingerprint) => {
                     identity::meta_set(&tx, identity::META_FINGERPRINT, fingerprint)?;
@@ -1022,7 +1071,9 @@ impl Store {
         .map_err(StoreError::Other)?;
         // Signing out of the session ends the code and the login made from it.
         tx.execute(
-            "UPDATE invites SET session_id = ?1 WHERE id = ?2",
+            "UPDATE invites SET session_id = ?1,
+                    signin_issuer = (SELECT signin_issuer FROM credentials WHERE id = ?1)
+              WHERE id = ?2",
             params![session.id, invite.row.id],
         )?;
         tx.commit()?;
@@ -1056,107 +1107,6 @@ impl Store {
             client,
             replaces,
         )
-    }
-
-    pub(crate) fn github_login(
-        &self,
-        sign_in: &crate::github_signin::VerifiedSignIn,
-        prelinks: &std::collections::BTreeMap<String, String>,
-        client: Option<IpAddr>,
-        replaces: Option<&str>,
-    ) -> Result<Option<(String, Credential)>> {
-        use crate::github_signin::ISSUER;
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = now_ms();
-        if sign_in.expires_ms <= now {
-            return Ok(None);
-        }
-        let linked: Option<(String, bool)> = tx
-            .query_row(
-                "SELECT person_id, disabled FROM person_identities
-                 WHERE issuer = ?1 AND subject = ?2",
-                [ISSUER, &sign_in.subject],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let person_id = match linked {
-            Some((id, false)) => id,
-            Some((_, true)) => return Ok(None),
-            None => {
-                let handle = match prelinks.get(&sign_in.subject) {
-                    Some(handle) => handle,
-                    None => {
-                        let Some(email) = &sign_in.email_handle else {
-                            return Ok(None);
-                        };
-                        if prelinks.values().any(|name| name == email) {
-                            return Ok(None);
-                        }
-                        email
-                    }
-                };
-                // A principal can outlive revocation or expiry of all its
-                // credentials and invites, including on older schemas.
-                let id: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM principals
-                         WHERE handle_key = ?1 AND kind = 'person'
-                           AND NOT EXISTS (
-                               SELECT 1 FROM person_identities
-                                WHERE person_id = principals.id AND issuer = ?3
-                           )
-                           AND (
-                               EXISTS (SELECT 1 FROM invites WHERE principal_id = principals.id
-                                       AND used_ms IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
-                               OR EXISTS (SELECT 1 FROM credentials WHERE principal_id = principals.id
-                                          AND parent_id IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
-                           )",
-                        params![handle, now, ISSUER],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let Some(id) = id else { return Ok(None) };
-                tx.execute(
-                    "INSERT INTO person_identities (issuer, subject, person_id) VALUES (?1, ?2, ?3)",
-                    params![ISSUER, sign_in.subject, id],
-                )?;
-                id
-            }
-        };
-        tx.execute("DELETE FROM signin_nonces WHERE expires_ms <= ?1", [now])?;
-        if tx.execute(
-            "INSERT INTO signin_nonces (nonce, expires_ms) VALUES (?1, ?2)
-             ON CONFLICT (nonce) DO NOTHING",
-            params![
-                sign_in.nonce,
-                now + crate::github_signin::CHALLENGE_LIFETIME * 1000
-            ],
-        )? == 0
-        {
-            return Ok(None);
-        }
-        let (secret, credential) = identity::issue_credential(
-            &tx,
-            InviteKind::Person,
-            &person_id,
-            now,
-            crate::github_signin::SESSION_LIFETIME_MS,
-        )
-        .map_err(StoreError::Other)?;
-        identity::log(
-            &tx,
-            &LogEntry {
-                kind: log_kinds::WEB_LOGIN_SUCCEEDED,
-                principal: Some(&credential.handle),
-                credential_id: Some(&credential.id),
-                client,
-                detail: Some("GitHub"),
-            },
-        )?;
-        replace_session(&tx, &credential, replaces, client, now)?;
-        tx.commit()?;
-        Ok(Some((secret, credential)))
     }
 
     fn redeem(

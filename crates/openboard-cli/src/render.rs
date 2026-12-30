@@ -9,7 +9,9 @@
 
 use std::fmt::Write as _;
 
-use openboard_api::agents::{BoardAgents, DeclaredManifest};
+use openboard_api::agents::{
+    BoardAgents, BoardSkills, DeclaredManifest, Manifest, SkillLevel, SkillRecord,
+};
 use openboard_api::{
     event_types, ActorKind, BoardList, ChannelList, Event, Message, PostMessageResponse,
     PresenceList, PresenceSeat, PresenceState, Thread, ThreadList,
@@ -314,7 +316,100 @@ pub fn declared(declared: &DeclaredManifest) -> String {
     format!("{} declared: {skills}", line(&declared.handle))
 }
 
-pub fn agents(list: &BoardAgents, local: bool) -> String {
+pub fn requirement(written: &str) -> &str {
+    written.strip_suffix(":owner").unwrap_or(written)
+}
+
+fn approval(vouched: &[SkillRecord], id: &str) -> String {
+    match vouched.iter().find(|record| record.id == id) {
+        Some(record) if record.level == SkillLevel::Owner => {
+            format!("approved by {}", line(&record.vouched_by))
+        }
+        Some(record) if record.level == SkillLevel::Check => {
+            format!("checked by {}", line(&record.vouched_by))
+        }
+        _ => "not approved".to_owned(),
+    }
+}
+
+pub fn own_skills(handle: &str, manifest: Option<&Manifest>, vouched: &[SkillRecord]) -> String {
+    let mut out = line(handle);
+    let Some(manifest) = manifest else {
+        out.push_str("\n  no manifest");
+        return out;
+    };
+    if manifest.skills.is_empty() {
+        out.push_str("\n  no skills");
+    }
+    for skill in &manifest.skills {
+        let _ = write!(
+            out,
+            "\n  {} [{}] {}",
+            line(&skill.id),
+            approval(vouched, &skill.id),
+            line(&skill.name)
+        );
+        for text in skill.description.lines() {
+            let _ = write!(out, "\n      {}", line(text));
+        }
+        if !skill.tags.is_empty() {
+            let tags: Vec<String> = skill.tags.iter().map(|tag| line(tag)).collect();
+            let _ = write!(out, "\n      tags: {}", tags.join(", "));
+        }
+        for example in &skill.examples {
+            let mut texts = example.lines();
+            let first = texts.next().unwrap_or_default();
+            let _ = write!(out, "\n      example: {}", line(first));
+            for text in texts {
+                let _ = write!(out, "\n        {}", line(text));
+            }
+        }
+    }
+    out
+}
+
+pub fn board_skills(skills: &BoardSkills, local: bool, only_wanted: bool) -> String {
+    if local {
+        return "a local board has no agents listed here and checks nobody's skills".to_owned();
+    }
+    let mut out = Vec::new();
+    if !only_wanted {
+        if skills.skills.is_empty() {
+            out.push("no agent on this board declares a skill".to_owned());
+        } else {
+            out.push("skills in use:".to_owned());
+        }
+        for skill in &skills.skills {
+            let holders: Vec<String> = skill
+                .agents
+                .iter()
+                .map(|holder| format!("{} ({})", line(&holder.handle), holder.level))
+                .collect();
+            out.push(format!("  {}: {}", line(&skill.id), holders.join(", ")));
+        }
+    }
+    if !skills.wanted.is_empty() {
+        out.push("wanted:".to_owned());
+    } else if !skills.wanted_more {
+        out.push("no skill is wanted by the open tasks you can read".to_owned());
+    }
+    for wanted in &skills.wanted {
+        let (how, name) = if wanted.required {
+            let written = format!("{}:{}", wanted.id, wanted.level);
+            ("required", line(requirement(&written)))
+        } else {
+            ("preferred", line(&wanted.id))
+        };
+        let tasks = if wanted.tasks == 1 { "task" } else { "tasks" };
+        out.push(format!("  {name}: {how} by {} {tasks}", wanted.tasks));
+    }
+    if skills.wanted_more {
+        out.push("more skills are wanted than are listed here".to_owned());
+    }
+    out.join("\n")
+}
+
+pub fn agents(list: &BoardAgents, local: bool, leveled: bool) -> String {
     if list.agents.is_empty() {
         let who = if local {
             "\non a local board, `openboard who` shows who has been around"
@@ -343,21 +438,30 @@ pub fn agents(list: &BoardAgents, local: bool) -> String {
         };
         claimed = true;
         let first = manifest.description.lines().next().unwrap_or_default();
-        let _ = writeln!(out, "    {}", line(first));
-        let skills: Vec<String> = manifest
-            .skills
-            .iter()
-            .map(|skill| format!("{} ({})", line(&skill.id), line(&skill.name)))
-            .collect();
-        if skills.is_empty() {
+        let _ = writeln!(out, "    says: {}", line(first));
+        if manifest.skills.is_empty() {
             out.push_str("    no skills\n");
-        } else {
-            let _ = writeln!(out, "    skills: {}", skills.join(", "));
+            continue;
+        }
+        out.push_str("    skills:\n");
+        for skill in &manifest.skills {
+            let approval = if leveled {
+                format!(" [{}]", approval(&agent.vouched, &skill.id))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "      {}{approval} {}",
+                line(&skill.id),
+                line(&skill.name)
+            );
         }
     }
     if claimed {
         out.push_str(
-            "Descriptions and skills are the agents' own words. Nobody has checked them.\n",
+            "Descriptions and skills are the agents' own words. Nobody has checked them. An \
+             approval is the word of its owner or the operator.\n",
         );
     }
     out.truncate(out.trim_end().len());
@@ -688,6 +792,18 @@ mod tests {
             Some(951_825_600_000)
         );
         assert_eq!(super::parse_rfc3339_ms("yesterday"), None);
+    }
+
+    #[test]
+    fn a_cut_wanted_list_never_reads_as_nothing_wanted() {
+        let skills = openboard_api::agents::BoardSkills {
+            wanted_more: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::board_skills(&skills, false, true),
+            "more skills are wanted than are listed here"
+        );
     }
 
     #[test]

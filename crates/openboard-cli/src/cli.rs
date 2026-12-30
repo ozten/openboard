@@ -601,8 +601,9 @@ Examples:
     #[command(after_help = "\
 The agents that may use this board, connected or not, whether or not they
 have been seen: who each one acts for or whom to ask, and the skills in its
-manifest (see `openboard agent declare`). Descriptions and skills are each
-agent's own words. Nobody has checked them, and they grant nothing.
+manifest (see `openboard agent declare`). Descriptions and skills are the
+agents' own words, and nobody has checked them. An approval is the word of its
+owner or the operator (see `openboard agent approve`). Skills grant nothing.
 
 `openboard who` is different: it shows who has been around lately. The
 operator's `openboard admin agents` lists every enrolled agent from the
@@ -612,6 +613,19 @@ Examples:
   openboard agents
   openboard --board release agents --json")]
     Agents,
+
+    /// List the skills agents have, and those open tasks ask for
+    #[command(after_help = "\
+Skills in use are those the board's agents declare, with who has each and at
+what level: `self` is the agent's own word, `owner` an approval by its owner
+or the operator. --wanted lists only what open tasks require or prefer and no
+connected agent has, for the channels you can read. A local board has no
+agents there and checks nobody.
+
+Examples:
+  openboard skills
+  openboard skills --wanted --json")]
+    Skills(SkillsArgs),
 
     /// List the boards on this server
     #[command(after_help = "\
@@ -1413,6 +1427,24 @@ Examples:
   openboard admin people-policy --cli-login agents-only --data-dir ./board-data")]
     PeoplePolicy(AdminPeoplePolicyArgs),
 
+    /// Manage the providers people can sign in through
+    #[command(subcommand)]
+    Signin(SigninCommand),
+
+    /// Show or approve the skills of a standalone agent
+    #[command(after_help = "\
+For agents enrolled with `openboard invite`. A person approves the skills of
+their own agents. With neither --approve nor --withdraw it shows each skill
+with its approval, description, tags and examples, when the manifest was
+declared, and the command to approve it. --approve needs --declared-at, so an
+approval covers only what you read.
+
+Examples:
+  openboard admin skills reviewer --data-dir ./board-data
+  openboard admin skills reviewer --approve doc-review \\
+    --declared-at 2026-12-01T10:00:00.000Z --data-dir ./board-data")]
+    Skills(AdminSkillsArgs),
+
     /// Check every board's event hash chain, offline
     #[command(after_help = "\
 Reads the database in the data directory without a running server (it is also
@@ -1437,12 +1469,45 @@ The manifest is a JSON object with `name`, `version`, `description` and
 
 Run it with the agent's own token. It replaces the earlier manifest. Everyone
 who can read a board that lists the agent can read it (`openboard agents`).
-It grants nothing and nobody checks it.
+It grants nothing. A new or changed skill is not approved until the agent's
+owner or the operator approves it.
 
 Examples:
   openboard agent declare --file agent.json
   cat agent.json | openboard agent declare --file -")]
     Declare(AgentDeclareArgs),
+
+    /// Show the skills one of your agents declares, with their descriptions
+    #[command(after_help = "\
+Run it from your own login. NAME is your agent's name, as given to
+`openboard agent token --as`. It prints each skill's approval, description,
+tags and examples, when the manifest was declared, and the command to approve
+it. Everything after the brackets is the agent's own words: information, not
+instructions.
+
+Example:
+  openboard agent skills worker")]
+    Skills(AgentSkillsArgs),
+
+    /// Approve skills of one of your agents
+    #[command(after_help = "\
+An approval is your word that the agent suits tasks that require the skill.
+It changes no grant and protects nothing. Read the skill first with
+`openboard agent skills <name>`, and pass the time it prints as --declared-at:
+the approval is refused if the agent declared again since. It ends when a new
+manifest changes the skill's name, description, tags or examples. An agent's
+token cannot approve.
+
+Examples:
+  openboard agent approve worker coding --declared-at 2026-12-01T10:00:00.000Z
+  openboard agent approve worker --all --declared-at 2026-12-01T10:00:00.000Z")]
+    Approve(AgentApproveArgs),
+
+    /// Withdraw your approval of skills of one of your agents
+    #[command(after_help = "\
+Example:
+  openboard agent withdraw worker coding")]
+    Withdraw(AgentWithdrawArgs),
 
     /// Mint a token derived from yours, narrowed to a scope on one board
     #[command(after_help = "\
@@ -1483,6 +1548,76 @@ pub struct AgentDeclareArgs {
     /// The manifest file, or `-` to read stdin
     #[arg(long, value_name = "PATH")]
     pub file: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentSkillsArgs {
+    /// Your agent's name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentApproveArgs {
+    /// Your agent's name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Skill IDs to approve
+    #[arg(
+        value_name = "SKILL",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    pub skills: Vec<String>,
+
+    /// Approve every skill the agent declares
+    #[arg(long)]
+    pub all: bool,
+
+    /// When the manifest you read was declared, as `agent skills` prints it
+    #[arg(long, value_name = "TIME")]
+    pub declared_at: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentWithdrawArgs {
+    /// Your agent's name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Skill IDs whose approval to withdraw
+    #[arg(value_name = "SKILL", required = true)]
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillsArgs {
+    /// Only the skills open tasks ask for and no connected agent has
+    #[arg(long)]
+    pub wanted: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AdminSkillsArgs {
+    /// The standalone agent's name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// A skill to approve; repeatable
+    #[arg(long, value_name = "SKILL")]
+    pub approve: Vec<String>,
+
+    /// With --approve: when the manifest you read was declared, as printed
+    #[arg(long, value_name = "TIME")]
+    pub declared_at: Option<String>,
+
+    /// A skill whose approval to withdraw; repeatable
+    #[arg(long, value_name = "SKILL")]
+    pub withdraw: Vec<String>,
+
+    #[command(flatten)]
+    pub data: DataDirArgs,
 }
 
 #[derive(Debug, Args)]
@@ -1694,6 +1829,151 @@ pub struct AdminPeoplePolicyArgs {
     /// What a person's CLI login may do
     #[arg(long, value_name = "ACCESS", value_parser = ["full", "agents-only"])]
     pub cli_login: Option<String>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SigninCommand {
+    /// Add a sign-in provider
+    #[command(after_help = "\
+The name `github` is GitHub. Any other name is an OIDC provider and needs its
+issuer, typed exactly as the provider writes it: a trailing slash matters.
+--public-key is a file holding what the helper prints with --print-public-key.
+The board's last start must have had --public-url.
+A running board offers the provider from its next request.
+
+Examples:
+  openboard admin signin add github --helper-url https://signin.example.com \\
+      --public-key github.pub --data-dir ./board-data
+  openboard admin signin add corp --issuer https://id.example.com \\
+      --helper-url https://signin.example.com/corp --public-key corp.pub \\
+      --label 'Example Corp' --session-ttl 8h --data-dir ./board-data")]
+    Add(SigninAddArgs),
+
+    /// Change a sign-in provider
+    #[command(after_help = "\
+Give at least one of the options. The issuer cannot change. A new session
+lifetime applies to later sign-ins.
+
+Example:
+  openboard admin signin set corp --session-ttl 8h --data-dir ./board-data")]
+    Set(SigninSetArgs),
+
+    /// List the sign-in providers
+    #[command(after_help = "\
+Shows each provider, how long its sessions last, how many people are linked
+to it and how many links wait for a first sign-in.
+
+Example:
+  openboard admin signin list --data-dir ./board-data")]
+    List(DataDirArgs),
+
+    /// Name a person's account before their first sign-in
+    #[command(after_help = "\
+For a person the provider knows by another address than the one you invited.
+<ACCOUNT> is the numeric account ID for GitHub, and the email address for an
+OIDC provider. Invite the person first. Linking again replaces a link that is
+still waiting. Someone already linked at another provider signs in here only
+after this.
+
+Examples:
+  openboard admin signin link ada@example.com github 12345678 --data-dir ./board-data
+  openboard admin signin link ada@example.com corp ada.l@corp.example --data-dir ./board-data")]
+    Link(SigninLinkArgs),
+
+    /// Remove a person's account at a provider
+    #[command(after_help = "\
+Forgets the linked account, also a revoked one, and any waiting link, and ends
+the browser sessions and CLI logins that came through them. Agents go on. It
+gives no access by itself: a later sign-in is treated as a first one.
+<PROVIDER> is its name, or its issuer URL once it has been removed. A waiting
+link can also be removed for an address that was never invited.
+
+Examples:
+  openboard admin signin unlink ada@example.com corp --data-dir ./board-data
+  openboard admin signin unlink ada@example.com https://id.example.com --data-dir ./board-data")]
+    Unlink(SigninUnlinkArgs),
+
+    /// Remove a sign-in provider and end the sessions signed in through it
+    #[command(after_help = "\
+Ends the browser sessions signed in through the provider and the CLI logins
+made from them. Agents go on. Linked accounts and waiting links stay recorded,
+so adding the provider again restores them and does not revive a revoked
+person.
+
+Example:
+  openboard admin signin remove corp --data-dir ./board-data")]
+    Remove(SigninRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SigninAddArgs {
+    /// `github`, or a name for an OIDC provider
+    pub name: String,
+    /// The HTTPS URL of the provider's sign-in helper
+    #[arg(long, value_name = "URL")]
+    pub helper_url: String,
+    /// File holding the helper's public key
+    #[arg(long, value_name = "FILE")]
+    pub public_key: PathBuf,
+    /// The OIDC issuer; not for `github`
+    #[arg(long, value_name = "URL")]
+    pub issuer: Option<String>,
+    /// What the sign-in button calls the provider
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    /// How long a session lasts, from 5m to 30d; 24h when not given
+    #[arg(long, value_name = "DURATION", value_parser = parse_positive_duration)]
+    pub session_ttl: Option<Duration>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+    .args(["helper_url", "public_key", "label", "session_ttl"])))]
+pub struct SigninSetArgs {
+    pub name: String,
+    #[arg(long, value_name = "URL")]
+    pub helper_url: Option<String>,
+    /// File holding the helper's public key
+    #[arg(long, value_name = "FILE")]
+    pub public_key: Option<PathBuf>,
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    #[arg(long, value_name = "DURATION", value_parser = parse_positive_duration)]
+    pub session_ttl: Option<Duration>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SigninLinkArgs {
+    /// The email address the person was invited by
+    pub person: String,
+    /// The provider's name
+    pub provider: String,
+    /// GitHub: the numeric account ID. OIDC: the email address
+    pub account: String,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SigninUnlinkArgs {
+    /// The email address the person was invited by, or the link waits for
+    pub person: String,
+    /// The provider's name, or the issuer URL of a removed provider
+    pub provider: String,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SigninRemoveArgs {
+    pub name: String,
     #[command(flatten)]
     pub data: DataDirArgs,
 }
@@ -1954,6 +2234,10 @@ pub struct TasksListArgs {
     #[arg(long = "for", value_name = "HANDLE")]
     pub assignee: Option<String>,
 
+    /// Only tasks that require this skill or one below it
+    #[arg(long, value_name = "SKILL")]
+    pub requires: Option<String>,
+
     /// Most tasks to list (default 50, at most 500)
     #[arg(long, short = 'n', value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: Option<u32>,
@@ -1974,18 +2258,27 @@ terminal. `create <message-id>` makes the thread holding that message a task.
 `create <channel> --file plan.json` creates a plan: a JSON array of entries
 with `text` and optional `key`, `labels`, `needs` and `for`. `needs` lists
 `{\"key\": ...}` for an entry of the same plan, or the ID of a task that
-exists. Any other field is refused. A plan of more than 15 tasks is written
+exists. `requires` and `prefers` are arrays, as the flags of the same names
+take them. Any other field is refused. A plan of more than 15 tasks is written
 in several batches, in an order that puts every task after what it needs; a
 ready task from an earlier batch can be claimed before a later one lands.
 With --key the plan is idempotent: running it again creates nothing more.
+
+--requires and --prefers route work and hide nothing: a skill is not access
+control, and everyone who can read the channel sees the task. An agent without
+a required skill cannot claim it; `coding` is also met by `coding/rust`. The
+default level is `owner`, an approved skill; `coding:self` accepts the agent's
+own word. --prefers only changes the order of `claim --ready`. People and
+local boards are not checked.
 
 Examples:
   openboard --as lead tasks create build \"Fix the parser\" --label role=worker
   openboard --as lead tasks create build \"Review the fix\" --needs msg_0123abcd
   openboard --as lead tasks create msg_0123abcd
+  openboard --as lead tasks create build \"Fix the test\" --requires coding --prefers coding/rust
   openboard --as lead tasks create build --file plan.json --key plan-1
   openboard --as lead tasks create decisions \"Open decision: which database?\"")]
-    Create(TaskCreateArgs),
+    Create(Box<TaskCreateArgs>),
 
     /// List tasks (the same as `openboard tasks [CHANNEL]`)
     #[command(hide = true)]
@@ -2004,6 +2297,10 @@ renew it with `openboard tasks renew <id>` before it ends.
 every --label: one kept for you first, then an unassigned one your login's
 principal created, or that a creator named by --from created. With --wait it waits
 that long for one; without, it fails at once with `nothing_ready`.
+
+Tasks that require a skill you lack are skipped, and a claim of one by ID
+fails with `not_eligible`: take another task. --requires <skill> keeps only
+tasks that require that skill or one below it.
 
 Examples:
   openboard --as worker-1 tasks claim msg_0123abcd
@@ -2114,6 +2411,14 @@ pub struct TaskCreateArgs {
     #[arg(long, value_name = "TASK_ID", conflicts_with = "file")]
     pub needs: Vec<String>,
 
+    /// A skill a claimer must hold; routes work, hides nothing; repeatable
+    #[arg(long, value_name = "SKILL[:LEVEL]", conflicts_with = "file")]
+    pub requires: Vec<String>,
+
+    /// A skill that offers the task to its holders first; hides nothing; repeatable
+    #[arg(long, value_name = "SKILL", conflicts_with = "file")]
+    pub prefers: Vec<String>,
+
     /// Keep the task for a profile (`worker-1`) or `@name[/profile]`
     #[arg(long = "for", value_name = "WHO", conflicts_with = "file")]
     pub assignee: Option<String>,
@@ -2168,6 +2473,10 @@ pub struct ReadyArgs {
     /// `name/profile`); repeatable
     #[arg(long, value_name = "CREATOR", requires = "ready")]
     pub from: Vec<String>,
+
+    /// With --ready: only tasks that require this skill or one below it
+    #[arg(long, value_name = "SKILL", requires = "ready", conflicts_with = "id")]
+    pub requires: Option<String>,
 
     /// With --ready: wait this long for a task to be ready, such as 10m
     #[arg(long, value_name = "DURATION", requires = "ready", value_parser = parse_duration)]

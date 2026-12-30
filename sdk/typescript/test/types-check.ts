@@ -6,7 +6,11 @@ async function worker(): Promise<void> {
   const claim = await team.tasks.claim({ channel: "build/", label: { role: "worker" }, wait: "10m" });
   if (claim) {
     await team.reply(claim.task.id, "on it");
-    await claim.renew("2m");
+    const advice: (string | undefined)[] = claim.warnings.map((warning) => warning.next);
+    void advice;
+    const renewed = await claim.renew("2m");
+    const codes: string[] = (renewed.warnings ?? []).map((warning) => warning.code);
+    void codes;
     const done = await claim.complete("tests pass");
     const state: string | undefined = done.task?.state;
     void state;
@@ -27,6 +31,16 @@ async function worker(): Promise<void> {
     skills: [{ id: "planning", name: "Planning", description: "Splits work into tasks." }],
   });
   void declared.declared_at;
+  const made = await lead.tasks.create("build", { text: "ship", requires: ["coding"], prefers: ["coding/rust"] });
+  const unmet: string[] = made.warnings.map((warning) => warning.code);
+  void unmet;
+  await lead.tasks.list({ requires: "coding" });
+  await team.tasks.claim({ channel: "build", requires: "coding" });
+  const { wanted, wanted_more } = await lead.skills();
+  const more: boolean | undefined = wanted_more;
+  void more;
+  const missing: string[] = wanted.filter((skill) => skill.required).map((skill) => skill.id);
+  void missing;
   const { agents } = await lead.agents();
   const skills: string[] = agents.flatMap((agent) => agent.manifest?.skills?.map((skill) => skill.id) ?? []);
   void skills;

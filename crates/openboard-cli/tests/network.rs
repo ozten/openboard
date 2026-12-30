@@ -26,6 +26,14 @@ use tempfile::TempDir;
 // A running network board
 // ---------------------------------------------------------------------------
 
+const PUBLIC_URL: &str = "https://board.example";
+
+/// A valid helper public key: the generator of P-384, uncompressed.
+const P384_GENERATOR: &str = concat!(
+    "BKqHyiK-iwU3jrHHHvMgrXRuHTtii6ebmFn3QeCCVCo4VQLyXb9VKWw6VF44cnYK",
+    "tzYX3kqWJixvXZ6Yv5KS3Cn49B29KJoUfOnaMRO18LjACmCxzh1-gZ16Qx18kOoOXw"
+);
+
 struct NetBoard {
     dir: TempDir,
     url: String,
@@ -83,7 +91,10 @@ impl NetBoard {
             });
         });
         let (url, fingerprint) = started.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert!(url.starts_with("https://127.0.0.1:"), "{url}");
+        assert!(
+            url.starts_with("https://127.0.0.1:") || url == PUBLIC_URL,
+            "{url}"
+        );
         Self {
             dir,
             url,
@@ -3470,6 +3481,31 @@ fn a_worker_that_waits_for_another_logins_tasks_is_told_about_from() {
     run(worker.cli().args(claim).args(["--from", "lead"])).ok();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_claim_without_a_manifest_warns_on_stderr() {
+    let board = NetBoard::start();
+    let worker = board.enrol("worker");
+    for text in ["one", "two"] {
+        run(worker.cli().args(["tasks", "create", "build", text])).ok();
+    }
+    let claimed = run(worker.cli().args(["tasks", "claim", "--ready", "build"])).ok();
+    let ran = run(worker
+        .cli()
+        .args(["--json", "tasks", "run", "--ready", "build", "--", "true"]))
+    .ok();
+    ran.json::<Value>();
+    for out in [&claimed, &ran] {
+        assert!(
+            out.stderr
+                .contains("openboard: warning: this agent has no manifest"),
+            "{out:?}"
+        );
+        assert!(out.stderr.contains("\nnext: publish one"), "{out:?}");
+        assert!(!out.stdout.contains("openboard: warning"), "{out:?}");
+    }
+}
+
 struct Handed {
     machine: Agent,
     token: String,
@@ -4141,13 +4177,16 @@ fn a_declared_manifest_is_listed_with_the_agent_on_the_board() {
     let listed = run(worker.cli().arg("agents")).ok().stdout;
     assert!(
         listed.contains(
-            "ada@example.com/worker  acts for ada@example.com\n    Writes Rust.\n    \
-             skills: coding/rust (Rust)\n"
+            "ada@example.com/worker  acts for ada@example.com\n    says: Writes Rust.\n    \
+             skills:\n      coding/rust [not approved] Rust\n"
         ),
         "{listed}"
     );
     assert!(!listed.contains("Ask nicely"), "{listed}");
-    assert!(listed.contains("Nobody has checked them."), "{listed}");
+    assert!(
+        listed.contains("An approval is the word of its owner or the operator."),
+        "{listed}"
+    );
     let listed: Value = run(worker.cli().args(["--json", "agents"])).ok().json();
     assert_eq!(listed["agents"][0]["manifest"]["name"], "worker");
 
@@ -4199,4 +4238,618 @@ fn an_invite_records_whom_to_ask_about_an_agent() {
     agent.post("notes", "the board exists");
     let listed = run(agent.cli().arg("agents")).ok().stdout;
     assert_eq!(listed, "helper  ask bob@example.com\n    no manifest\n");
+}
+
+#[test]
+fn admin_signin_add_needs_a_board_started_with_its_public_url() {
+    let board = NetBoard::start();
+    let key = board.dir.path().join("helper.pub");
+    std::fs::write(&key, P384_GENERATOR).unwrap();
+    let refused = run(openboard()
+        .args(["--json", "admin", "signin", "add", "github", "--helper-url"])
+        .arg("https://signin.example")
+        .arg("--public-key")
+        .arg(&key)
+        .arg("--data-dir")
+        .arg(board.data_dir()));
+    let message = refused.error(2, "usage").message;
+    assert!(message.contains("--public-url"), "{message}");
+}
+
+#[test]
+fn admin_signin_adds_changes_lists_links_and_removes_providers() {
+    let board = NetBoard::start_with(|config| config.public_url = Some(PUBLIC_URL.into()));
+    let data_dir = board.data_dir();
+    let admin = |args: &[&str]| -> Output {
+        run(openboard()
+            .args(["--json", "admin", "signin"])
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data_dir))
+    };
+    let key = board.dir.path().join("helper.pub");
+    std::fs::write(&key, format!("{P384_GENERATOR}\n")).unwrap();
+    let key = key.to_str().unwrap();
+    let add = |name: &str, more: &[&str]| {
+        let mut args = vec![
+            "add",
+            name,
+            "--helper-url",
+            "https://signin.example/",
+            "--public-key",
+            key,
+        ];
+        args.extend_from_slice(more);
+        admin(&args)
+    };
+    let issuer = ["--issuer", "https://id.example/"];
+
+    let added: Value = add("corp", &issuer).ok().json();
+    assert_eq!(added["issuer"], "https://id.example/");
+    assert_eq!(added["label"], "corp");
+    assert_eq!(added["helper_url"], "https://signin.example");
+    assert_eq!(added["session_ttl_secs"], 86_400);
+    let added: Value = add("github", &[]).ok().json();
+    assert_eq!(added["issuer"], "https://github.com");
+    assert_eq!(added["label"], "GitHub");
+
+    let exists = add("corp", &issuer).error(2, "usage");
+    assert!(exists.next.unwrap().contains("admin signin set corp"));
+    for (name, more) in [
+        ("Corp", &issuer[..]),
+        ("other", &[]),
+        ("other", &["--issuer", "http://id.example"]),
+        ("other", &["--issuer", "https://id.example/?a=1"]),
+        ("other", &["--issuer", "https://github.com"]),
+        ("other", &issuer),
+        (
+            "other",
+            &["--issuer", "https://b.example", "--session-ttl", "4m"],
+        ),
+        (
+            "other",
+            &["--issuer", "https://b.example", "--session-ttl", "31d"],
+        ),
+        ("other", &["--issuer", "https://b.example", "--label", " "]),
+    ] {
+        add(name, more).error(2, "usage");
+    }
+    add("other", &["--issuer", "https://b.example"]).ok();
+    admin(&["remove", "other"]).ok();
+    add("github", &["--issuer", "https://id.example"]).error(2, "usage");
+
+    let changed: Value = admin(&[
+        "set",
+        "corp",
+        "--label",
+        "Example Corp",
+        "--session-ttl",
+        "8h",
+    ])
+    .ok()
+    .json();
+    assert_eq!(changed["label"], "Example Corp");
+    assert_eq!(changed["session_ttl_secs"], 28_800);
+    assert_eq!(admin(&["set", "corp"]).code, Some(2));
+    admin(&["set", "nobody", "--label", "x"]).error(1, "not_found");
+    admin(&["set", "corp", "--public-key", "/no/such/file"]).error(2, "usage");
+
+    let uninvited = admin(&["link", "ada@example.com", "corp", "ada@corp.example"]);
+    assert!(uninvited.error(2, "usage").message.contains("invite"));
+    for person in ["ada@example.com", "bob@example.com"] {
+        operator::create_person_invite(&data_dir, person, &InviteOptions::default()).unwrap();
+    }
+    admin(&["link", "ada@example.com", "github", "ada"]).error(2, "usage");
+    admin(&["link", "ada@example.com", "corp", "not-an-address"]).error(2, "usage");
+    admin(&["link", "ada@example.com", "corp", "old@corp.example"]).ok();
+    admin(&["link", "ada@example.com", "corp", "Ada@corp.example"]).ok();
+    admin(&["link", "bob@example.com", "corp", "ada@corp.example"]).error(2, "usage");
+
+    let waiting =
+        operator::create_person_invite(&data_dir, "ada@corp.example", &InviteOptions::default());
+    let refused = waiting.unwrap_err().to_string();
+    assert!(
+        refused.contains("admin signin unlink ada@example.com corp"),
+        "{refused}"
+    );
+
+    admin(&["link", "bob@example.com", "corp", "bob@corp.example"]).ok();
+    let unlinked: Value = admin(&["unlink", "bob@example.com", "corp"]).ok().json();
+    assert_eq!(unlinked["person"], "bob@example.com");
+    assert_eq!(unlinked["sessions"], serde_json::json!([]));
+    admin(&["unlink", "bob@example.com", "corp"]).error(2, "usage");
+    admin(&["unlink", "bob@example.com", "nobody"]).error(1, "not_found");
+
+    let list: Value = admin(&["list"]).ok().json();
+    assert_eq!(list["providers"][0]["name"], "corp");
+    assert_eq!(list["providers"][0]["waiting_links"], 1);
+    assert_eq!(list["providers"][0]["linked_people"], 0);
+    assert_eq!(list["providers"][1]["name"], "github");
+    let human = run(openboard()
+        .args(["admin", "signin", "list", "--data-dir"])
+        .arg(&data_dir))
+    .ok();
+    assert!(human.stdout.contains("Example Corp"), "{human:?}");
+
+    let removed: Value = admin(&["remove", "corp"]).ok().json();
+    assert_eq!(removed["sessions"], serde_json::json!([]));
+    admin(&["remove", "corp"]).error(1, "not_found");
+}
+
+/// `templates/agent/run.sh build/` with a stub for `claude`, under the
+/// environment that `like` would give the CLI.
+#[cfg(unix)]
+fn starter_command(like: Command, stub: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = stub.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_openboard"), bin.join("openboard")).unwrap();
+    let claude = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$2" >>"$STUB/prompts"
+task=$(printf '%s\n' "$2" | sed -n 's/^Your task is `\([A-Za-z0-9_]*\)`.*/\1/p')
+if [ -n "${STUB_SLEEP-}" ]; then
+    echo $$ >"$STUB/pid"
+    exec sleep "$STUB_SLEEP"
+fi
+[ ! -e "$STUB/ran" ] || exit 0
+: >"$STUB/ran"
+openboard reply "$task" "working" --key "$task-start"
+openboard tasks complete "$task" "stub result"
+"#;
+    std::fs::write(bin.join("claude"), claude).unwrap();
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/agent/run.sh");
+    let mut command = Command::new("sh");
+    command.arg(script).arg("build/");
+    for (name, value) in like.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    // Files, not pipes: a process left behind cannot then hang the test.
+    let file = |name: &str| std::fs::File::create(stub.join(name)).unwrap();
+    command
+        .env("PATH", path)
+        .env("STUB", stub)
+        .env("TMPDIR", stub)
+        .current_dir(stub)
+        .stdin(Stdio::null())
+        .stdout(file("stdout"))
+        .stderr(file("stderr"));
+    command
+}
+
+/// Waits for a `starter_command` to exit and reads what it wrote.
+#[cfg(unix)]
+#[track_caller]
+fn starter_output(child: Child, stub: &Path) -> Output {
+    let out = finish(child, Duration::from_secs(60));
+    for entry in std::fs::read_dir(stub).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("openboard-run."),
+            "a temporary file is left: {name:?}"
+        );
+    }
+    let read = |name: &str| std::fs::read_to_string(stub.join(name)).unwrap();
+    Output {
+        stdout: read("stdout"),
+        stderr: read("stderr"),
+        ..out
+    }
+}
+
+#[cfg(unix)]
+fn starter_loop(like: Command, stub: &Path) -> Output {
+    let child = starter_command(like, stub).spawn().unwrap();
+    starter_output(child, stub)
+}
+
+#[cfg(unix)]
+#[track_caller]
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `target` is a process ID, or a process group's with a `-` before it.
+#[cfg(unix)]
+fn send_signal(signal: &str, target: &str) {
+    let status = Command::new("kill")
+        .args([signal, "--", target])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Signals the loop's shell, or its whole process group, while its agent
+/// works.
+#[cfg(unix)]
+fn stop_a_busy_starter_loop(signal: &str, exit: i32, group: bool) {
+    use std::os::unix::process::CommandExt;
+
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+    run(ada.cli().args(["tasks", "create", "build/one", "work"])).ok();
+
+    let stub = TempDir::new().unwrap();
+    let mut command = starter_command(worker.cli(), stub.path());
+    command.env("STUB_SLEEP", "45").process_group(0);
+    let child = command.spawn().unwrap();
+    let pid_file = stub.path().join("pid");
+    let pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();
+    until("the agent starts", || pid().ends_with('\n'));
+    let sign = if group { "-" } else { "" };
+    send_signal(signal, &format!("{sign}{}", child.id()));
+    let out = starter_output(child, stub.path());
+    assert_eq!(out.code, Some(exit), "{out:?}");
+
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid().trim()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        state.trim().is_empty() || state.trim().starts_with('Z'),
+        "the agent still runs: {state} {out:?}"
+    );
+    assert_eq!(
+        build_tasks(&ada)[0]["root"]["task"]["state"],
+        "ready",
+        "{out:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_stops_its_agent_and_releases_on_sigterm() {
+    stop_a_busy_starter_loop("-TERM", 143, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_stops_its_agent_and_releases_on_sighup() {
+    stop_a_busy_starter_loop("-HUP", 129, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_releases_when_its_process_group_gets_sigterm() {
+    stop_a_busy_starter_loop("-TERM", 143, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_claims_nothing_once_an_idle_loop_is_stopped() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+
+    let stub = TempDir::new().unwrap();
+    let child = starter_command(worker.cli(), stub.path()).spawn().unwrap();
+    until("the manifest is declared", || {
+        std::fs::read_to_string(stub.path().join("stdout"))
+            .is_ok_and(|text| text.contains("declared"))
+    });
+    // Long enough for the claim to be waiting at the board.
+    std::thread::sleep(Duration::from_secs(1));
+    send_signal("-TERM", &child.id().to_string());
+    let out = starter_output(child, stub.path());
+    assert_eq!(out.code, Some(143), "{out:?}");
+
+    run(ada.cli().args(["tasks", "create", "build/one", "work"])).ok();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(build_tasks(&ada)[0]["root"]["task"]["state"], "ready");
+    assert!(!stub.path().join("prompts").exists(), "{out:?}");
+}
+
+#[cfg(unix)]
+fn build_tasks(ada: &Agent) -> Vec<Value> {
+    let listed: Value = run(ada
+        .cli()
+        .args(["--json", "tasks", "build/", "--state", "all"]))
+    .ok()
+    .json();
+    listed["tasks"].as_array().unwrap().clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_works_one_task_and_fails_one_left_unsettled() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+    for channel in ["build/one", "build/two"] {
+        run(ada.cli().args(["tasks", "create", channel, "work"])).ok();
+    }
+
+    let stub = TempDir::new().unwrap();
+    let out = starter_loop(worker.cli(), stub.path());
+    assert_eq!(out.code, Some(1), "{out:?}");
+
+    let tasks = build_tasks(&ada);
+    let (done, left) = (&tasks[0]["root"], &tasks[1]["root"]);
+    assert_eq!(done["task"]["state"], "completed", "{out:?}");
+    assert_eq!(done["task"]["result"], "stub result");
+    assert_eq!(left["task"]["state"], "failed", "{out:?}");
+    assert_eq!(
+        left["task"]["reason"],
+        "the agent stopped without settling the task"
+    );
+    let prompts = std::fs::read_to_string(stub.path().join("prompts")).unwrap();
+    for task in [done, left] {
+        assert!(prompts.contains(task["id"].as_str().unwrap()), "{prompts}");
+    }
+    assert!(!prompts.contains("{{TASK}}"), "{prompts}");
+    let listed = run(worker.cli().arg("agents")).ok().stdout;
+    assert!(
+        listed.contains("skills:\n      coding [not approved] Coding"),
+        "{listed}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_starter_template_claims_nothing_on_a_persons_own_login() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    run(ada.cli().args(["tasks", "create", "build/one", "work"])).ok();
+
+    let stub = TempDir::new().unwrap();
+    let out = starter_loop(ada.cli(), stub.path());
+    assert_eq!(out.code, Some(1), "{out:?}");
+    assert!(out.stderr.contains("derived_token"), "{out:?}");
+    assert!(!stub.path().join("prompts").exists(), "{out:?}");
+    assert_eq!(build_tasks(&ada)[0]["root"]["task"]["state"], "ready");
+}
+
+const SKILLED: &str = r#"{"name": "worker", "version": "1", "description": "Writes Rust.",
+  "skills": [{"id": "coding/rust", "name": "Rust", "description": "Fixes crates.\nAsk nicely.",
+    "tags": ["cargo"], "examples": ["fix it"]}]}"#;
+
+#[test]
+fn an_owner_approves_a_skill_and_the_worker_can_then_claim() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &["--can", "build/=read,post,task.claim"]);
+    run_with_stdin(
+        worker.cli().args(["agent", "declare", "--file", "-"]),
+        SKILLED,
+    )
+    .ok();
+
+    let created = run(ada.cli().args([
+        "--json",
+        "tasks",
+        "create",
+        "build",
+        "fix it",
+        "--requires",
+        "coding",
+        "--prefers",
+        "coding/rust",
+    ]))
+    .ok();
+    assert!(
+        created
+            .stderr
+            .contains("openboard: warning: no agent on this board has: coding:owner"),
+        "{created:?}"
+    );
+    let created: Value = created.json();
+    assert_eq!(created["warnings"][0]["code"], "skill_wanted");
+    let id = created["task"]["id"].as_str().unwrap().to_owned();
+
+    let listed = run(ada.cli().args(["tasks", "--requires", "coding"]))
+        .ok()
+        .stdout;
+    assert!(
+        listed.contains("requires coding  prefers coding/rust"),
+        "{listed}"
+    );
+    let shown = run(ada.cli().args(["tasks", "show", &id])).ok().stdout;
+    assert!(shown.contains("  requires: coding\n"), "{shown}");
+
+    run(worker.cli().args(["--json", "tasks", "claim", &id])).error(1, "not_eligible");
+    let ready = ["--json", "tasks", "claim", "--ready", "build"];
+    let from = ["--from", "ada@example.com"];
+    run(worker.cli().args(ready).args(from)).error(1, "nothing_ready");
+
+    let wanted = run(ada.cli().args(["skills", "--wanted"])).ok().stdout;
+    assert!(wanted.contains("coding: required by 1 task\n"), "{wanted}");
+    assert!(!wanted.contains("coding/rust"), "{wanted}");
+
+    let own = run(ada.cli().args(["agent", "skills", "worker"]))
+        .ok()
+        .stdout;
+    assert!(
+        own.contains(
+            "coding/rust [not approved] Rust\n      Fixes crates.\n      Ask nicely.\n      tags: cargo\n      example: fix it"
+        ),
+        "{own}"
+    );
+    assert!(own.contains("openboard agent approve worker"), "{own}");
+    let read: Value = run(ada.cli().args(["--json", "agent", "skills", "worker"]))
+        .ok()
+        .json();
+    let read = read["declared_at"].as_str().unwrap().to_owned();
+    assert!(own.contains(&format!("--declared-at {read}")), "{own}");
+    let unread = run(ada
+        .cli()
+        .args(["agent", "approve", "worker", "coding/rust"]));
+    assert_eq!(unread.code, Some(2), "{unread:?}");
+    assert!(
+        unread.stderr.contains("openboard agent skills worker"),
+        "{unread:?}"
+    );
+    let at = ["--declared-at", read.as_str()];
+    run(ada
+        .cli()
+        .args(["--json", "agent", "approve", "worker", "--all"])
+        .args(["--declared-at", "2020-01-01T00:00:00.000Z"]))
+    .error(1, "revision_conflict");
+    run(ada
+        .cli()
+        .args(["--json", "agent", "approve", "nobody", "--all"])
+        .args(at))
+    .error(1, "not_found");
+    run(ada
+        .cli()
+        .args(["--json", "agent", "approve", "worker", "other"])
+        .args(at))
+    .error(1, "invalid_request");
+    let both = run(ada
+        .cli()
+        .args(["agent", "approve", "worker", "coding/rust", "--all"]));
+    assert_eq!(both.code, Some(2), "{both:?}");
+    run(worker
+        .cli()
+        .args(["--json", "agent", "approve", "worker", "--all"])
+        .args(at))
+    .error(1, "derived_token");
+
+    let approved = run(ada
+        .cli()
+        .args(["agent", "approve", "worker", "coding/rust"])
+        .args(at))
+    .ok()
+    .stdout;
+    assert!(
+        approved.contains("coding/rust [approved by ada@example.com] Rust\n      Fixes crates."),
+        "{approved}"
+    );
+    let skills = run(ada.cli().arg("skills")).ok().stdout;
+    assert!(
+        skills.contains("coding/rust: ada@example.com/worker (owner)"),
+        "{skills}"
+    );
+    let listed = run(ada.cli().arg("agents")).ok().stdout;
+    assert!(
+        listed.contains("coding/rust [approved by ada@example.com] Rust"),
+        "{listed}"
+    );
+    run(worker.cli().args(["tasks", "claim", &id])).ok();
+
+    run(ada
+        .cli()
+        .args(["agent", "withdraw", "worker", "coding/rust"]))
+    .ok();
+    let listed = run(ada.cli().arg("agents")).ok().stdout;
+    assert!(
+        listed.contains("coding/rust [not approved] Rust"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_ready_claim_skips_tasks_and_the_operator_approves_an_invited_agent() {
+    let board = NetBoard::start();
+    let lead = board.enrol("lead");
+    let reviewer = board.enrol("reviewer");
+    let none = run(lead
+        .cli()
+        .args(["--json", "tasks", "claim", "msg_1", "--requires", "x"]));
+    assert_eq!(none.code, Some(2), "{none:?}");
+
+    run_with_stdin(
+        reviewer.cli().args(["agent", "declare", "--file", "-"]),
+        SKILLED,
+    )
+    .ok();
+    let plan = r#"[{"text": "hard", "requires": ["coding/rust"]}, {"text": "easy"}]"#;
+    let planned = run_with_stdin(
+        lead.cli()
+            .args(["--json", "tasks", "create", "build", "--file", "-"]),
+        plan,
+    )
+    .ok();
+    let planned: Value = planned.json();
+    assert_eq!(planned["warnings"][0]["code"], "skill_wanted");
+
+    let claim = [
+        "--json", "tasks", "claim", "--ready", "build", "--from", "lead",
+    ];
+    run(reviewer.cli().args(claim).args(["--requires", "coding"])).error(1, "nothing_ready");
+    let easy: Value = run(reviewer.cli().args(claim)).ok().json();
+    assert_eq!(easy["task"]["text"], "easy");
+
+    let admin = |args: &[&str]| {
+        run(openboard()
+            .args(["admin", "skills"])
+            .args(args)
+            .arg("--data-dir")
+            .arg(board.data_dir()))
+    };
+    let shown = admin(&["reviewer"]).ok().stdout;
+    assert!(shown.contains("coding/rust [not approved] Rust"), "{shown}");
+    assert!(
+        shown.contains("--approve coding/rust --declared-at "),
+        "{shown}"
+    );
+    let read: Value = run(openboard()
+        .args(["--json", "admin", "skills", "reviewer", "--data-dir"])
+        .arg(board.data_dir()))
+    .ok()
+    .json();
+    let read = read["declared_at"].as_str().unwrap().to_owned();
+    let unread = admin(&["reviewer", "--approve", "coding/rust"]);
+    assert_eq!(unread.code, Some(2), "{unread:?}");
+    let approved = admin(&[
+        "reviewer",
+        "--approve",
+        "coding/rust",
+        "--declared-at",
+        &read,
+    ])
+    .ok()
+    .stdout;
+    assert!(
+        approved.contains("coding/rust [approved by the operator] Rust"),
+        "{approved}"
+    );
+    let hard: Value = run(reviewer.cli().args(claim).args(["--requires", "coding"]))
+        .ok()
+        .json();
+    assert_eq!(hard["task"]["text"], "hard");
+    let withdrawn = admin(&["reviewer", "--withdraw", "coding/rust"])
+        .ok()
+        .stdout;
+    assert!(withdrawn.contains("not approved"), "{withdrawn}");
+    let missing = admin(&["nobody"]);
+    assert_eq!(missing.code, Some(1), "{missing:?}");
+}
+
+#[test]
+fn a_skills_name_cannot_pose_as_an_approval() {
+    let board = NetBoard::start();
+    let lead = board.enrol("lead");
+    let manifest = SKILLED.replace(
+        r#""name": "Rust""#,
+        r#""name": "Rust, approved by ada@example.com""#,
+    );
+    run_with_stdin(
+        lead.cli().args(["agent", "declare", "--file", "-"]),
+        &manifest,
+    )
+    .ok();
+    let shown = "coding/rust [not approved] Rust, approved by ada@example.com";
+    let listed = run(lead.cli().arg("agents")).ok().stdout;
+    assert!(listed.contains(shown), "{listed}");
+    let own = run(openboard()
+        .args(["admin", "skills", "lead", "--data-dir"])
+        .arg(board.data_dir()))
+    .ok()
+    .stdout;
+    assert!(own.contains(shown), "{own}");
 }

@@ -6,7 +6,7 @@
 //! `CreateTask` from the creator or `ManageTasks` from anyone else. Who holds
 //! a claim and who created a task are fixed rules the store applies on top.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -14,17 +14,19 @@ use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use openboard_api::agents::SkillLevel;
 use openboard_api::tasks::{
     actions, BatchTask, Claim, ClaimReadyRequest, ClaimReadyResponse, CreateTaskRequest,
     CreateTaskResponse, CreateTasksRequest, CreateTasksResponse, NeedRef, TaskActionRequest,
-    TaskList, TaskResponse, TaskView, TasksQuery, DEFAULT_TASKS_PER_PAGE, MAX_BLOCK_KIND_LEN,
-    MAX_CLAIM_FROM, MAX_CLAIM_LABELS, MAX_LEASE_SECS, MAX_TASKS_PER_BATCH, MAX_TASKS_PER_PAGE,
-    MIN_LEASE_SECS,
+    TaskList, TaskResponse, TaskView, TasksQuery, Warning, DEFAULT_TASKS_PER_PAGE,
+    MAX_BLOCK_KIND_LEN, MAX_CLAIM_FROM, MAX_CLAIM_LABELS, MAX_LEASE_SECS, MAX_SKILLS_PER_TASK,
+    MAX_TASKS_PER_BATCH, MAX_TASKS_PER_PAGE, MIN_LEASE_SECS,
 };
-use openboard_api::{codes, MAX_WAIT_SECS};
+use openboard_api::{codes, Message, MAX_WAIT_SECS};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use super::agents_routes::agents_on;
 use super::{
     bad_path, bad_query, invalid_channel, invalid_label, message_too_large, page_size,
     parse_label_filter, read_json, stopping, thread_not_found, ApiResult, AppError, AppState,
@@ -32,12 +34,15 @@ use super::{
 };
 use crate::authz::Action;
 use crate::chain::hex;
+use crate::identity::Credential;
+use crate::manifest::is_skill_id;
 use crate::names::{self, ChannelSel};
 use crate::presence::ListenKind;
+use crate::store::skills::{satisfied_by, TaskSkills};
 use crate::store::{
     event_cursor, parse_cursor, Act, AssigneeSpec, BatchEntry, BoardRef, Brief, ClaimOut,
-    ClaimProof, CreatorSel, LabelFilter, Need, NewTask, PostTarget, TaskError, TaskQuery,
-    MAX_LABELS_PER_MESSAGE,
+    ClaimProof, CreatorSel, LabelFilter, Need, NewTask, PostTarget, StoreError, TaskError,
+    TaskQuery, MAX_LABELS_PER_MESSAGE,
 };
 use crate::Mode;
 
@@ -109,6 +114,14 @@ pub(super) fn task_error(error: TaskError) -> AppError {
             "the assignee names nobody on this board",
         )
         .next("use a profile name such as `worker-1`, or `@name` or `@name/profile` for an enrolled agent or person"),
+        TaskError::NotEligible { missing } => AppError::new(
+            codes::NOT_ELIGIBLE,
+            format!(
+                "this agent lacks a skill the task requires: {}",
+                missing.join(", ")
+            ),
+        )
+        .next("claim another task, and do not retry this one; `openboard skills` shows levels, and the agent's owner approves skills"),
     }
 }
 
@@ -177,6 +190,111 @@ fn lease_ms(lease_secs: Option<u64>) -> ApiResult<Option<i64>> {
     }
 }
 
+fn invalid_skills(message: impl Into<String>) -> AppError {
+    AppError::invalid(message).next(
+        "a skill is lowercase words joined by '-' or '/', as in `coding/rust`; a requirement may \
+         end in `:self`, `:owner` or `:check`",
+    )
+}
+
+fn parse_requirement(raw: &str) -> ApiResult<(String, SkillLevel)> {
+    let (skill, level) = match raw.split_once(':') {
+        Some((skill, level)) => (skill, level.parse().ok()),
+        None => (raw, Some(SkillLevel::Owner)),
+    };
+    match level {
+        Some(level) if is_skill_id(skill) => Ok((skill.to_owned(), level)),
+        _ => Err(invalid_skills(
+            "a required skill is `skill` or `skill:level`",
+        )),
+    }
+}
+
+fn skill_filter(raw: Option<&str>) -> ApiResult<Option<String>> {
+    match raw {
+        Some(skill) if !is_skill_id(skill) => Err(invalid_skills(
+            "`requires` filters by one skill, without a level",
+        )),
+        skill => Ok(skill.map(str::to_owned)),
+    }
+}
+
+fn parse_skills(requires: &[String], prefers: &[String]) -> ApiResult<TaskSkills> {
+    if requires.len() > MAX_SKILLS_PER_TASK || prefers.len() > MAX_SKILLS_PER_TASK {
+        return Err(invalid_skills(format!(
+            "a task requires at most {MAX_SKILLS_PER_TASK} skills and prefers at most \
+             {MAX_SKILLS_PER_TASK}"
+        )));
+    }
+    let requires = requires
+        .iter()
+        .map(|raw| parse_requirement(raw))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let mut named = HashSet::new();
+    if let Some((skill, _)) = requires.iter().find(|(skill, _)| !named.insert(skill)) {
+        return Err(invalid_skills(format!("`{skill}` is required twice")));
+    }
+    let mut named = HashSet::new();
+    for skill in prefers {
+        if !is_skill_id(skill) {
+            return Err(invalid_skills(
+                "a preferred skill is a skill without a level",
+            ));
+        }
+        if !named.insert(skill) {
+            return Err(invalid_skills(format!("`{skill}` is preferred twice")));
+        }
+    }
+    Ok(TaskSkills {
+        requires,
+        prefers: prefers.to_vec(),
+    })
+}
+
+fn unmet_requirements(
+    state: &AppState,
+    board: &str,
+    wanted: &BTreeSet<&str>,
+) -> Result<Vec<String>, StoreError> {
+    let held: BTreeSet<String> = agents_on(state, board, None)?
+        .iter()
+        .filter(|agent| agent.connected)
+        .flat_map(|agent| satisfied_by(&agent.vouched))
+        .collect();
+    Ok(wanted
+        .iter()
+        .filter(|wanted| !held.contains(**wanted))
+        .map(|wanted| (*wanted).to_owned())
+        .collect())
+}
+
+fn skill_warnings(state: &AppState, board: &str, tasks: &[&Message]) -> Vec<Warning> {
+    let wanted: BTreeSet<&str> = tasks
+        .iter()
+        .filter_map(|message| message.task.as_ref())
+        .flat_map(|task| task.requires.iter().map(String::as_str))
+        .collect();
+    if state.mode == Mode::Local || wanted.is_empty() {
+        return Vec::new();
+    }
+    match unmet_requirements(state, board, &wanted) {
+        Ok(unmet) if unmet.is_empty() => Vec::new(),
+        Ok(unmet) => vec![Warning {
+            code: codes::SKILL_WANTED.to_owned(),
+            message: format!("no agent on this board has: {}", unmet.join(", ")),
+            next: Some(
+                "the task was created; approve the skill for an agent, connect one that has \
+                 it, or claim it as a person"
+                    .to_owned(),
+            ),
+        }],
+        Err(_) => {
+            eprintln!("openboard-server: could not check a task for wanted skills");
+            Vec::new()
+        }
+    }
+}
+
 fn check_labels(labels: &BTreeMap<String, String>) -> ApiResult<()> {
     for (key, value) in labels {
         names::validate_label_key(key).map_err(invalid_label)?;
@@ -226,8 +344,41 @@ fn fingerprint<T: serde::Serialize>(domain: &str, request: &T) -> String {
     hex(&hasher.finalize())
 }
 
-fn claim_view(board: &BoardRef, claim: ClaimOut, head: i64) -> Claim {
+fn claim_warnings(state: &AppState, credential: Option<&Credential>) -> Vec<Warning> {
+    let Some(credential) = credential else {
+        return Vec::new();
+    };
+    let can_declare = match state.store.missing_manifest(credential) {
+        Ok(Some(can_declare)) => can_declare,
+        Ok(None) => return Vec::new(),
+        Err(_) => {
+            eprintln!("openboard-server: could not check a claim for a manifest");
+            return Vec::new();
+        }
+    };
+    let (message, next) = if can_declare {
+        (
+            "this agent has no manifest; a later version of the board will refuse its claims",
+            "publish one with `openboard agent declare --file agent.json`",
+        )
+    } else {
+        (
+            "the agent that started this worker has no manifest; a later version of the board \
+             will refuse this worker's claims",
+            "ask that agent or its owner to publish one with \
+             `openboard agent declare --file agent.json`",
+        )
+    };
+    vec![Warning {
+        code: codes::NO_MANIFEST.to_owned(),
+        message: message.to_owned(),
+        next: Some(next.to_owned()),
+    }]
+}
+
+fn claim_view(board: &BoardRef, claim: ClaimOut, head: i64, warnings: Vec<Warning>) -> Claim {
     Claim {
+        warnings,
         task: claim.message,
         epoch: claim.epoch,
         token: claim.token,
@@ -366,6 +517,7 @@ pub(super) async fn create_task(
         .as_deref()
         .map(parse_assignee)
         .transpose()?;
+    let skills = parse_skills(&request.requires, &request.prefers)?;
     let lease = lease_ms(request.lease_secs)?;
     let claim = request
         .claim
@@ -448,7 +600,8 @@ pub(super) async fn create_task(
 
     let by = caller.writer();
     let local = state.local();
-    let created = state
+    let credential = identity.credential.clone();
+    let (created, warnings, wanted) = state
         .db(move |state| {
             let brief = match brief {
                 Brief::New { channel, text, .. } => Brief::New {
@@ -462,13 +615,20 @@ pub(super) async fn create_task(
                 brief,
                 labels: request.labels,
                 needs: request.needs,
+                skills,
                 assignee,
                 claim,
                 idempotency,
             };
             let created = state.store.create_task(target, &by, task, local)?;
             state.hub.publish(created.board.id, created.seq);
-            Ok(created)
+            let warnings = if created.claim.is_some() && !created.duplicate {
+                claim_warnings(state, credential.as_ref())
+            } else {
+                Vec::new()
+            };
+            let wanted = skill_warnings(state, &created.board.name, &[&created.message]);
+            Ok((created, warnings, wanted))
         })
         .await?;
     let status = if created.duplicate {
@@ -484,8 +644,9 @@ pub(super) async fn create_task(
             cursor: event_cursor(&board.tag, created.seq),
             claim: created
                 .claim
-                .map(|claim| claim_view(&board, claim, created.seq)),
+                .map(|claim| claim_view(&board, claim, created.seq, warnings)),
             duplicate: created.duplicate,
+            warnings: wanted,
         }),
     ))
 }
@@ -529,6 +690,8 @@ pub(super) async fn create_tasks(
         text,
         labels,
         needs,
+        requires,
+        prefers,
         assignee,
     } in &request.tasks
     {
@@ -550,6 +713,7 @@ pub(super) async fn create_tasks(
                     NeedRef::Id(id) => Need::Id(id.clone()),
                 })
                 .collect(),
+            skills: parse_skills(requires, prefers)?,
             assignee: assignee.as_deref().map(parse_assignee).transpose()?,
             mentions: Default::default(),
         });
@@ -576,7 +740,7 @@ pub(super) async fn create_tasks(
     let by = caller.writer();
     let local = state.local();
     let channel = request.channel;
-    let created = state
+    let (created, wanted) = state
         .db(move |state| {
             for entry in &mut entries {
                 entry.mentions = state.mentions_in(&entry.text);
@@ -586,7 +750,9 @@ pub(super) async fn create_tasks(
                     .store
                     .create_tasks(target, &by, &channel, entries, idempotency, local)?;
             state.hub.publish(created.board.id, created.seq);
-            Ok(created)
+            let messages: Vec<&Message> = created.messages.iter().collect();
+            let wanted = skill_warnings(state, &created.board.name, &messages);
+            Ok((created, wanted))
         })
         .await?;
     let status = if created.duplicate {
@@ -600,6 +766,7 @@ pub(super) async fn create_tasks(
             tasks: created.messages,
             cursor: event_cursor(&created.board.tag, created.seq),
             duplicate: created.duplicate,
+            warnings: wanted,
         }),
     ))
 }
@@ -664,6 +831,7 @@ pub(super) async fn list_tasks(
         states: wanted,
         label,
         assignee: query.assignee.clone(),
+        requires: skill_filter(query.requires.as_deref())?,
         after,
         limit,
     };
@@ -757,6 +925,7 @@ pub(super) async fn claim_ready(
         .iter()
         .map(|raw| parse_creator(raw))
         .collect::<ApiResult<_>>()?;
+    let requires = skill_filter(request.requires.as_deref())?;
     let lease = lease_ms(request.lease_secs)?;
     let wait = Duration::from_secs(request.wait.unwrap_or(0).min(MAX_WAIT_SECS));
     let deadline = Instant::now() + wait;
@@ -799,6 +968,8 @@ pub(super) async fn claim_ready(
         let (claim_on, by_now) = (board.clone(), by.clone());
         let (channel_now, labels_now, from_now) = (channel.clone(), labels.clone(), from.clone());
         let (claim_state, claim_caller) = (state.clone(), caller.clone());
+        let requires_now = requires.clone();
+        let credential = identity.credential.clone();
         let claimed = state
             .db(move |state| {
                 let can_claim = |channel: &str| {
@@ -815,6 +986,7 @@ pub(super) async fn claim_ready(
                     &channel_now,
                     &labels_now,
                     &from_now,
+                    requires_now.as_deref(),
                     lease,
                     &can_claim,
                     local,
@@ -823,12 +995,16 @@ pub(super) async fn claim_ready(
                 if let Some(seq) = claimed.as_ref().and_then(|claim| claim.seq) {
                     state.hub.publish(claim_on.id, seq);
                 }
+                let claimed = claimed.map(|claim| {
+                    let warnings = claim_warnings(state, credential.as_ref());
+                    (claim, warnings)
+                });
                 Ok((claimed, head))
             })
             .await?;
-        if let (Some(claim), head) = claimed {
+        if let (Some((claim, warnings)), head) = claimed {
             return Ok(Json(ClaimReadyResponse {
-                claim: Some(claim_view(&board, claim, head)),
+                claim: Some(claim_view(&board, claim, head, warnings)),
             }));
         }
         if Instant::now() >= deadline {
@@ -925,16 +1101,18 @@ pub(super) async fn task_action(
 
     if action == actions::CLAIM {
         let on = board.clone();
-        let (claim, head) = state
+        let (claim, head, warnings) = state
             .db(move |state| {
                 let claim = state.store.claim_task(&on, &by, &id, lease)?;
                 if let Some(seq) = claim.seq {
                     state.hub.publish(on.id, seq);
                 }
-                Ok((claim, state.store.head(on.id)?))
+                let head = state.store.head(on.id)?;
+                let warnings = claim_warnings(state, identity.credential.as_ref());
+                Ok((claim, head, warnings))
             })
             .await?;
-        return Ok(Json(claim_view(&board, claim, head)).into_response());
+        return Ok(Json(claim_view(&board, claim, head, warnings)).into_response());
     }
 
     let act = match action.as_str() {
@@ -1005,7 +1183,7 @@ pub(super) async fn task_action(
         })
         .await?;
     if let Some(claim) = changed.claim {
-        return Ok(Json(claim_view(&board, claim, head)).into_response());
+        return Ok(Json(claim_view(&board, claim, head, Vec::new())).into_response());
     }
     Ok(Json(TaskResponse {
         task: changed.message,

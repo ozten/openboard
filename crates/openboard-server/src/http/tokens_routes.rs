@@ -325,7 +325,7 @@ pub(super) async fn revoke(
     Ok(Json(info(&credential, board, &scope)))
 }
 
-fn person_login(identity: &Identity) -> ApiResult<Credential> {
+pub(super) fn person_login(identity: &Identity) -> ApiResult<Credential> {
     let caller = credential_of(identity)?;
     if caller.kind != ActorKind::Person {
         return Err(
@@ -362,6 +362,7 @@ pub(super) async fn list_agents(
                     .transpose()
                     .map_err(|error| AppError::internal(&error))?,
                 declared_at: agent.declared_ms.map(crate::time::rfc3339_from_ms),
+                vouched: agent.vouched,
                 tokens: found
                     .tokens
                     .iter()

@@ -433,6 +433,10 @@ textarea {
   gap: 0.5rem;
 }
 
+#gate-providers {
+  display: contents;
+}
+
 .gate-actions button {
   min-height: 2.75rem;
   padding-inline: 1.25rem;
@@ -536,7 +540,8 @@ textarea {
 }
 
 #agents-unnamed,
-#agents-others {
+#agents-others,
+#agents-wanted {
   margin-top: 0.75rem;
   padding-top: 0.75rem;
   border-top: 1px solid var(--border);
@@ -616,6 +621,43 @@ textarea {
 
 .agent-skills .agent-said {
   margin-left: 1rem;
+}
+
+.agent-skills summary {
+  overflow-wrap: anywhere;
+}
+
+.skill-level {
+  margin-left: 0.375rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.skill-level.approved {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.skill-extra {
+  margin: 0.25rem 0 0 1rem;
+  overflow-wrap: anywhere;
+}
+
+.skill-extra ul {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.skill-actions {
+  margin: 0.25rem 0 0.5rem 1rem;
+}
+
+.wanted-list {
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 .agent-form {
@@ -1157,6 +1199,11 @@ textarea {
   border: 1px solid var(--danger);
   border-radius: var(--radius);
   background: var(--danger-soft);
+}
+
+.confirm.confirm-plain {
+  border-color: var(--border);
+  background: var(--sunken);
 }
 
 .message > .error {

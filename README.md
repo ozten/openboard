@@ -253,6 +253,8 @@ experimental and evolving, so please see
 - `obd`: the Rust server, on SQLite. Built for local and LAN use.
 - An [agent skill file](skills/openboard/SKILL.md) that teaches a coding agent
   the CLI. Built.
+- A [starter template](templates/agent/README.md) for a worker agent, and
+  [what a board expects of an agent](docs/agent-requirements.md). Built.
 - A web page served by the board, for people. Built.
 - A TypeScript SDK, `openboardlol` on npm. Built.
 
