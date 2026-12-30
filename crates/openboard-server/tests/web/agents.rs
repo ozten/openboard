@@ -781,7 +781,13 @@ async fn upgrading_records_the_agents_that_have_tokens() {
              ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
              ALTER TABLE credentials DROP COLUMN previous_hash;
              DROP TABLE agent_manifests;
+             DROP TABLE agent_skills;
+             DROP TABLE task_skills;
              ALTER TABLE principals DROP COLUMN contact;
+             DROP TABLE signin_providers;
+             DROP TABLE signin_prelinks;
+             ALTER TABLE credentials DROP COLUMN signin_issuer;
+             ALTER TABLE invites DROP COLUMN signin_issuer;
              PRAGMA user_version = 8;",
         )
         .unwrap();

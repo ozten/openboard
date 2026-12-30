@@ -171,16 +171,16 @@ export function cliInvite() {
   return request("POST", "/v1/web/cli-invite", { body: {} });
 }
 
-export async function githubEnabled() {
-  return (await send("GET", "/v1/web/github")).enabled;
+export async function signInProviders() {
+  return (await send("GET", "/v1/web/signin")).providers;
 }
 
-export async function startGitHub() {
-  return (await send("POST", "/v1/web/github", { body: {} })).url;
+export async function startSignIn(provider) {
+  return (await send("POST", "/v1/web/signin", { body: { provider } })).url;
 }
 
-export async function redeemGitHub(assertion) {
-  return adopt(await send("POST", "/v1/web/github/redeem", { body: { assertion } }));
+export async function redeemSignIn(assertion) {
+  return adopt(await send("POST", "/v1/web/signin/redeem", { body: { assertion } }));
 }
 
 function adopt(session) {
@@ -244,6 +244,16 @@ export function revokeToken(id) {
 
 export function revokeAgent(id) {
   return request("DELETE", `/v1/agents/${encodeURIComponent(id)}`);
+}
+
+/** `change` is `{ declared_at, approve }` about the manifest that was shown, or `{ withdraw }`. */
+export function vouch(agentId, change) {
+  return request("POST", `/v1/agents/${encodeURIComponent(agentId)}/skills`, { body: change });
+}
+
+/** The skills in use on the board and the wanted ones: `BoardSkills`. */
+export function listBoardSkills(board) {
+  return request("GET", boardPath(board, "/skills"));
 }
 
 // ----- Reads -----------------------------------------------------------

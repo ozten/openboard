@@ -709,6 +709,25 @@ fn an_older_board_is_named_as_such() {
         .contains("\nnote: the board is running an older"));
 }
 
+fn board_without_skills(path: &str) -> (u16, String) {
+    if path.starts_with("/v1/boards/general/tasks") {
+        (200, r#"{"tasks":[],"cursor":"ev_1_1"}"#.into())
+    } else {
+        older_board(path)
+    }
+}
+
+#[test]
+fn a_skill_filter_is_not_silently_ignored_by_an_older_board() {
+    let fake = FakeBoard::start("", board_without_skills);
+    run(cli_at(&fake.url, None).args(["tasks"])).ok();
+    let out = run(cli_at(&fake.url, None).args(["--json", "tasks", "--requires", "coding"]));
+    let error = out.error(1, "invalid_request");
+    let next = error.error.next.unwrap();
+    assert!(next.contains("needs API level 10"), "{next}");
+    assert!(!out.stdout.contains("\"tasks\""), "{out:?}");
+}
+
 // ---------------------------------------------------------------------------
 // The skill file, and operator commands about upgrades
 // ---------------------------------------------------------------------------

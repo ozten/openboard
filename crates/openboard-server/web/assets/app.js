@@ -37,7 +37,7 @@ const el = {
   gateHint: byId("gate-hint"),
   gateError: byId("gate-error"),
   gateSignIn: byId("gate-sign-in"),
-  gateGitHub: byId("gate-github"),
+  gateProviders: byId("gate-providers"),
   gateContinue: byId("gate-continue"),
   gateRetry: byId("gate-retry"),
   app: byId("app"),
@@ -116,10 +116,10 @@ const threadView = createThreadView({
  * is never stored, logged or put back into a URL.
  */
 let signInCode = takeSignInCode();
-let githubAssertion = takeGitHubAssertion();
-let githubEnabled = false;
+let signInAssertion = takeSignInAssertion();
+let signInProviders = [];
 
-function takeGitHubAssertion() {
+function takeSignInAssertion() {
   const fragment = location.hash.slice(1);
   if (!fragment.startsWith("assertion=")) {
     return null;
@@ -128,15 +128,27 @@ function takeGitHubAssertion() {
   return location.pathname === "/join" ? fragment.slice("assertion=".length) : null;
 }
 
-async function startGitHub() {
-  el.gateGitHub.disabled = true;
+async function startSignIn(provider, button) {
+  button.disabled = true;
   try {
-    location.assign(await api.startGitHub());
+    location.assign(await api.startSignIn(provider));
   } catch (error) {
     showSignIn({ error });
   } finally {
-    el.gateGitHub.disabled = false;
+    button.disabled = false;
   }
+}
+
+function showProviders(providers) {
+  el.gateProviders.replaceChildren(
+    ...providers.map(({ name, label }) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = `Sign in with ${label}`;
+      button.addEventListener("click", () => startSignIn(name, button));
+      return button;
+    }),
+  );
 }
 
 /** Reads a sign-in code from the URL fragment and removes it from the address bar. */
@@ -176,9 +188,9 @@ function showSignIn({ lead = null, error = null, fromApp = false } = {}) {
   el.gateLoading.hidden = true;
   el.gateBody.hidden = false;
   el.gateText.textContent = lead ? `${lead} ${text}` : text;
-  el.gateHint.hidden = Boolean(signInCode || actor || githubEnabled);
+  el.gateHint.hidden = Boolean(signInCode || actor || signInProviders.length);
   el.gateSignIn.hidden = !signInCode;
-  el.gateGitHub.hidden = !githubEnabled || Boolean(signInCode);
+  showProviders(signInCode ? [] : signInProviders);
   el.gateContinue.hidden = !actor;
   el.gateContinue.textContent = actor ? `Continue as ${actor.handle}` : "";
   el.gateRetry.hidden = true;
@@ -201,7 +213,7 @@ function showLoadFailure(error) {
   el.gateText.textContent = "The board could not be loaded.";
   el.gateHint.hidden = true;
   el.gateSignIn.hidden = true;
-  el.gateGitHub.hidden = true;
+  showProviders([]);
   el.gateContinue.hidden = true;
   el.gateRetry.hidden = false;
   showError(el.gateError, error);
@@ -405,24 +417,24 @@ async function boot() {
   showGate();
   el.gateLoading.hidden = false;
   el.gateBody.hidden = true;
-  const github = api.githubEnabled().catch(() => false);
-  if (githubAssertion) {
-    const assertion = githubAssertion;
-    githubAssertion = null;
+  const providers = api.signInProviders().catch(() => []);
+  if (signInAssertion) {
+    const assertion = signInAssertion;
+    signInAssertion = null;
     let session;
     try {
-      session = await api.redeemGitHub(assertion);
+      session = await api.redeemSignIn(assertion);
     } catch {
-      githubEnabled = await github;
+      signInProviders = await providers;
       showSignIn({
         error: {
-          message: "The board did not accept this GitHub sign-in.",
+          message: "The board did not accept this sign-in.",
           next: "Sign in again. If it still fails, ask the board operator for access.",
         },
       });
       return;
     }
-    githubEnabled = await github;
+    signInProviders = await providers;
     enterApp(session).catch(showLoadFailure);
     return;
   }
@@ -435,7 +447,7 @@ async function boot() {
       failure = error;
     }
   }
-  githubEnabled = await github;
+  signInProviders = await providers;
   state.session = session;
   if (signInCode) {
     // Whatever the probe said, signing in with the code may still work.
@@ -1089,7 +1101,6 @@ api.onUnauthenticated(sessionEnded);
 api.onIdentityChanged(identityChanged);
 
 el.gateSignIn.addEventListener("click", signIn);
-el.gateGitHub.addEventListener("click", startGitHub);
 el.gateContinue.addEventListener("click", () => {
   signInCode = null;
   enterApp(state.session).catch(showLoadFailure);
@@ -1155,9 +1166,9 @@ document.addEventListener("visibilitychange", () => {
 // lives at `/`, where a link is always a fresh load; a code that turns up
 // there some other way is taken out of the address bar and not used.
 window.addEventListener("hashchange", () => {
-  const assertion = takeGitHubAssertion();
+  const assertion = takeSignInAssertion();
   if (assertion) {
-    githubAssertion = assertion;
+    signInAssertion = assertion;
     boot();
     return;
   }

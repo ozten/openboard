@@ -1,5 +1,5 @@
 import * as api from "./api.js";
-import { h, keepFocus, timeElement } from "./dom.js";
+import { focusKey, h, keepFocus, timeElement } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
 
 const HOUR = 3600;
@@ -57,7 +57,48 @@ function parseObject(text) {
   }
 }
 
-function manifestParts(agent) {
+function skillRecord(agent, skillId) {
+  return (agent.vouched || []).find((record) => record.id === skillId);
+}
+
+function isApproved(agent, skillId) {
+  const record = skillRecord(agent, skillId);
+  return record !== undefined && record.level !== "self";
+}
+
+function levelText(record, own) {
+  if (record && record.level === "check") {
+    return "Checked by the board";
+  }
+  if (record && record.level === "owner") {
+    return own ? "Approved by you" : `Approved by ${record.vouched_by}`;
+  }
+  return "Not approved";
+}
+
+function wantedItem({ id, level, required, tasks }) {
+  const at = required && level !== "owner" ? ` at level ${level}` : "";
+  return h(
+    "li",
+    null,
+    h("code", { text: id }),
+    ` ${required ? "required" : "preferred"} by ${plural(tasks, "task")}${at}`,
+  );
+}
+
+function skillList(label, entries) {
+  if (!entries || entries.length === 0) {
+    return null;
+  }
+  return h(
+    "div",
+    { class: "skill-extra" },
+    h("span", { class: "hint", text: label }),
+    h("ul", { "aria-label": label }, entries.map((entry) => h("li", { class: "agent-said", text: entry }))),
+  );
+}
+
+function manifestParts(agent, { own = false, actions } = {}) {
   const { manifest } = agent;
   if (!manifest) {
     return [h("p", { class: "hint", text: "It has not said what it can do yet." })];
@@ -81,8 +122,16 @@ function manifestParts(agent) {
                 h("span", { text: skill.name }),
                 " ",
                 h("code", { text: skill.id }),
+                " ",
+                h("span", {
+                  class: isApproved(agent, skill.id) ? "skill-level approved" : "skill-level",
+                  text: levelText(skillRecord(agent, skill.id), own),
+                }),
               ),
               h("p", { class: "agent-said", text: skill.description }),
+              skillList("Tags", skill.tags),
+              skillList("Examples", skill.examples),
+              actions && actions(skill),
             ),
           ),
         ),
@@ -142,6 +191,10 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     othersStatus: byId("agents-others-status"),
     othersError: byId("agents-others-error"),
     othersList: byId("agents-others-list"),
+    wanted: byId("agents-wanted"),
+    wantedTitle: byId("agents-wanted-title"),
+    wantedList: byId("agents-wanted-list"),
+    wantedMore: byId("agents-wanted-more"),
     connect: byId("agents-connect"),
     close: byId("agents-close"),
     form: byId("agent-form"),
@@ -166,6 +219,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     done: byId("agent-done"),
   };
   let listing = null;
+  let listingAsked = 0;
   let board = null;
   let renewal = 0;
   let confirming = null;
@@ -173,6 +227,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   let visit = 0;
   let others = null;
   let othersAsked = 0;
+  let wanted = null;
+  let wantedAsked = 0;
 
   const boxes = () => [...el.verbs.querySelectorAll("input[type=checkbox]")];
 
@@ -217,19 +273,49 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     }
   }
 
+  async function refreshWanted() {
+    const current = visit;
+    const asked = ++wantedAsked;
+    const on = getBoard();
+    if (wanted && wanted.board !== on) {
+      wanted = null;
+      render();
+    }
+    if (!on) {
+      return;
+    }
+    let answer;
+    try {
+      const { wanted: skills, wanted_more: more } = await api.listBoardSkills(on);
+      answer = { board: on, skills, more };
+    } catch {
+      answer = null;
+    }
+    if (current === visit && asked === wantedAsked && on === getBoard()) {
+      wanted = answer;
+      render();
+    }
+  }
+
+  function refreshBoard() {
+    refreshOthers();
+    refreshWanted();
+  }
+
   async function refresh() {
     const current = visit;
-    refreshOthers();
+    const asked = ++listingAsked;
+    refreshBoard();
     try {
       const answer = await api.listAgents();
-      if (current !== visit) {
+      if (current !== visit || asked !== listingAsked) {
         return false;
       }
       listing = answer;
       render();
       return true;
     } catch (error) {
-      if (current === visit) {
+      if (current === visit && asked === listingAsked) {
         showError(el.error, error);
       }
       return false;
@@ -242,6 +328,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     }
     listing = null;
     others = null;
+    wanted = null;
     showList();
     el.dialog.showModal();
     await refresh();
@@ -254,6 +341,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     confirming = null;
     board = null;
     others = null;
+    wanted = null;
     el.manifestField.open = false;
     el.lines.value = "";
     el.copyStatus.textContent = "";
@@ -266,6 +354,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.others.hidden = true;
     el.othersList.replaceChildren();
     clearError(el.othersError);
+    el.wanted.hidden = true;
+    el.wantedList.replaceChildren();
     el.claims.hidden = true;
     el.suggestions.replaceChildren();
     el.dialog.close();
@@ -285,6 +375,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
       });
     });
     renderOthersState(rest);
+    renderWanted();
     el.claims.hidden = ![...agents, ...rest].some((agent) => agent.manifest && agent.manifest.skills.length > 0);
     el.unnamed.hidden = unnamed.length === 0;
     el.empty.hidden = agents.length > 0;
@@ -305,6 +396,105 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     }
     el.othersStatus.hidden = Boolean(others.error) || rest.length > 0;
     el.othersStatus.textContent = others.agents ? "No other agents on this board." : "Loading other agents…";
+  }
+
+  function renderWanted() {
+    const skills = listing && wanted ? wanted.skills : [];
+    const more = Boolean(listing && wanted && wanted.more);
+    el.wanted.hidden = skills.length === 0 && !more;
+    el.wantedTitle.textContent = wanted ? `Skills wanted on ${wanted.board}` : "";
+    el.wantedList.replaceChildren(...skills.map(wantedItem));
+    el.wantedMore.hidden = !more;
+  }
+
+  function approve(agent, skills) {
+    return api.vouch(agent.id, { declared_at: agent.declared_at, approve: skills });
+  }
+
+  async function approvalFailed(error) {
+    showError(el.error, error);
+    if (error.code === "revision_conflict" || error.status === 404) {
+      await refresh();
+    }
+  }
+
+  function skillActions(agent, skill) {
+    const record = skillRecord(agent, skill.id);
+    if (record && record.level === "check") {
+      return null;
+    }
+    const approved = isApproved(agent, skill.id);
+    const key = `vouch ${agent.id} ${skill.id}`;
+    const button = h("button", {
+      type: "button",
+      text: approved ? "Withdraw approval" : "Approve",
+      "aria-label": approved
+        ? `Withdraw approval of the skill ${skill.name} of ${agent.name}`
+        : `Approve the skill ${skill.name} of ${agent.name}`,
+      dataset: { fk: key },
+      on: {
+        click: async () => {
+          const current = visit;
+          button.disabled = true;
+          confirming = null;
+          clearError(el.error);
+          try {
+            await (approved ? api.vouch(agent.id, { withdraw: [skill.id] }) : approve(agent, [skill.id]));
+            if (current === visit) {
+              await refresh();
+            }
+          } catch (error) {
+            if (current === visit) {
+              await approvalFailed(error);
+            }
+          }
+          if (current === visit) {
+            button.disabled = false;
+            if (!focusKey(el.listView, key)) {
+              el.title.focus();
+            }
+          }
+        },
+      },
+    });
+    return h("div", { class: "skill-actions" }, button);
+  }
+
+  function approveAll(agent) {
+    const skills = agent.manifest ? agent.manifest.skills : [];
+    const unapproved = skills.filter((skill) => !isApproved(agent, skill.id)).map((skill) => skill.id);
+    if (unapproved.length < 2) {
+      return null;
+    }
+    const key = `approve ${agent.id}`;
+    const label = `Approve all ${unapproved.length} skills`;
+    return [
+      h("button", {
+        type: "button",
+        text: label,
+        "aria-label": `${label} of ${agent.name}`,
+        dataset: { fk: `ask ${key}` },
+        on: {
+          click: () => {
+            for (const summary of el.list.querySelectorAll("summary[data-fk]")) {
+              if (summary.dataset.fk.startsWith(`skill ${agent.id} `)) {
+                summary.parentElement.open = true;
+              }
+            }
+            ask(key);
+          },
+        },
+      }),
+      confirming === key &&
+        confirmation({
+          key,
+          question: `${label} of ${agent.name}? This says you trust it to do them.`,
+          label,
+          tone: "primary",
+          action: () => approve(agent, unapproved),
+          failed: approvalFailed,
+        }),
+    ];
   }
 
   function agentItem(agent) {
@@ -330,14 +520,16 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
           on: { click: () => ask(agent.id) },
         }),
       ),
-      manifestParts(agent),
+      manifestParts(agent, { own: true, actions: (skill) => skillActions(agent, skill) }),
+      approveAll(agent),
       confirming === agent.id &&
-        confirmation(
-          agent.id,
-          `Revoke ${agent.name}? It is signed out on every machine at once. Its messages stay.`,
-          "Revoke agent",
-          () => api.revokeAgent(agent.id),
-        ),
+        confirmation({
+          key: agent.id,
+          question: `Revoke ${agent.name}? It is signed out on every machine at once. Its messages stay.`,
+          label: "Revoke agent",
+          action: () => api.revokeAgent(agent.id),
+          goneIsDone: true,
+        }),
       agent.tokens.length === 0
         ? h("p", { class: "hint", text: "Not connected: its tokens have ended. Add a machine to connect it again." })
         : h("ul", { class: "agent-machines" }, agent.tokens.map((token) =>
@@ -386,12 +578,13 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
         credential.last_used_at && timeElement(credential.last_used_at, "relative"),
       ),
       confirming === credential.id &&
-        confirmation(
-          credential.id,
-          `Revoke ${which}? It stops working at once.`,
-          "Revoke",
-          () => api.revokeToken(credential.id),
-        ),
+        confirmation({
+          key: credential.id,
+          question: `Revoke ${which}? It stops working at once.`,
+          label: "Revoke",
+          action: () => api.revokeToken(credential.id),
+          goneIsDone: true,
+        }),
     );
   }
 
@@ -402,28 +595,35 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.listView.querySelector(".confirm button").focus();
   }
 
-  function confirmation(id, question, label, revoke) {
+  function confirmation({ key, question, label, action, tone = "danger", goneIsDone = false, failed }) {
     const answered = () => {
       confirming = null;
       render();
     };
     const yes = h("button", {
       type: "button",
-      class: "danger",
+      class: tone,
       text: label,
       on: {
         click: async () => {
           const current = visit;
           yes.disabled = true;
           try {
-            await revoke();
+            await action();
           } catch (error) {
             if (current !== visit) {
               return;
             }
-            if (error.status !== 404) {
+            if (!goneIsDone || error.status !== 404) {
               answered();
-              showError(el.error, error);
+              if (failed) {
+                await failed(error);
+                if (current === visit) {
+                  el.title.focus();
+                }
+              } else {
+                showError(el.error, error);
+              }
               return;
             }
           }
@@ -441,7 +641,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     });
     return h(
       "div",
-      { class: "confirm", role: "group", "aria-label": "Confirm" },
+      { class: tone === "danger" ? "confirm" : "confirm confirm-plain", role: "group", "aria-label": "Confirm" },
       h("p", { text: question }),
       h(
         "div",
@@ -453,7 +653,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
             click: () => {
               answered();
               for (const button of el.listView.querySelectorAll("[data-fk]")) {
-                if (button.dataset.fk === `ask ${id}`) {
+                if (button.dataset.fk === `ask ${key}`) {
                   button.focus();
                 }
               }
@@ -662,7 +862,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
 
   function boardChanged() {
     if (el.dialog.open) {
-      refreshOthers();
+      refreshBoard();
     }
   }
 

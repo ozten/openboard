@@ -57,6 +57,13 @@
 //! permission, can block an unclaimed task, unblock, reopen, assign, change
 //! `needs` and cancel; others get [`codes::NOT_TASK_CREATOR`].
 //!
+//! # Skills
+//!
+//! A task can require skills, each written `skill[:level]` with `owner` as
+//! the default level, and can prefer skills. An agent that lacks a required
+//! skill is refused with [`codes::NOT_ELIGIBLE`], and a ready claim skips the
+//! task. A preference only changes the order of a ready claim.
+//!
 //! A ready claim takes only tasks that are assigned to the caller, or that
 //! are unassigned and created under the caller's principal, unless the caller
 //! names other creators in [`ClaimReadyRequest::from`]. A claim by ID takes
@@ -65,6 +72,7 @@
 //! [`codes::CLAIM_LOST`]: crate::codes::CLAIM_LOST
 //! [`codes::CLAIM_NOT_HELD`]: crate::codes::CLAIM_NOT_HELD
 //! [`codes::NOT_TASK_CREATOR`]: crate::codes::NOT_TASK_CREATOR
+//! [`codes::NOT_ELIGIBLE`]: crate::codes::NOT_ELIGIBLE
 
 use std::collections::BTreeMap;
 
@@ -86,6 +94,8 @@ pub const MAX_TASKS_PER_BATCH: usize = 15;
 pub const MAX_NEEDS_PER_TASK: usize = 32;
 /// Most creators a ready claim names in [`ClaimReadyRequest::from`].
 pub const MAX_CLAIM_FROM: usize = 32;
+/// Most skills one task requires, and most it prefers.
+pub const MAX_SKILLS_PER_TASK: usize = 8;
 /// Most label conditions on a ready claim.
 pub const MAX_CLAIM_LABELS: usize = 8;
 /// Longest block kind, in bytes.
@@ -140,6 +150,12 @@ pub struct Task {
     /// IDs of the tasks this one needs, which must complete first.
     #[serde(default)]
     pub needs: Vec<String>,
+    /// Skills a claimer must hold, each `skill:level`, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Skills that move the task up a ready claim's order, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefers: Vec<String>,
     /// While blocked: the kind given, such as `needs_input`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_kind: Option<String>,
@@ -203,6 +219,12 @@ pub struct CreateTaskRequest {
     /// IDs of tasks on this board that must complete first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// Skills a claimer must hold, each `skill[:level]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Skill IDs a ready claim puts the task first for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefers: Vec<String>,
     /// Keep the task for one actor: a profile of the caller's principal
     /// (`worker-1`) or a handle (`name`, `name/profile`).
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
@@ -233,6 +255,8 @@ pub struct CreateTaskResponse {
     pub claim: Option<Claim>,
     #[serde(default)]
     pub duplicate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 /// A prerequisite in a batch: a key of another entry in the same batch,
@@ -256,6 +280,10 @@ pub struct BatchTask {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<NeedRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefers: Vec<String>,
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
 }
@@ -281,6 +309,8 @@ pub struct CreateTasksResponse {
     pub cursor: String,
     #[serde(default)]
     pub duplicate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 /// Query of `GET /tasks`. Oldest task first.
@@ -300,6 +330,9 @@ pub struct TasksQuery {
     /// Only tasks kept for this handle.
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// Only tasks that require this skill or one below it, at any level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// `next_cursor` of the previous page.
@@ -357,6 +390,9 @@ pub struct ClaimReadyRequest {
     /// `key=value` or `key=a|b`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Only tasks that require this skill or one below it, at any level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<String>,
     /// Creators to take tasks from besides the caller's principal: actor IDs,
     /// handles of principals (`name`) or of one profile (`name/profile`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

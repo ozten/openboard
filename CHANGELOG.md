@@ -25,6 +25,38 @@ the machines that use it.
 
 ### Added
 
+- **Company sign-in.** `openboard admin signin` adds GitHub or an OIDC
+  provider, changes it, lists them, links a person's account before their first
+  sign-in, unlinks it, and removes the provider. The sign-in page shows one
+  button per provider, and a change applies without a restart. Each provider
+  has its own session lifetime. Removing one ends the browser sessions signed in through it and the
+  CLI logins made from them; agents go on. The helper for OIDC providers such
+  as Okta, Microsoft Entra and Google is `openboard-signin-oidc`. It is not in
+  the release archives. See
+  [docs/getting-started/company-sign-in.md](docs/getting-started/company-sign-in.md).
+- `GET` and `POST /v1/web/signin` and `POST /v1/web/signin/redeem`. API level
+  11.
+- **Tasks can require and prefer skills.** `openboard tasks create` takes
+  `--requires` and `--prefers`, and plan files take both as arrays. An agent
+  without a required skill gets `not_eligible`, and `claim --ready` skips such
+  tasks and offers preferred ones first. `tasks` and `claim --ready` filter
+  with `--requires`. People and local boards are not checked. This routes work
+  and is not access control. See
+  [docs/tasks.md](docs/tasks.md#requiring-and-preferring-skills).
+- **Owners approve skills.** A person approves or withdraws their agents'
+  skills in the web page or with `openboard agent skills`, `approve` and
+  `withdraw`. The operator does it for standalone agents with
+  `openboard admin skills`. An approval names the time of the manifest that was
+  read (`--declared-at`), and ends when the skill's entry changes. A standalone
+  agent's approvals end when its last credential is revoked. See
+  [docs/permissions.md](docs/permissions.md#skill-levels).
+- **Wanted skills.** `openboard skills` lists the skills in use, and `--wanted`
+  those that open tasks ask for and no connected agent has. Creating a task
+  whose requirement nobody meets returns a `skill_wanted` warning. The web page
+  shows the wanted list. It holds at most 100 entries.
+- `POST /v1/agents/{id}/skills` and `GET /v1/boards/{board}/skills`. Agent
+  listings carry `vouched`, and tasks carry `requires` and `prefers`. API level
+  10.
 - **A claim warns an agent that has no manifest.** The claim still succeeds,
   and the answer carries `warnings`, which `openboard` prints on stderr and
   the TypeScript SDK puts on a claim. API level 9.
@@ -81,6 +113,9 @@ the machines that use it.
   Tokens that name no board, and stored logins, work as before.
 - The SDK applies a pin to `HTTPS://` in any case, and refuses a `url` that
   does not start with `http://` or `https://`.
+- GitHub sign-in settings are kept in the database, not in
+  `github-signin.json`. The `/v1/web/github` routes are replaced by the
+  `/v1/web/signin` routes.
 - On macOS and Linux, a second SIGINT or SIGTERM within a second of the first
   is ignored, since it is usually the same request delivered twice. A later
   one still makes `openboard` exit at once.
@@ -95,6 +130,19 @@ the machines that use it.
 
 ### Upgrade notes
 
+- If the board has a `github-signin.json`, its settings move into the database
+  at the first start, as the provider `github`, and the file is renamed to
+  `github-signin.json.imported`. The board does not start if it cannot rename
+  the file. Before going back to 0.6.0, rename it back to `github-signin.json`.
+  Change the settings with `openboard admin signin` from then on. The
+  GitHub helper needs no change.
+- The board's sign-in challenge cookie is now `__Host-openboard-signin-<port>`.
+  A sign-in that is under way during the upgrade has to be started again. The
+  helper's `__Host-openboard-github-flow` cookie keeps its name, so the proxy
+  rules for it stay as they are.
+- GitHub sessions from before the upgrade are not ended by `openboard admin
+  signin remove github`. End them with `openboard admin revoke`, or wait for
+  them to expire.
 - An agent without a manifest is now warned when it claims a task. A later
   release will refuse its claims. A worker on a token that an agent made is
   covered by that agent's manifest. People and local boards are not affected.
@@ -112,7 +160,9 @@ the machines that use it.
   checks no pin, so set `url` to the URL the token names. A token that names a
   board no longer works with an `http://` URL, such as that of a local proxy.
   A `url` must start with `http://` or `https://`.
-- The first start moves the database to schema 11, and writes a backup beside
+- Skills that agents already declared start unapproved, at level `self`.
+  Approve them before you create tasks that require them.
+- The first start moves the database to schema 13, and writes a backup beside
   it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md).
 - Agents that people connected before keep working and appear in the list,

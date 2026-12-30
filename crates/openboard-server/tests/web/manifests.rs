@@ -37,20 +37,20 @@ fn contact(address: &str) -> InviteOptions {
 }
 
 impl Net {
-    async fn people_board() -> (Self, String, Browser) {
+    pub(super) async fn people_board() -> (Self, String, Browser) {
         let (board, lead) = Net::agent_board().await;
         let ada = board.sign_in(ADA).await;
         board.allow("build/", ADA, "read,post");
         (board, lead, ada)
     }
 
-    async fn mint_as(&self, browser: &Browser, request: Value) -> TokenMinted {
+    pub(super) async fn mint_as(&self, browser: &Browser, request: Value) -> TokenMinted {
         let response = self.connect(browser, request).await;
         assert_eq!(response.status(), StatusCode::CREATED);
         response.json().await.unwrap()
     }
 
-    async fn declare(&self, token: &str, manifest: &Value) -> Response {
+    pub(super) async fn declare(&self, token: &str, manifest: &Value) -> Response {
         self.http
             .put(self.at(MANIFEST_PATH))
             .bearer_auth(token)
@@ -60,13 +60,13 @@ impl Net {
             .unwrap()
     }
 
-    async fn declared(&self, token: &str, manifest: &Value) -> DeclaredManifest {
+    pub(super) async fn declared(&self, token: &str, manifest: &Value) -> DeclaredManifest {
         let response = self.declare(token, manifest).await;
         assert_eq!(response.status(), StatusCode::OK);
         response.json().await.unwrap()
     }
 
-    async fn listed(&self, token: &str, board: &str) -> Vec<BoardAgent> {
+    pub(super) async fn listed(&self, token: &str, board: &str) -> Vec<BoardAgent> {
         let response = self.get_with(token, &board_agents_path(board)).await;
         assert_eq!(response.status(), StatusCode::OK);
         response.json::<BoardAgents>().await.unwrap().agents
@@ -638,7 +638,13 @@ async fn upgrading_from_schema_10_keeps_agents() {
         .unwrap()
         .execute_batch(
             "DROP TABLE agent_manifests;
+             DROP TABLE agent_skills;
+             DROP TABLE task_skills;
              ALTER TABLE principals DROP COLUMN contact;
+             DROP TABLE signin_providers;
+             DROP TABLE signin_prelinks;
+             ALTER TABLE credentials DROP COLUMN signin_issuer;
+             ALTER TABLE invites DROP COLUMN signin_issuer;
              PRAGMA user_version = 10;",
         )
         .unwrap();
@@ -656,7 +662,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
     assert_eq!(invite.contact, None);
 
     let board = Net::start_in(dir).await;
-    assert_eq!(board.count("PRAGMA user_version"), 11);
+    assert_eq!(board.count("PRAGMA user_version"), 13);
     let ada = board.sign_in(ADA).await;
     let again = board.mint_as(&ada, request("general", "worker")).await;
     assert_eq!(
