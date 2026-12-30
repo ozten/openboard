@@ -724,23 +724,6 @@ pub fn private_channel(
     ])
 }
 
-/// `pattern` and each narrower one inside it that an active grant of either
-/// set names.
-fn regions(before: &[Grant], after: &[Grant], pattern: &Pattern, now: i64) -> Vec<Pattern> {
-    let mut narrower: Vec<Pattern> = before
-        .iter()
-        .chain(after)
-        .filter(|grant| {
-            grant.is_active(now) && grant.pattern != *pattern && pattern.contains(&grant.pattern)
-        })
-        .map(|grant| grant.pattern.clone())
-        .collect();
-    narrower.sort_by_key(Pattern::to_string);
-    narrower.dedup();
-    narrower.insert(0, pattern.clone());
-    narrower
-}
-
 /// `now` and each later moment at which one of `grants` ends. No access that
 /// they decide changes between two of them.
 fn moments<'a>(grants: impl Iterator<Item = &'a Grant>, now: i64) -> Vec<i64> {
@@ -752,57 +735,6 @@ fn moments<'a>(grants: impl Iterator<Item = &'a Grant>, now: i64) -> Vec<i64> {
     moments.sort_unstable();
     moments.dedup();
     moments
-}
-
-/// The moments at which `subject`'s access under either set can change.
-fn moments_for(before: &[Grant], after: &[Grant], subject: &Subject, now: i64) -> Vec<i64> {
-    let applying = before
-        .iter()
-        .chain(after)
-        .filter(|grant| grant.grantee.applies_to(subject));
-    moments(applying, now)
-}
-
-/// The regions at and inside `pattern` where, at `now` or a later moment,
-/// `differs` holds of `subject`'s verbs before and after at that moment.
-fn regions_where(
-    before: &[Grant],
-    after: &[Grant],
-    subject: &Subject,
-    pattern: &Pattern,
-    now: i64,
-    differs: impl Fn(Verbs, Verbs) -> bool,
-) -> Vec<Pattern> {
-    let moments = moments_for(before, after, subject, now);
-    regions(before, after, pattern, now)
-        .into_iter()
-        .filter(|region| {
-            let probe = probe(region);
-            moments.iter().any(|&at| {
-                differs(
-                    evaluate(before, subject, &probe, at).verbs,
-                    evaluate(after, subject, &probe, at).verbs,
-                )
-            })
-        })
-        .collect()
-}
-
-/// The patterns at which going from `before` to `after`, by a change at
-/// `pattern`, gives `subject` `read` where it would have had none, now or once
-/// a grant ends: one per region of the board, each named by its pattern. An
-/// administrator's change that does so for themselves announces itself there
-/// (Z9).
-pub fn opens_reading(
-    before: &[Grant],
-    after: &[Grant],
-    subject: &Subject,
-    pattern: &Pattern,
-    now: i64,
-) -> Vec<Pattern> {
-    regions_where(before, after, subject, pattern, now, |was, is| {
-        !was.contains(Verb::Read) && is.contains(Verb::Read)
-    })
 }
 
 /// Whose access a grant to `grantee` is about: the principal itself, a member
@@ -1002,6 +934,13 @@ impl Judged<'_> {
             .any(|&at| holds(self.verbs(&self.before, at), self.verbs(&self.after, at)))
     }
 
+    /// Whether the change gives `read` where there would be none, now or
+    /// once a grant ends. An administrator's change that does so for
+    /// themselves announces itself (Z9).
+    pub fn opens_reading(&self) -> bool {
+        self.ever(|was, is| !was.contains(Verb::Read) && is.contains(Verb::Read))
+    }
+
     /// Whether the change alters the subject's access, now or later.
     pub fn affected(&self) -> bool {
         self.ever(|was, is| was != is)
@@ -1017,13 +956,16 @@ impl Judged<'_> {
         )
     }
 
-    /// The first later moment at which the access with the change is not the
-    /// access without it, and the two.
+    /// The first later moment at which the access without the change and
+    /// with it are not the two there are now, and those two. While the change
+    /// makes no difference, only a moment at which it makes one counts.
     pub fn later(&self) -> Option<(i64, Effect)> {
+        let pair = |at| (self.verbs(&self.before, at), self.verbs(&self.after, at));
+        let (was_now, is_now) = pair(self.moments[0]);
         self.moments[1..].iter().find_map(|&at| {
-            let was = self.verbs(&self.before, at);
-            let is = self.verbs(&self.after, at);
-            (was != is).then(|| (at, self.effect(was, is, at)))
+            let (was, is) = pair(at);
+            let told = (was, is) != (was_now, is_now) && (was != is || was_now != is_now);
+            told.then(|| (at, self.effect(was, is, at)))
         })
     }
 
@@ -1447,11 +1389,13 @@ mod tests {
         assert!(check_add(&grants, &issuer(&admin), &me, 0).is_ok());
         let opens = |new: Grant| {
             let after = [grants.clone(), vec![new]].concat();
-            opens_reading(&grants, &after, &admin, &pattern("hr/"), 0)
+            Comparison::new(&grants, &after, &pattern("hr/"))
+                .judge(&admin, 0)
+                .opens_reading()
         };
-        assert_eq!(opens(me), [pattern("hr/")]);
+        assert!(opens(me));
         // A grant to someone else opens nothing for the admin.
-        assert!(opens(table("hr/ hr-bot-2 read").remove(0)).is_empty());
+        assert!(!opens(table("hr/ hr-bot-2 read").remove(0)));
     }
 
     #[test]
@@ -1760,12 +1704,9 @@ mod tests {
         let mut after = before.clone();
         after[1].expires_at = Some(50);
         let hr = pattern("hr/");
-        assert_eq!(
-            opens_reading(&before, &after, &boss, &hr, 0),
-            [pattern("hr/")]
-        );
         let loses = |was: Verbs, is: Verbs| was.contains(Verb::Read) && !is.contains(Verb::Read);
         let there = Comparison::new(&before, &after, &hr);
+        assert!(there.judge(&boss, 0).opens_reading());
         assert!(!there.judge(&boss, 0).ever(loses));
         assert!(Comparison::new(&after, &before, &hr)
             .judge(&boss, 0)
@@ -1777,10 +1718,9 @@ mod tests {
         // A closing grant removed under one that ends.
         let before = table("* boss all\n ops/ everyone none\n ops/ boss none 50");
         let after = [before[0].clone(), before[2].clone()];
-        assert_eq!(
-            opens_reading(&before, &after, &boss, &pattern("ops/"), 0),
-            [pattern("ops/")]
-        );
+        assert!(Comparison::new(&before, &after, &pattern("ops/"))
+            .judge(&boss, 0)
+            .opens_reading());
     }
 
     #[test]
@@ -2258,12 +2198,12 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(judged.affected(), differs);
-                let first = (now..35).find(|&at| {
-                    at > now && at_pattern(&before, at) != at_pattern(&after, at)
+                let shown = (effect.before, effect.after);
+                let first = (now + 1..35).find(|&at| {
+                    let (was, is) = (at_pattern(&before, at), at_pattern(&after, at));
+                    (was, is) != shown && (was != is || shown.0 != shown.1)
                 });
-                if effect.before == effect.after {
-                    prop_assert_eq!(judged.later().map(|(at, _)| at), first);
-                }
+                prop_assert_eq!(judged.later().map(|(at, _)| at), first);
             }
 
             #[test]

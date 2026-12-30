@@ -119,7 +119,7 @@ export function effectText(effect, until = null) {
     return `${now} After this change: ${canText(after)}${exception(varies)}.`;
   }
   return until
-    ? `${now} Nothing changes for ${them} there until ${until}.`
+    ? `${now} No difference for ${them} there until ${until}.`
     : `${now} This changes nothing for ${them} there.`;
 }
 
@@ -129,8 +129,11 @@ export function endingEffectText(effect) {
 
 /** A difference that starts on `date`. */
 export function datedEffectText(effect, date) {
-  const text = endingEffectText(effect);
-  return `From ${date}: ${text[0].toLowerCase()}${text.slice(1)}`;
+  const { who, pattern, before, after, varies } = effect;
+  const place = placeText(pattern);
+  const where = `${place[0].toLowerCase()}${place.slice(1)}, ${subjectText(who)}`;
+  const can = `From ${date}: ${where} can: ${canText(after)}${exception(varies)}`;
+  return differs(effect) ? `${can}. Without this change: ${canText(before)}.` : `${can}, with or without this change.`;
 }
 
 export function endingText({ change: altered }) {

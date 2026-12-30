@@ -493,9 +493,9 @@ test("a difference that starts later is shown with its date", async ({ page, pag
 
   await give(page, GRACE, "build", "Read only");
 
-  await expect(form(page)).toContainText(`${GRACE} can now: read. Nothing changes for ${GRACE} there until `);
+  await expect(form(page)).toContainText(`${GRACE} can now: read. No difference for ${GRACE} there until `);
   await expect(form(page)).toContainText(
-    new RegExp(`From .+: in build and everything under it, ${GRACE} goes from nothing to read\\.`),
+    new RegExp(`From .+: in build and everything under it, ${GRACE} can: read\\. Without this change: nothing\\.`),
   );
   await expect(form(page)).not.toContainText("This changes nothing");
   await save(page).scrollIntoViewIfNeeded();

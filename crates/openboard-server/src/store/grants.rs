@@ -586,15 +586,14 @@ impl Draft {
                 effects.push((who.to_owned(), None, at_present));
             }
             let at_end = end.and_then(|end| judged.ending(end)).filter(shown);
-            if at_present.before == at_present.after {
-                // A difference that only starts when the grant ends is what
-                // the ending entry says already.
-                let later = judged
-                    .later()
-                    .filter(|(at, effect)| Some(*at) != end || at_end.as_ref() != Some(effect));
-                if let Some((at, effect)) = later {
-                    effects.push((who.to_owned(), Some(at), effect));
-                }
+            // The ending entry already says what follows the grant's own end
+            // when nothing differs from then on, or the difference is that.
+            let said = |(at, effect): &(i64, rules::Effect)| {
+                Some(*at) == end
+                    && at_end.is_some_and(|ends| effect.before == effect.after || ends == *effect)
+            };
+            if let Some((at, effect)) = judged.later().filter(|later| !said(later)) {
+                effects.push((who.to_owned(), Some(at), effect));
             }
             ending.extend(at_end.map(|effect| (who.to_owned(), effect)));
         };
@@ -660,7 +659,7 @@ impl Draft {
             effects,
             ending,
             others_affected,
-            opens_reading: own.ever(|was, is| !was.contains(Verb::Read) && is.contains(Verb::Read)),
+            opens_reading: own.opens_reading(),
             loses_read: own.ever(|was, is| was.contains(Verb::Read) && !is.contains(Verb::Read)),
             loses_manage: issuer.check(|iss| rules::loses_manage(before, after, iss, pattern, now)),
             leaves_unmanaged: rules::leaves_unmanaged(before, after, pattern, now),
@@ -893,24 +892,32 @@ fn channel_paths(conn: &Connection, board_id: i64) -> rusqlite::Result<Vec<Strin
 }
 
 /// Posts `text`, written as `by` and labelled `board.notice=access_granted`,
-/// in every existing channel where `subject` can read under `after` but not
-/// under `before` (Z9). Returns the notice IDs and the last event position.
+/// in every existing channel where the change `applied` opens reading to
+/// `subject` (Z9). Returns the notice IDs and the last event position.
 fn post_notices(
     tx: &Connection,
     board: &super::BoardRef,
     by: &super::Writer,
     subject: &crate::grants::Subject,
-    before: &[Grant],
-    after: &[Grant],
+    applied: &Applied,
+    now: i64,
     text: &str,
 ) -> super::Result<(Vec<String>, Option<i64>)> {
-    use crate::grants::{opens_reading, Pattern};
-    let now = now_ms();
+    use crate::grants::Comparison;
+    let changed = &applied.grant.grant.pattern;
+    let opens = |at: &Pattern| {
+        Comparison::new(&applied.before, &applied.after, at)
+            .judge(subject, now)
+            .opens_reading()
+    };
     let mut notices = Vec::new();
     let mut seq = None;
+    // What differs in a channel differs at the changed pattern too.
+    if !opens(changed) {
+        return Ok((notices, seq));
+    }
     for channel in channel_paths(tx, board.id)? {
-        let here = Pattern::Channel(channel.clone());
-        if opens_reading(before, after, subject, &here, now).is_empty() {
+        if !changed.matches(&channel) || !opens(&Pattern::Channel(channel.clone())) {
             continue;
         }
         let inserted = super::insert_message(
@@ -953,17 +960,10 @@ impl super::Store {
     ) -> super::Result<GrantOutcome> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let applied = apply(&tx, board.id, by, issuer, request, now_ms())?;
+        let now = now_ms();
+        let applied = apply(&tx, board.id, by, issuer, request, now)?;
         let text = notice_text(&by.actor.handle, request, &applied);
-        let (notices, seq) = post_notices(
-            &tx,
-            board,
-            by,
-            &issuer.subject,
-            &applied.before,
-            &applied.after,
-            &text,
-        )?;
+        let (notices, seq) = post_notices(&tx, board, by, &issuer.subject, &applied, now, &text)?;
         tx.commit()?;
         Ok(GrantOutcome {
             grant: applied.grant,

@@ -1688,3 +1688,45 @@ async fn deleting_someone_elses_message_takes_delete() {
     let deleted: Value = delete(&moderator).await.unwrap().json().await.unwrap();
     assert!(deleted["deleted_at"].is_string(), "{deleted}");
 }
+
+#[tokio::test]
+async fn a_notice_goes_only_to_the_channels_the_change_opens() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("other").await;
+    board.grant("*", "admin", "all");
+    for channel in ["hr/pay", "hr/own", "ops/run"] {
+        board.posted(&admin, channel, "before").await;
+    }
+    board.grant("hr/", "everyone", "none");
+    board.grant("hr/own", "admin", "none");
+
+    for (grantee, opened) in [("other", 0), ("admin", 1)] {
+        let new = json!({ "pattern": "hr/", "grantee": grantee, "verbs": "read" });
+        let told = previewed(&board, &admin, json!({ "add": new })).await;
+        assert_eq!(told.opens_reading, opened > 0);
+        let added = board
+            .post_json(&admin, "/v1/boards/general/grants", new)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notices_of(added).await, opened);
+    }
+}
+
+#[tokio::test]
+async fn a_later_moment_that_differs_from_now_is_listed() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("w").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "agents", "read,post,delete");
+    grant_for(&board, "ops/", "agents", "none", 3600);
+    let own = board.grant("ops/", "w", "read");
+
+    let told = previewed(&board, &admin, json!({ "remove": { "id": own } })).await;
+    assert_eq!(
+        effects(&told),
+        ["w ops/ read > none", "later w ops/ read > read,post,delete"]
+    );
+}
