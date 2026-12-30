@@ -63,7 +63,7 @@ function fingerprintOf(cert) {
  * complete HTTP request with a small JSON body.
  */
 async function serve({ key, cert }) {
-  const seen = { bytes: "", handshakes: 0 };
+  const seen = { bytes: "", handshakes: 0, connections: 0 };
   const server = tls.createServer({ key, cert, minVersion: "TLSv1.3" }, (socket) => {
     seen.handshakes += 1;
     let text = "";
@@ -80,6 +80,7 @@ async function serve({ key, cert }) {
     socket.on("error", () => {});
   });
   server.on("tlsClientError", () => {});
+  server.on("connection", () => (seen.connections += 1));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { seen, url: `https://127.0.0.1:${server.address().port}`, close: () => server.close() };
 }
@@ -210,7 +211,7 @@ describe("certificate checks", { skip }, () => {
         });
       }
       await settle();
-      assert.deepEqual(server.seen, { bytes: "", handshakes: 0 });
+      assert.deepEqual(server.seen, { bytes: "", handshakes: 0, connections: 0 });
       for (const url of [server.url, server.url.replace("https", "HTTPS")]) {
         const pinned = board({ url, token, fingerprint: fingerprintOf(pem.trusted.cert) });
         assert.equal((await pinned.me()).actor.handle, "tls/test");
@@ -218,6 +219,34 @@ describe("certificate checks", { skip }, () => {
     } finally {
       server.close();
     }
+  });
+
+  test("a url that does not start with http:// or https:// never drops the pin", async () => {
+    const server = await serve(pem.trusted);
+    try {
+      const host = new URL(server.url).host;
+      const fingerprint = fingerprintOf(pem.selfsigned.cert);
+      for (const url of [` https://${host}`, `https:/${host}`, `https:${host}`, `https:\\\\${host}`, "https://"]) {
+        await assert.rejects(async () => board({ url, token: TOKEN, fingerprint }).me(), { code: "usage" }, url);
+      }
+      await settle();
+      assert.equal(server.seen.connections, 0);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("the hint names a fingerprint only when the SDK would check it", async () => {
+    const token = boundTo("https://board.example");
+    const fetch = async () => assert.fail("nothing is sent");
+    await assert.rejects(board({ url: "https://other.example", token, fetch }).me(), (error) => {
+      assert.equal(error.code, "usage");
+      assert.doesNotMatch(error.hint, /fingerprint/i);
+      return true;
+    });
+    await assert.rejects(board({ url: "https://other.example", token, fingerprint: undefined }).me(), {
+      hint: /fingerprint/,
+    });
   });
 
   test("a token that names this board in another spelling, or none, is sent", async () => {

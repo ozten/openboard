@@ -47,10 +47,13 @@ Environment:
                      BOARD_URL, and BOARD_FINGERPRINT for a board with a
                      self-signed certificate. A renewable one is renewed as
                      it is used, and the new secret kept in the configuration
-                     directory (see `openboard agent token --renew`).
+                     directory (see `openboard agent token --renew`). One that
+                     names another board than BOARD_URL is refused before
+                     connecting, unless BOARD_FINGERPRINT pins the board.
   BOARD_FINGERPRINT  The certificate fingerprint to pin when BOARD_TOKEN is set.
                      Leave it unset for a board whose certificate comes from a
-                     certificate authority.
+                     certificate authority. With it, BOARD_URL may be another
+                     address of the board the token names.
   SSL_CERT_FILE      A PEM bundle of certificate authorities to use instead of
                      the system's, for boards with no fingerprint
   OPENBOARD_CONFIG_DIR  Where logins are kept (default: $XDG_CONFIG_HOME/openboard,
@@ -58,7 +61,8 @@ Environment:
 
 Which board and which identity a command uses, first match wins:
   1. BOARD_TOKEN is set: the board at BOARD_URL, pinned to BOARD_FINGERPRINT
-     when that is set. The login file is not read.
+     when that is set. The login file is not read. Without BOARD_FINGERPRINT,
+     a token that names another board is refused.
   2. A stored login (see `openboard join`), narrowed by --url/BOARD_URL and
      --login/BOARD_LOGIN when given. Exactly one must match: with one stored
      login and no flags, that login is used. Several matches are an error

@@ -236,7 +236,12 @@ export interface BoardOptions {
   url?: string;
   /** `BOARD_NAME`, else `general`. */
   name?: string;
-  /** `BOARD_TOKEN`, or what `openboard` renewed it to. Sent only once the certificate is checked. */
+  /**
+   * `BOARD_TOKEN`, or what `openboard` renewed it to. Sent only once the
+   * certificate is checked. One that names a board is never sent to an
+   * `http://` URL, and to another board than `url` only when `fingerprint`
+   * pins it; otherwise the first call fails with `usage`.
+   */
   token?: string;
   /**
    * `BOARD_FINGERPRINT`: the `sha256:` certificate pin of a board with a
@@ -251,7 +256,11 @@ export interface BoardOptions {
   fingerprint?: string;
   /** `BOARD_AS`, else `BOARD_PROFILE`. `null` acts as the login itself. */
   profile?: string | null;
-  /** Replaces the transport, certificate checks included. */
+  /**
+   * Replaces the transport, certificate checks included. `fingerprint` is
+   * then not checked, so a token that names a board is sent only when `url`
+   * is that board's.
+   */
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 

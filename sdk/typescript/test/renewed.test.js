@@ -115,6 +115,14 @@ test("a kept file that cannot be used stops the request: the older secret is not
   assert.deepEqual(sent, []);
 });
 
+test("a renewed secret that names another board is not sent", async () => {
+  const bound = `obt_${"5e".repeat(32)}_${Buffer.from("https://elsewhere.example").toString("base64url")}`;
+  const { sent, handle } = stub(["obt_first", bound]);
+  keep("obt_first", JSON.stringify({ version: 1, token: bound, expires_at: "x" }));
+  await assert.rejects(handle.channels(), { code: "usage" });
+  assert.deepEqual(sent, []);
+});
+
 test("a configuration directory that cannot exist holds no secret", async () => {
   writeFileSync(join(dir, "a-file"), "");
   process.env.OPENBOARD_CONFIG_DIR = join(dir, "a-file");

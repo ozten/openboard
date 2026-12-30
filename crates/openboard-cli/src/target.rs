@@ -527,6 +527,11 @@ mod tests {
             ),
             ("https://[2001:db8::1]:7878", "https://[2001:db8::2]:7878"),
             ("https://?", "https://board.example"),
+            (
+                "https://board.example",
+                "https://evil.example\\@board.example",
+            ),
+            ("https://board.example", "https://b\u{43e}ard.example"),
         ] {
             let wanted = with_token_for(named, url, None);
             let failure = resolve(&wanted, never).unwrap_err();

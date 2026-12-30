@@ -79,6 +79,8 @@ the machines that use it.
   to an `http://` URL. `openboard agent token` prints the URL the new token
   names when your login reaches the board, without a pin, at another address.
   Tokens that name no board, and stored logins, work as before.
+- The SDK reads the scheme of `url` the way it connects, so a pin applies to
+  every spelling of https.
 - On macOS and Linux, a second SIGINT or SIGTERM within a second of the first
   is ignored, since it is usually the same request delivered twice. A later
   one still makes `openboard` exit at once.
@@ -106,6 +108,10 @@ the machines that use it.
   certificate authority at an address other than the one its token names, set
   `BOARD_URL` to the named URL, or set `BOARD_FINGERPRINT` to the board's
   certificate to keep the other address.
+- The SDK applies the same to its `token`. With a replacement `fetch` it
+  checks no pin, so set `url` to the URL the token names. A token that names a
+  board no longer works with an `http://` URL, such as that of a local proxy.
+  A `url` must start with `http://` or `https://`.
 - The first start moves the database to schema 11, and writes a backup beside
   it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md).
