@@ -122,7 +122,8 @@ the machines that use it.
 - If the board has a `github-signin.json`, its settings move into the database
   at the first start, as the provider `github`, and the file is renamed to
   `github-signin.json.imported`. The board does not start if it cannot rename
-  the file. Change the settings with `openboard admin signin` from then on. The
+  the file. Before going back to 0.6.0, rename it back to `github-signin.json`.
+  Change the settings with `openboard admin signin` from then on. The
   GitHub helper needs no change.
 - The board's sign-in challenge cookie is now `__Host-openboard-signin-<port>`.
   A sign-in that is under way during the upgrade has to be started again. The

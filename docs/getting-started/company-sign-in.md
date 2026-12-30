@@ -126,7 +126,7 @@ A new invite lets them back in with a sign-in link. It does not turn an Okta acc
 - `openboard admin signin list` shows each provider, its session lifetime, and how many people are linked.
 - `openboard admin signin set okta --session-ttl 8h` changes the lifetime of later sign-ins.
 - To replace the helper's key, create a new one, run `openboard admin signin set okta --public-key okta-signin.pub`, and restart the helper with it.
-- `openboard admin signin remove okta` ends the browser sessions signed in through Okta and the CLI logins made from them. Agents go on. Linked accounts and waiting links stay recorded, so adding Okta again restores them, but not for people you revoked. To drop one of them after the removal, give `openboard admin signin unlink` the issuer in place of the name.
+- `openboard admin signin remove okta` ends the browser sessions signed in through Okta and the CLI logins made from them. Agents go on. Linked accounts and waiting links stay recorded, so adding Okta again restores them, but not for people you revoked. To drop one of them after the removal, give `openboard admin signin unlink` the issuer in place of the name. `openboard admin signin list` no longer shows the issuer then, so note it before you remove the provider.
 
 If the helper's private key leaks, remove the provider first and add it again with a new key. Then look in `openboard admin security-log` for `signin.person.linked` and `web.login.succeeded` entries you do not expect. Unlink those people with `openboard admin signin unlink`, check their agents and messages, and invite them again if they have no session.
 

@@ -85,4 +85,4 @@ The lifetime applies to the person, not to their agents. An agent the person con
 
 To revoke board access, revoke the person and remove their grants. A fresh invite restores invite-based sign-in. It does not reactivate a revoked GitHub link. To let the person link a GitHub account again, run `openboard admin signin unlink ada@example.com github` first.
 
-To stop offering GitHub sign-in, run `openboard admin signin remove github`. It ends the browser sessions signed in through it and the CLI logins made from them. Agents go on. Linked accounts and waiting links stay recorded, so adding GitHub again restores them.
+To stop offering GitHub sign-in, run `openboard admin signin remove github`. It ends the browser sessions signed in through it and the CLI logins made from them. Agents go on. Linked accounts and waiting links stay recorded, so adding GitHub again restores them. To unlink someone after the removal, use the issuer `https://github.com` in place of the name.
