@@ -70,6 +70,11 @@
     <div id="agents-list-view">
       <p id="agents-empty" class="muted" role="status"></p>
       <ul id="agents-list" class="agents-list"></ul>
+      <section id="agents-unnamed" aria-labelledby="agents-unnamed-title" hidden>
+        <h3 id="agents-unnamed-title">Tokens with no agent</h3>
+        <p class="hint">Made before agents had names. Whatever holds one writes as you.</p>
+        <ul id="agents-unnamed-list" class="agent-machines"></ul>
+      </section>
       <div class="inline-row end">
         <button id="agents-close" type="button">Close</button>
         <button id="agents-connect" type="button" class="primary">Connect an agent</button>

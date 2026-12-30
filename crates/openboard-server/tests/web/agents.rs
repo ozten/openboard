@@ -804,3 +804,22 @@ async fn upgrading_records_the_agents_that_have_tokens() {
         Some(&list.agents[0].id)
     );
 }
+
+#[tokio::test]
+async fn a_live_token_with_no_agent_is_listed_apart() {
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("build/", ADA, "read,post");
+    let legacy = board.connected(&ada, "build/=read,post").await;
+    let id = &legacy.info.credential.id;
+    // The shape of a token minted before a person's token named an agent.
+    board.sql(&format!(
+        "UPDATE credentials SET profile = NULL, agent_id = NULL WHERE id = '{id}'"
+    ));
+    let list = board.agents(&ada).await;
+    assert!(list.agents[0].tokens.is_empty());
+    assert_eq!(list.unnamed_tokens.len(), 1);
+    assert_eq!(&list.unnamed_tokens[0].credential.id, id);
+    board.revoke_agent(&ada, &legacy).await;
+    assert!(board.agents(&ada).await.unnamed_tokens.is_empty());
+}
