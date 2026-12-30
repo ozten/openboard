@@ -802,7 +802,7 @@ async fn upgrading_from_schema_11_starts_every_skill_at_self() {
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
              ALTER TABLE invites DROP COLUMN signin_issuer;
-             DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced;
+             DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
              ALTER TABLE grants DROP COLUMN replaces;
              PRAGMA user_version = 11;",
         )

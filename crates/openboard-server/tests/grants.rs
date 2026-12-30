@@ -2132,3 +2132,34 @@ async fn a_change_from_before_the_link_was_recorded_is_a_removal_and_an_addition
         ]
     );
 }
+
+#[tokio::test]
+async fn a_cursor_serves_only_who_may_see_its_entry() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    let lead = board.enrol("lead").await;
+    let worker = board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    board.grant("build/", "lead", "read,grant.manage");
+    board.grant("docs", "worker", "read");
+
+    let elsewhere = history_of(&board, &admin, "?limit=1").await;
+    let cursor = elsewhere.next_cursor.unwrap();
+    let id = elsewhere.entries[0].id.clone();
+    let unknown = cursor.replace(&id, "grt_0000000000000000");
+    let path = "/v1/boards/general/grants/history";
+    for token in [&lead, &worker] {
+        let mut answers = Vec::new();
+        for cursor in [&cursor, &unknown] {
+            let response = board.get(token, &format!("{path}?cursor={cursor}")).send();
+            let response = response.await.unwrap();
+            let error = error_of(response, StatusCode::BAD_REQUEST, codes::INVALID_CURSOR).await;
+            assert_eq!(
+                error.error.next.as_deref(),
+                Some("read the history again without a cursor")
+            );
+            answers.push(error.error.message);
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
+}

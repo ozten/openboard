@@ -196,11 +196,12 @@ pub(super) async fn grant_history(
     let limit = page_size(query.limit, DEFAULT_HISTORY_PAGE, MAX_HISTORY_PAGE)?;
     let issuer = issuer(&caller, &board.name)?;
     let prefix = format!("gh_{}_", board.tag);
+    let unknown = || AppError::invalid_cursor().next("read the history again without a cursor");
     let after = query
         .cursor
         .map(|cursor| {
             let id = cursor.strip_prefix(&prefix).map(str::to_owned);
-            id.ok_or_else(AppError::invalid_cursor)
+            id.ok_or_else(unknown)
         })
         .transpose()?;
     let listed = board.clone();
@@ -211,7 +212,7 @@ pub(super) async fn grant_history(
                 .grant_history(&listed, &issuer, after.as_deref(), limit)
         })
         .await?
-        .ok_or_else(AppError::invalid_cursor)?;
+        .ok_or_else(unknown)?;
     if history.entries.is_empty() && !history.manages_now {
         state.require(&caller, Action::Read, &board.name, None)?;
     }

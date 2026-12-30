@@ -595,14 +595,18 @@ is an addition, a change or a removal, with the grant as it was and, for a
 change, the verbs and end it had before. It takes `limit` (50 by default, at
 most 200) and `cursor`. The caller sees an entry where it may manage grants
 now at the entry's pattern, by the grants in force now, as
-`GET /v1/boards/{board}/grants` chooses grants. Changes made before the board
-moved to schema 14 show as a removal and an addition.
+`GET /v1/boards/{board}/grants` chooses grants. A cursor naming an entry the
+caller may not see is refused like one the board never gave. A grant that
+simply expires has no entry. Changes made before the board moved to schema 14
+show as a removal and an addition.
 
 ### Private channels in the web page
 
 On a network board the thread form has a **Private** option for a channel that
 does not exist yet. The page creates the private channel first and posts the
-thread only once it knows the channel is private.
+thread only once it knows the channel is private. If it has to check again, and
+others have been given access there meanwhile, it names them and posts only
+after **Post anyway**, which covers the access it showed.
 
 ## Visibility (Z10, O4, Z15)
 

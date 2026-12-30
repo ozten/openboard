@@ -538,6 +538,14 @@ pub struct Issuer<'a> {
     pub derived: bool,
 }
 
+/// Whether `subject` can hold authority from `grant` at `now`.
+pub fn can_authorize(grant: &Grant, subject: &Subject, now: i64) -> bool {
+    grant.is_active(now)
+        && grant.grantee != Grantee::Everyone
+        && grant.grantee.applies_to(subject)
+        && grant.verbs.contains(Verb::GrantManage)
+}
+
 /// The grant held by `issuer` that gives authority at `pattern` over
 /// `verbs`, preferring one that never expires, then the latest expiry.
 ///
@@ -567,11 +575,7 @@ pub fn authority<'a>(
         });
     }
     let held = grants.iter().filter(|grant| {
-        grant.is_active(now)
-            && grant.grantee != Grantee::Everyone
-            && grant.grantee.applies_to(issuer.subject)
-            && grant.pattern.contains(pattern)
-            && grant.verbs.contains(Verb::GrantManage)
+        can_authorize(grant, issuer.subject, now) && grant.pattern.contains(pattern)
     });
     let mut best: Option<&Grant> = None;
     let mut widest = Verbs::NONE;

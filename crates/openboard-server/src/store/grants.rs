@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::authz::Action;
-use crate::grants::{Grant, Grantee, Group, Pattern, Verb, Verbs};
+use crate::grants::{Grant, Grantee, Group, Pattern, Verbs};
 use crate::identity;
 use crate::names::{self, board_key};
 use crate::time::now_ms;
@@ -56,6 +56,7 @@ ALTER TABLE grants ADD COLUMN replaces TEXT;
 CREATE INDEX grants_by_creation ON grants(board_id, created_ms);
 CREATE INDEX grants_by_removal ON grants(board_id, removed_ms) WHERE removed_ms IS NOT NULL;
 CREATE INDEX grants_by_replaced ON grants(replaces) WHERE replaces IS NOT NULL;
+CREATE INDEX grants_by_pattern ON grants(board_id, pattern);
 ";
 
 /// The `meta` key of the instance's access mode.
@@ -1133,19 +1134,17 @@ impl super::Store {
     ) -> super::Result<Option<History>> {
         let conn = self.conn();
         let now = now_ms();
-        // Only a grant with `grant.manage` can give authority, so the others
-        // need not be looked through for every pattern.
-        let held: Vec<Grant> = board_grants(&conn, board.id)?
-            .into_iter()
-            .map(|stored| stored.grant)
-            .filter(|grant| grant.verbs.contains(Verb::GrantManage))
-            .collect();
-        let manages_now = held
-            .iter()
-            .any(|grant| manages(&held, issuer, &grant.pattern, now));
-        history::read(&conn, board.id, after, limit, manages_now, |pattern| {
-            manages(&held, issuer, pattern, now)
-        })
+        let held: Vec<Grant> = if issuer.derived {
+            Vec::new()
+        } else {
+            board_grants(&conn, board.id)?
+                .into_iter()
+                .map(|stored| stored.grant)
+                .filter(|grant| crate::grants::can_authorize(grant, &issuer.subject, now))
+                .collect()
+        };
+        let visible = |pattern: &Pattern| manages(&held, issuer, pattern, now);
+        history::read(&conn, board.id, after, limit, !held.is_empty(), visible)
     }
 
     /// The principal with this handle, as a subject of grants, with its

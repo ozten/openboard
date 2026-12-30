@@ -41,55 +41,123 @@ pub(crate) struct History {
 
 const REMOVED: &str = "_removed";
 
+/// The board's patterns the caller may see, by their stored text.
+struct Visible {
+    patterns: HashMap<String, Pattern>,
+    /// Every pattern in the history is one of them.
+    all: bool,
+}
+
+fn visible_patterns(
+    conn: &Connection,
+    board_id: i64,
+    visible: impl Fn(&Pattern) -> bool,
+) -> rusqlite::Result<Visible> {
+    let stored: Vec<String> = conn
+        .prepare("SELECT DISTINCT pattern FROM grants WHERE board_id = ?1")?
+        .query_map([board_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let count = stored.len();
+    let patterns: HashMap<String, Pattern> = stored
+        .into_iter()
+        .filter_map(|text| {
+            let pattern = Pattern::parse(&text, names::validate_channel).ok()?;
+            visible(&pattern).then_some((text, pattern))
+        })
+        .collect();
+    Ok(Visible {
+        all: patterns.len() == count,
+        patterns,
+    })
+}
+
 /// Where the entry `id` sorts: its moment, its row and whether it removes.
+/// `None` also for an entry at a pattern the caller may not see.
 fn position(
     conn: &Connection,
     board_id: i64,
     id: &str,
+    visible: &Visible,
 ) -> rusqlite::Result<Option<(i64, i64, bool)>> {
     let (grant, removed) = match id.strip_suffix(REMOVED) {
         Some(grant) => (grant, true),
         None => (id, false),
     };
     let column = if removed { "removed_ms" } else { "created_ms" };
-    let found: Option<(Option<i64>, i64)> = conn
+    let found: Option<(Option<i64>, i64, String)> = conn
         .query_row(
-            &format!("SELECT {column}, rowid FROM grants WHERE id = ?1 AND board_id = ?2"),
+            &format!("SELECT {column}, rowid, pattern FROM grants WHERE id = ?1 AND board_id = ?2"),
             params![grant, board_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(found.and_then(|(at, row)| Some((at?, row, removed))))
+    Ok(found.and_then(|(at, row, pattern)| {
+        visible.patterns.contains_key(&pattern).then_some(())?;
+        Some((at?, row, removed))
+    }))
 }
 
 /// Entries are ordered by moment, then by the order the grants were written
 /// in, a removal after the addition of the same grant. A change is the one
 /// entry of the new grant: the removal it made is not listed.
+///
+/// A caller who sees every pattern is served in the order of the time
+/// indexes; for any other, only the rows at its patterns are read.
 pub(super) fn read(
     conn: &Connection,
     board_id: i64,
     after: Option<&str>,
     limit: u32,
-    manages_now: bool,
+    may_manage: bool,
     visible: impl Fn(&Pattern) -> bool,
 ) -> crate::store::Result<Option<History>> {
+    let visible = if may_manage {
+        visible_patterns(conn, board_id, visible)?
+    } else {
+        Visible {
+            patterns: HashMap::new(),
+            all: false,
+        }
+    };
     let (at, row, removed) = match after {
         None => (i64::MAX, i64::MAX, true),
-        Some(id) => match position(conn, board_id, id)? {
+        Some(id) => match position(conn, board_id, id, &visible)? {
             Some(position) => position,
             None => return Ok(None),
         },
     };
-    let mut scan = conn.prepare(
-        "SELECT id, pattern, created_ms AS at, rowid AS row, 0 AS removal FROM grants
-          WHERE board_id = ?1 AND created_ms <= ?2 AND (created_ms, rowid, 0) < (?2, ?3, ?4)
+    let mut history = History {
+        entries: Vec::new(),
+        more: false,
+        manages_now: !visible.patterns.is_empty(),
+    };
+    if visible.patterns.is_empty() {
+        return Ok(Some(history));
+    }
+    let (by_creation, by_removal, among) = if visible.all {
+        ("grants_by_creation", "grants_by_removal", "?5 IS NULL")
+    } else {
+        (
+            "grants_by_pattern",
+            "grants_by_pattern",
+            "pattern IN (SELECT value FROM json_each(?5))",
+        )
+    };
+    let wanted = (!visible.all)
+        .then(|| serde_json::json!(visible.patterns.keys().collect::<Vec<_>>()).to_string());
+    let mut scan = conn.prepare(&format!(
+        "SELECT id, pattern, created_ms AS at, rowid AS row, 0 AS removal
+           FROM grants INDEXED BY {by_creation}
+          WHERE board_id = ?1 AND {among}
+            AND created_ms <= ?2 AND (created_ms, rowid, 0) < (?2, ?3, ?4)
          UNION ALL
-         SELECT id, pattern, removed_ms, rowid, 1 FROM grants g
-          WHERE board_id = ?1 AND removed_ms IS NOT NULL AND removed_ms <= ?2
-            AND (removed_ms, rowid, 1) < (?2, ?3, ?4)
+         SELECT id, pattern, removed_ms, rowid, 1
+           FROM grants AS g INDEXED BY {by_removal}
+          WHERE board_id = ?1 AND {among} AND removed_ms IS NOT NULL
+            AND removed_ms <= ?2 AND (removed_ms, rowid, 1) < (?2, ?3, ?4)
             AND NOT EXISTS (SELECT 1 FROM grants n WHERE n.replaces = g.id)
-         ORDER BY at DESC, row DESC, removal DESC",
-    )?;
+         ORDER BY at DESC, row DESC, removal DESC"
+    ))?;
     let mut details = conn.prepare(
         "SELECT g.pattern, g.grantee, g.verbs, g.expires_ms, g.created_by, g.removed_by,
                 p.handle, o.verbs, o.expires_ms
@@ -99,18 +167,10 @@ pub(super) fn read(
            LEFT JOIN grants o ON o.id = g.replaces
           WHERE g.rowid = ?1",
     )?;
-    let mut seen: HashMap<String, Option<Pattern>> = HashMap::new();
-    let mut entries = Vec::new();
-    let mut more = false;
-    let mut rows = scan.query(params![board_id, at, row, removed])?;
+    let mut rows = scan.query(params![board_id, at, row, removed, wanted])?;
     while let Some(found) = rows.next()? {
         let text: String = found.get(1)?;
-        let pattern = seen.entry(text).or_insert_with_key(|text| {
-            Pattern::parse(text, names::validate_channel)
-                .ok()
-                .filter(|pattern| visible(pattern))
-        });
-        let Some(pattern) = pattern.clone() else {
+        let Some(pattern) = visible.patterns.get(&text).cloned() else {
             continue;
         };
         let (id, at, row, removed): (String, i64, i64, bool) =
@@ -119,17 +179,13 @@ pub(super) fn read(
         let Some(entry) = entry else {
             continue;
         };
-        if entries.len() == limit as usize {
-            more = true;
+        if history.entries.len() == limit as usize {
+            history.more = true;
             break;
         }
-        entries.push(entry);
+        history.entries.push(entry);
     }
-    Ok(Some(History {
-        entries,
-        more,
-        manages_now,
-    }))
+    Ok(Some(history))
 }
 
 /// `None` for a row that does not parse, as the grant listing skips it.
