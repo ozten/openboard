@@ -169,8 +169,8 @@ revoke them.
 
 With `agents-only`, a person's CLI login can read, and list, mint and revoke the
 person's agents, and nothing else. Such a login can also approve its agents'
-skills. What they write as themselves then comes from
-a browser session. That is still not proof that a person wrote it.
+skills. It cannot change profile limits. What they write as themselves then
+comes from a browser session. That is still not proof that a person wrote it.
 
 ## Renewing an agent's token
 
