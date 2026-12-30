@@ -29,8 +29,11 @@ use url::Url;
 use crate::authz::Principal;
 use crate::chain::hex;
 use crate::names::handle_key;
+use crate::store::manifests::Of;
+use crate::store::skills;
 use crate::store::StoreError;
 use crate::time::{now_rfc3339, rfc3339_from_ms};
+use openboard_api::agents::SkillRecord;
 
 /// Random bytes in a token and in an enrolment code.
 const SECRET_BYTES: usize = 32;
@@ -99,6 +102,8 @@ pub mod log_kinds {
     pub const SIGNIN_LINKED: &str = "signin.person.linked";
     /// An operator removed a person's link, or waiting link, at a provider.
     pub const SIGNIN_UNLINKED: &str = "signin.person.unlinked";
+    pub const SKILLS_APPROVED: &str = "skills.approved";
+    pub const SKILLS_WITHDRAWN: &str = "skills.withdrawn";
     pub const AUTH_FAILED: &str = "auth.failed";
     /// A client address or a credential ran into a rate limit. Written once
     /// per address or credential per window.
@@ -960,26 +965,33 @@ pub(crate) struct AgentRow {
     pub created_ms: i64,
     pub manifest: Option<String>,
     pub declared_ms: Option<i64>,
+    pub vouched: Vec<SkillRecord>,
 }
 
 pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<AgentRow>> {
-    conn.prepare(
-        "SELECT a.id, a.name, a.created_ms, m.manifest, m.declared_ms
+    let mut agents = conn
+        .prepare(
+            "SELECT a.id, a.name, a.created_ms, m.manifest, m.declared_ms
            FROM agents a
            LEFT JOIN agent_manifests m ON m.id =
                 (SELECT max(id) FROM agent_manifests WHERE agent_id = a.id)
           WHERE a.owner_id = ?1 AND a.revoked_ms IS NULL ORDER BY lower(a.name), a.name",
-    )?
-    .query_map([owner_id], |row| {
-        Ok(AgentRow {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            created_ms: row.get(2)?,
-            manifest: row.get(3)?,
-            declared_ms: row.get(4)?,
-        })
-    })?
-    .collect()
+        )?
+        .query_map([owner_id], |row| {
+            Ok(AgentRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_ms: row.get(2)?,
+                manifest: row.get(3)?,
+                declared_ms: row.get(4)?,
+                vouched: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<AgentRow>>>()?;
+    for agent in &mut agents {
+        agent.vouched = skills::records(conn, &Of::Agent(&agent.id), agent.manifest.as_deref())?;
+    }
+    Ok(agents)
 }
 
 fn ensure_agent(
@@ -1033,6 +1045,7 @@ pub(crate) fn revoke_agent(
         "DELETE FROM agent_manifests WHERE agent_id = ?1",
         [agent_id],
     )?;
+    conn.execute("DELETE FROM agent_skills WHERE agent_id = ?1", [agent_id])?;
     let tokens: Vec<String> = conn
         .prepare(
             "UPDATE credentials SET revoked_ms = ?1
@@ -1541,6 +1554,17 @@ pub(crate) fn revoke_principal(
         conn.execute(
             "UPDATE agents SET revoked_ms = ?1 WHERE owner_id = ?2 AND revoked_ms IS NULL",
             params![now_ms, principal_id],
+        )?;
+    }
+    if conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'agent_skills')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute(
+            "UPDATE agent_skills SET level = 'self', vouched_by = ?1, vouched_ms = ?2
+              WHERE principal_id = ?3 AND level = 'owner'",
+            params![handle, now_ms, principal_id],
         )?;
     }
     for id in &credentials {

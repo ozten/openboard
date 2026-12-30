@@ -369,6 +369,8 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
          ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
          ALTER TABLE credentials DROP COLUMN previous_hash;
          DROP TABLE agent_manifests;
+         DROP TABLE agent_skills;
+         DROP TABLE task_skills;
          ALTER TABLE principals DROP COLUMN contact;
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
@@ -435,6 +437,8 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
          ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
          ALTER TABLE credentials DROP COLUMN previous_hash;
          DROP TABLE agent_manifests;
+         DROP TABLE agent_skills;
+         DROP TABLE task_skills;
          ALTER TABLE principals DROP COLUMN contact;
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
@@ -1231,7 +1235,7 @@ async fn providers_are_added_only_to_a_board_given_its_public_url() {
 }
 
 #[tokio::test]
-async fn upgrading_from_schema_11_adds_providers() {
+async fn upgrading_from_schema_12_adds_providers() {
     let dir = TempDir::new().unwrap();
     drop(openboard_server::bind(config(dir.path())).await.unwrap());
     let conn = rusqlite::Connection::open(dir.path().join(openboard_server::DB_FILE_NAME)).unwrap();
@@ -1239,7 +1243,7 @@ async fn upgrading_from_schema_11_adds_providers() {
         "DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
-         PRAGMA user_version = 11;",
+         PRAGMA user_version = 12;",
     )
     .unwrap();
     drop(conn);

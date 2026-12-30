@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { BoardError, board, createTasksInChunks, seconds } from "../src/index.js";
+import { BoardError, Tasks, board, createTasksInChunks, seconds } from "../src/index.js";
 import { parseFingerprint } from "../src/transport.js";
 
 const BIN =
@@ -88,6 +88,7 @@ test("a lead plans, workers claim and settle, the lead waits on task state", asy
   assert.ok(claim);
   assert.equal(claim.task.id, fix.id);
   assert.equal(claim.trust.creator.handle, "local/lead");
+  assert.deepEqual(claim.warnings, []);
   await claim.renew("1m");
   // Another profile cannot use the claim.
   await assert.rejects(as("worker-2").tasks.held(fix.id, claim).complete(), { code: "claim_not_held" });
@@ -122,6 +123,13 @@ test("creators block, unblock, assign and cancel; workers block their claim", as
   assert.equal(held.task.id, mine.id);
   assert.equal((await held.fail("could not")).task.state, "failed");
   assert.equal((await lead.tasks.reopen(mine.id)).task.state, "ready");
+});
+
+test("a claim carries the board's warnings", async () => {
+  const warnings = [{ code: "no_manifest", message: "no manifest", next: "declare one" }];
+  const task = { id: "msg_1" };
+  const tasks = new Tasks({ request: async () => ({ task, epoch: 1, token: "t", warnings }) });
+  assert.deepEqual((await tasks.claim("msg_1")).warnings, warnings);
 });
 
 test("a long plan is written in ordered batches, once per id", async () => {
@@ -175,6 +183,27 @@ test("a local board lists no agents and takes no manifest", async () => {
   assert.deepEqual(await as("scout").agents(), { agents: [] });
   const manifest = { name: "scout", version: "1", description: "Looks around.", skills: [] };
   await assert.rejects(() => as("scout").declare(manifest), { code: "invalid_request" });
+});
+
+test("tasks carry skills, and a local board checks nobody", async () => {
+  const lead = as("lead");
+  const made = await lead.tasks.create("skilled", { text: "fix", requires: ["coding"], prefers: ["coding/rust"] });
+  assert.deepEqual(made.task.task.requires, ["coding:owner"]);
+  assert.deepEqual(made.task.task.prefers, ["coding/rust"]);
+  assert.deepEqual(made.warnings, []);
+  const [batched] = await lead.tasks.createMany("skilled", [{ text: "doc", requires: ["docs:self"] }]);
+  assert.deepEqual(batched.task.requires, ["docs:self"]);
+  const listed = await lead.tasks.list({ channel: "skilled", requires: "coding" });
+  assert.deepEqual(listed.tasks.map((t) => t.root.id), [made.task.id]);
+  const claim = await as("worker-1").tasks.claim({ channel: "skilled", requires: "docs" });
+  assert.equal(claim.task.id, batched.id);
+  assert.deepEqual(await lead.skills(), { skills: [], wanted: [] });
+
+  const older = board({
+    url,
+    fetch: async () => new Response('{"tasks":[],"cursor":"ev_1_1"}', { status: 200 }),
+  });
+  await assert.rejects(older.tasks.list({ requires: "coding" }), { code: "invalid_request" });
 });
 
 test("helpers", () => {

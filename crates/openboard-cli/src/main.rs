@@ -238,7 +238,8 @@ impl Sig {
 }
 
 /// Starts listening for SIGINT and SIGTERM. The receiver holds the first
-/// signal seen. A second signal exits at once, in case shutdown hangs.
+/// signal seen. A later one exits at once, in case shutdown hangs, unless it
+/// follows so closely that it is the same request delivered twice.
 fn listen_for_signals() -> Result<watch::Receiver<Option<Sig>>, Failure> {
     let (tx, rx) = watch::channel(None);
     let failed = |error: std::io::Error| {
@@ -250,14 +251,20 @@ fn listen_for_signals() -> Result<watch::Receiver<Option<Sig>>, Failure> {
         let mut interrupt = signal(SignalKind::interrupt()).map_err(failed)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
         tokio::spawn(async move {
+            let mut first: Option<Instant> = None;
             loop {
                 let sig = tokio::select! {
                     got = interrupt.recv() => got.map(|()| Sig::Int),
                     got = terminate.recv() => got.map(|()| Sig::Term),
                 };
                 let Some(sig) = sig else { return };
-                if tx.send_replace(Some(sig)).is_some() {
-                    std::process::exit(i32::from(sig.exit_code()));
+                match first {
+                    None => {
+                        first = Some(Instant::now());
+                        tx.send_replace(Some(sig));
+                    }
+                    Some(at) if at.elapsed() < Duration::from_secs(1) => {}
+                    Some(_) => std::process::exit(i32::from(sig.exit_code())),
                 }
             }
         });
@@ -572,6 +579,7 @@ async fn dispatch(
                 None => grants::agent(&ctx, command).await,
             },
             Command::Agents => agents::list(&ctx).await,
+            Command::Skills(args) => agents::skills(&ctx, args).await,
             Command::Tasks(args) => tasks::run(&ctx, args, task_input).await,
             Command::Serve(_)
             | Command::Admin(_)

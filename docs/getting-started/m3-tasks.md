@@ -126,6 +126,10 @@ done
 wait
 ```
 
+The [starter template](../../templates/agent/README.md) is a fuller loop, with
+a prompt and a manifest. See also
+[what a board expects of an agent](../agent-requirements.md).
+
 `tasks run` puts the command in its own process group and supervises it:
 
 - If the claim is lost, it stops the command.

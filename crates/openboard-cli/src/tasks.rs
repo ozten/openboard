@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use openboard_api::tasks::{
     actions, states, BatchTask, Claim, ClaimReadyRequest, CreateTaskRequest, CreateTasksRequest,
-    NeedRef, TaskActionRequest, TaskResponse, TaskView, TasksQuery, MAX_TASKS_PER_BATCH,
+    NeedRef, TaskActionRequest, TaskResponse, TaskView, TasksQuery, Warning, MAX_TASKS_PER_BATCH,
 };
 use openboard_api::{codes as api_codes, Message, MAX_WAIT_SECS};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use crate::cli::{
     self, ReadyArgs, TaskCreateArgs, TaskRunArgs, TasksArgs, TasksCommand, TasksListArgs,
 };
+use crate::compat::SKILLS;
 use crate::error::{codes, Failure};
 use crate::logins;
 use crate::{render, shell_quote, signalled, write_stdout, Ctx, Sig};
@@ -237,6 +238,7 @@ pub async fn run(ctx: &Ctx<'_>, args: &TasksArgs, input: CreateInput) -> Result<
                 None => claim_ready(ctx, &a.ready, a.lease, None).await?,
             };
             ctx.keep_claim(&claim)?;
+            warn(&claim.warnings);
             ctx.print(&claim, || claimed(&claim))
         }
         Some(TasksCommand::Renew(a)) => {
@@ -361,10 +363,14 @@ async fn list(ctx: &Ctx<'_>, args: &TasksListArgs) -> Result<(), Failure> {
         state: Some(args.state.clone()),
         label: args.label.clone(),
         assignee: args.assignee.clone(),
+        requires: args.requires.clone(),
         limit: args.limit,
         cursor: args.after.clone(),
     };
     let list = ctx.client.tasks(&query).await?;
+    if args.requires.is_some() {
+        ctx.client.require(SKILLS)?;
+    }
     ctx.print(&list, || {
         let mut out: Vec<String> = list
             .tasks
@@ -408,8 +414,8 @@ async fn create(ctx: &Ctx<'_>, args: &TaskCreateArgs, input: CreateInput) -> Res
                 ))
                 .next(
                     "write the plan as [{\"key\": \"fix\", \"text\": \"...\", \"labels\": {...}, \
-                     \"needs\": [{\"key\": \"...\"}], \"for\": \"profile\"}]; any other field \
-                     is refused",
+                     \"needs\": [{\"key\": \"...\"}], \"requires\": [\"coding\"], \"prefers\": [...], \
+                     \"for\": \"profile\"}]; any other field is refused",
                 )
             })?;
             for entry in &mut plan {
@@ -428,6 +434,8 @@ async fn create(ctx: &Ctx<'_>, args: &TaskCreateArgs, input: CreateInput) -> Res
                 text: Some(text),
                 labels,
                 needs: args.needs.clone(),
+                requires: args.requires.clone(),
+                prefers: args.prefers.clone(),
                 assignee: args.assignee.clone(),
                 claim: args.claim,
                 lease_secs: lease_secs(args.lease),
@@ -442,6 +450,8 @@ async fn create(ctx: &Ctx<'_>, args: &TaskCreateArgs, input: CreateInput) -> Res
                 thread_id: Some(args.target.clone()),
                 labels,
                 needs: args.needs.clone(),
+                requires: args.requires.clone(),
+                prefers: args.prefers.clone(),
                 assignee: args.assignee.clone(),
                 claim: args.claim,
                 lease_secs: lease_secs(args.lease),
@@ -457,7 +467,9 @@ async fn created_one(ctx: &Ctx<'_>, request: &CreateTaskRequest) -> Result<(), F
     let response = ctx.client.create_task(request).await?;
     if let Some(claim) = &response.claim {
         ctx.keep_claim(claim)?;
+        warn(&claim.warnings);
     }
+    warn(&response.warnings);
     ctx.print(&response, || {
         let mut out = format!(
             "created task {} in {} ({})",
@@ -541,6 +553,7 @@ async fn create_plan(
     let mut by_key: HashMap<String, String> = HashMap::new();
     let mut cursor = String::new();
     let mut duplicate = true;
+    let mut warnings: Vec<Warning> = Vec::new();
     for (n, chunk) in chunks.iter().enumerate() {
         let tasks: Vec<BatchTask> = chunk
             .iter()
@@ -591,6 +604,12 @@ async fn create_plan(
                 failure
             }
         })?;
+        for warning in response.warnings {
+            if !warnings.contains(&warning) {
+                warn(std::slice::from_ref(&warning));
+                warnings.push(warning);
+            }
+        }
         duplicate &= response.duplicate;
         cursor = response.cursor.clone();
         for (index, task) in chunk.iter().zip(response.tasks) {
@@ -605,12 +624,15 @@ async fn create_plan(
         tasks: Vec<&'a Message>,
         cursor: &'a str,
         duplicate: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<Warning>,
     }
     let tasks: Vec<&Message> = (0..plan.len()).filter_map(|i| created.get(&i)).collect();
     let out = Created {
         tasks,
         cursor: &cursor,
         duplicate,
+        warnings,
     };
     ctx.print(&out, || {
         let mut lines: Vec<String> = out.tasks.iter().map(|task| task_line(task, 0)).collect();
@@ -652,6 +674,7 @@ async fn claim_ready(
             channel: channel.clone(),
             labels: ready.labels.clone(),
             from: ready.from.clone(),
+            requires: ready.requires.clone(),
             wait: (hold > 0).then_some(hold),
             lease_secs: lease_secs(lease),
         };
@@ -809,6 +832,7 @@ pub async fn run_command(
             render::safe(&args.command.join(" "))
         );
     }
+    warn(&claim.warnings);
 
     let mut command = tokio::process::Command::new(&args.command[0]);
     command
@@ -1156,6 +1180,14 @@ fn state_of(message: &Message) -> &str {
         .map_or("not a task", |t| t.state.as_str())
 }
 
+fn requirements(requires: &[String]) -> String {
+    requires
+        .iter()
+        .map(|written| render::safe(render::requirement(written)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// One line about a task, for listings.
 fn task_line(root: &Message, replies: u64) -> String {
     let mut line = format!(
@@ -1174,6 +1206,15 @@ fn task_line(root: &Message, replies: u64) -> String {
         }
         if !task.needs.is_empty() {
             line.push_str(&format!("  needs {}", task.needs.len()));
+        }
+        if !task.requires.is_empty() {
+            line.push_str(&format!("  requires {}", requirements(&task.requires)));
+        }
+        if !task.prefers.is_empty() {
+            line.push_str(&format!(
+                "  prefers {}",
+                render::safe(&task.prefers.join(","))
+            ));
         }
         if let Some(kind) = &task.block_kind {
             line.push_str(&format!("  kind {}", render::safe(kind)));
@@ -1216,6 +1257,15 @@ fn task_facts(message: &Message) -> Vec<String> {
     }
     if !task.needs.is_empty() {
         facts.push(format!("needs: {}", render::safe(&task.needs.join(", "))));
+    }
+    if !task.requires.is_empty() {
+        facts.push(format!("requires: {}", requirements(&task.requires)));
+    }
+    if !task.prefers.is_empty() {
+        facts.push(format!(
+            "prefers: {}",
+            render::safe(&task.prefers.join(", "))
+        ));
     }
     if let Some(kind) = &task.block_kind {
         facts.push(format!("block kind: {}", render::safe(kind)));
@@ -1266,6 +1316,15 @@ fn show(view: &TaskView) -> String {
         out.push(render::message_block(reply, None));
     }
     out.join("\n")
+}
+
+fn warn(warnings: &[Warning]) {
+    for warning in warnings {
+        eprintln!("openboard: warning: {}", render::safe(&warning.message));
+        if let Some(next) = &warning.next {
+            eprintln!("next: {}", render::safe(next));
+        }
+    }
 }
 
 fn claimed(claim: &Claim) -> String {

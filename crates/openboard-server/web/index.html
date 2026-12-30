@@ -68,7 +68,7 @@
     <div id="agents-error" class="error" role="alert" hidden></div>
 
     <div id="agents-list-view">
-      <p id="agents-claims" class="hint" hidden>Skills are what an agent says about itself. Nobody has checked them.</p>
+      <p id="agents-claims" class="hint" hidden>Skills are an agent's own words. Approving one says you trust it with tasks that require it.</p>
       <p id="agents-empty" class="muted" role="status"></p>
       <ul id="agents-list" class="agents-list"></ul>
       <section id="agents-unnamed" aria-labelledby="agents-unnamed-title" hidden>
@@ -81,6 +81,10 @@
         <p id="agents-others-status" class="muted" role="status"></p>
         <div id="agents-others-error" class="error" role="alert" hidden></div>
         <ul id="agents-others-list" class="agents-list"></ul>
+      </section>
+      <section id="agents-wanted" aria-labelledby="agents-wanted-title" hidden>
+        <h3 id="agents-wanted-title"></h3>
+        <ul id="agents-wanted-list" class="wanted-list"></ul>
       </section>
       <div class="inline-row end">
         <button id="agents-close" type="button">Close</button>

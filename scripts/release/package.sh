@@ -6,7 +6,8 @@
 # Run from the repository root after scripts/release/build.sh <target>.
 # Writes <out-dir>/openboard-<version>-<target>.tar.gz holding one directory,
 # openboard-<version>-<target>/, with:
-#   openboard, obd, LICENSE, README.md, skills/openboard/SKILL.md
+#   openboard, obd, LICENSE, README.md, skills/openboard/SKILL.md,
+#   templates/agent/
 set -eu
 
 if [ "$#" -ne 3 ]; then
@@ -20,9 +21,18 @@ out_dir=$3
 name="openboard-$version-$target"
 bin_dir="target/$target/release"
 
+template="agent.json worker.md run.sh README.md claude-code.md"
+
 for file in "$bin_dir/openboard" "$bin_dir/obd" LICENSE README.md skills/openboard/SKILL.md; do
     if [ ! -f "$file" ]; then
         echo "package: $file is missing" >&2
+        exit 1
+    fi
+done
+
+for file in $template; do
+    if [ ! -f "templates/agent/$file" ]; then
+        echo "package: templates/agent/$file is missing" >&2
         exit 1
     fi
 done
@@ -34,6 +44,12 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/skills/openboard"
 cp "$bin_dir/openboard" "$bin_dir/obd" LICENSE README.md "$stage/$name/"
 cp skills/openboard/SKILL.md "$stage/$name/skills/openboard/"
+mkdir -p "$stage/$name/templates/agent"
+for file in $template; do
+    cp "templates/agent/$file" "$stage/$name/templates/agent/"
+    chmod 644 "$stage/$name/templates/agent/$file"
+done
+chmod 755 "$stage/$name/templates" "$stage/$name/templates/agent" "$stage/$name/templates/agent/run.sh"
 chmod 755 "$stage/$name" "$stage/$name/skills" "$stage/$name/skills/openboard"
 chmod 755 "$stage/$name/openboard" "$stage/$name/obd"
 chmod 644 "$stage/$name/LICENSE" "$stage/$name/README.md" "$stage/$name/skills/openboard/SKILL.md"

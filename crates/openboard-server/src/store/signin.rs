@@ -10,7 +10,7 @@ use crate::signin::{
 };
 use crate::time::now_ms;
 
-pub(super) const MIGRATE_V11_TO_V12: &str = "
+pub(super) const MIGRATE_V12_TO_V13: &str = "
 CREATE TABLE signin_providers (
     name           TEXT NOT NULL PRIMARY KEY,
     kind           TEXT NOT NULL CHECK (kind IN ('github', 'oidc')),

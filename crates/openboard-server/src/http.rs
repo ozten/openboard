@@ -73,6 +73,7 @@ mod authenticate;
 mod grants_routes;
 mod presence_routes;
 mod signin_routes;
+mod skills_routes;
 mod tasks;
 mod tokens_routes;
 
@@ -294,6 +295,8 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
             openboard_api::agents::MANIFEST_PATH,
             put(agents_routes::declare),
         )
+        .route("/v1/agents/{agent_id}/skills", post(skills_routes::vouch))
+        .route("/v1/boards/{board}/skills", get(skills_routes::list))
         .route("/v1/boards/{board}/agents", get(agents_routes::list))
         .route(
             "/v1/boards/{board}/agents/{id}/card",
@@ -516,6 +519,7 @@ impl AppError {
             | codes::TASK_BLOCKED
             | codes::TASK_FINISHED
             | codes::TASK_STATE
+            | codes::NOT_ELIGIBLE
             | codes::CLAIM_LOST
             | codes::CLAIM_NOT_HELD
             | codes::CHANNEL_EXISTS => StatusCode::CONFLICT,
@@ -716,6 +720,7 @@ impl From<StoreError> for AppError {
             .next("use one of the reactions the message already has, or remove one first"),
             StoreError::Task(error) => tasks::task_error(error),
             StoreError::Grant(error) => grants_routes::grant_error(error),
+            StoreError::Vouch(error) => skills_routes::vouch_error(error),
             other => AppError::internal(&other),
         }
     }
