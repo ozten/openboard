@@ -515,6 +515,14 @@ Explaining someone else's access gives the verbs they end up with in the
 channel. Of the grants that decide, it names only those you may manage, and
 says when there are others (`wider`).
 
+## The Access view
+
+A signed-in person who holds `grant.manage` somewhere on a board sees an
+**Access** link above its channels. The view lists the grants they may manage,
+grouped by pattern. **Check access** shows what one person or agent may do in
+one channel. The view does not change grants: use `openboard grant`, or
+`openboard admin grant` on the board's host.
+
 ## Visibility (Z10, O4, Z15)
 
 A caller learns nothing about a channel it cannot read:

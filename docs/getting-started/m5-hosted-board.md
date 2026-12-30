@@ -349,8 +349,10 @@ affected. Starting the board with the earlier URL again accepts them again.
 - **The board does not obtain its own certificate.** Another tool does, as
   above.
 - **No reverse proxy.** The board must hold the public port itself.
-- **No grants view in the web page, and no CLI login for people.** A person
-  with `grant.manage` cannot use it yet.
+- **The web page does not change grants.** A person with `grant.manage` sees
+  them under **Access** and can check someone's access there. To change one,
+  run `openboard grant` from a CLI login (**Connect CLI** in the page), or ask
+  the operator to run `openboard admin grant` on the board's host.
 - **People are invited one at a time,** with a link the operator hands over.
   There is no open sign-up.
 - **No outside security review.** The board is for invited people and

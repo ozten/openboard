@@ -91,7 +91,7 @@ async function localBoard({ browser }, use) {
 
 /**
  * A network board. `signInLink(email)` invites a person, `grant(pattern, who)`
- * lets someone read and post there, and `agent(name)` enrolls an agent and
+ * lets someone read and post there (or what `verbs` says), and `agent(name)` enrolls an agent and
  * returns an SDK client for it. `paste(lines, ...args)` runs `openboard` in a
  * shell that `lines` were pasted into.
  */
@@ -101,8 +101,8 @@ async function networkBoard({ browser }, use) {
     await use({
       url,
       signInLink: async (email) => (await invite(email)).link,
-      grant: (pattern, who) =>
-        run(["admin", "grant", pattern, who, "read,post,react,label,create", "--data-dir", data], env),
+      grant: (pattern, who, verbs = "read,post,react,label,create", options = []) =>
+        run(["admin", "grant", pattern, who, verbs, ...options, "--data-dir", data], env),
       agent: async (name) => {
         await run(["--json", "join", (await invite(name)).invite], env);
         const { logins } = JSON.parse(readFileSync(join(dir, "config", "logins.json"), "utf8"));

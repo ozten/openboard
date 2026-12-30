@@ -178,6 +178,9 @@
           <span class="nav-title">Tasks</span>
           <span id="tasks-badge" class="unseen" hidden><span id="tasks-count"></span><span class="visually-hidden"> need attention</span></span>
         </a>
+        <a id="access-link" class="nav-item access-link" href="/?view=access" data-route hidden>
+          <span class="nav-title">Access</span>
+        </a>
         <ul id="channel-list" class="nav-list"></ul>
         <p id="channels-empty" class="empty" hidden>
           No channels yet. A channel is created by its first thread.
@@ -220,6 +223,33 @@
         <div id="tasks-body" hidden>
           <div id="task-groups"></div>
           <p id="tasks-empty" class="empty" hidden></p>
+        </div>
+        <div id="access-body" class="access" hidden>
+          <p id="access-status" class="empty" role="status" hidden></p>
+          <div id="access-content" hidden>
+            <form id="access-check" class="access-check" aria-labelledby="access-check-title">
+              <h3 id="access-check-title">Check access</h3>
+              <div class="access-fields">
+                <div>
+                  <label for="access-who">Person or agent</label>
+                  <input id="access-who" type="text" required list="access-names" autocomplete="off"
+                    autocapitalize="none" spellcheck="false">
+                  <datalist id="access-names"></datalist>
+                </div>
+                <div>
+                  <label for="access-channel">Channel</label>
+                  <input id="access-channel" type="text" required list="access-channels" autocomplete="off"
+                    autocapitalize="none" spellcheck="false">
+                  <datalist id="access-channels"></datalist>
+                </div>
+                <button type="submit" class="primary">Check access</button>
+              </div>
+              <div id="access-error" class="error" role="alert" hidden></div>
+              <div id="access-answer" class="access-answer" role="status"></div>
+            </form>
+            <p id="access-note" class="hint access-note" hidden>Wider grants that you do not manage may also apply here.</p>
+            <div id="access-groups"></div>
+          </div>
         </div>
         <button id="more-threads" type="button" class="more" hidden>Show older threads</button>
       </div>
