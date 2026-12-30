@@ -1,4 +1,4 @@
-import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, draftOperation, effectText, endingText, presetVerbs, warningTexts } from "./access-form.js";
+import { CUSTOM, GROUP_CHOICES, KEEP, UNTIL, activeGrantFor, draftOperation, differs, effectText, endingEffectText, endingText, presetVerbs, warningTexts } from "./access-form.js";
 import { PRESETS, VERBS, patternTitle, presetName, verbList, whoText } from "./access-groups.js";
 import * as api from "./api.js";
 import { focusKey, h } from "./dom.js";
@@ -22,10 +22,17 @@ function save(board, { add, change, remove }) {
 }
 
 function effectParts(operation, preview) {
-  const ending = endingText(operation);
-  return [...preview.effects.map((effect) => h("p", { text: effectText(effect) })), ending && h("p", { text: ending })].filter(
-    Boolean,
-  );
+  const end = endingText(operation);
+  const { effects, ending, others_affected: others } = preview;
+  const later = (effect) => ending.some((other) => other.who === effect.who && differs(other));
+  const line = (text) => h("p", { text });
+  return [
+    ...effects.map((effect) => line(effectText(effect, later(effect)))),
+    end && line(end),
+    ending.length > 0 && h("p", { class: "access-when", text: "When it ends:" }),
+    ...ending.map((effect) => line(endingEffectText(effect))),
+    others && line("Others with grants of their own are affected too."),
+  ].filter(Boolean);
 }
 
 /**
@@ -72,6 +79,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
   let timer = null;
   let asked = 0;
   let unsure = false;
+  // The change whose outcome the board did not confirm.
+  let failed = null;
   let busy = false;
 
   const boxes = () => [...el.verbs.querySelectorAll("input")];
@@ -218,6 +227,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       forget();
     }
     form.key = key;
+    hold();
     clearTimeout(timer);
     const turn = ++asked;
     timer = setTimeout(() => preview(operation, turn), PREVIEW_DELAY_MS);
@@ -233,6 +243,25 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     clearError(el.error);
     unconfirm();
     el.save.disabled = true;
+  }
+
+  const confirmButtons = () => [el.save, ...el.confirm.querySelectorAll("button.danger")];
+
+  /** Saving waits for the answer to the preview that is on its way. */
+  function hold() {
+    const held = confirmButtons().find((button) => button === document.activeElement);
+    form.refocus = held ? held.textContent : form.refocus;
+    confirmButtons().forEach((button) => (button.disabled = true));
+  }
+
+  function release() {
+    confirmButtons().forEach((button) => (button.disabled = unsure));
+    if (form.refocus && document.activeElement === document.body) {
+      confirmButtons()
+        .find((button) => button.textContent === form.refocus)
+        ?.focus();
+    }
+    form.refocus = null;
   }
 
   async function preview(operation, turn) {
@@ -265,8 +294,11 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     form.preview = answer;
     form.operation = operation;
     clearError(el.error);
+    if (form.key !== failed) {
+      clearError(el.unsure);
+    }
     el.effect.replaceChildren(...effectParts(operation, answer));
-    el.save.disabled = unsure;
+    release();
   }
 
   function unconfirm() {
@@ -338,6 +370,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     const buttons = el.form.querySelectorAll("button");
     busy = true;
     buttons.forEach((button) => (button.disabled = true));
+    clearError(el.unsure);
     try {
       await save(getBoard(), operation);
     } catch (error) {
@@ -355,6 +388,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
         return;
       }
       unsure = true;
+      failed = JSON.stringify(operation);
       showError(el.unsure, { message: UNSURE, next: error.message });
       el.heading.focus();
       await reload();
@@ -371,7 +405,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
 
   function openRemoval(grant) {
     reset();
-    removal = { grant, preview: null, error: null, confirming: false };
+    removal = { grant, preview: null, error: null, confirming: false, pending: false, refocus: false, turn: 0 };
     redraw();
     focusKey(el.list, `cancel ${grant.id}`);
     reveal();
@@ -383,6 +417,13 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
   async function previewRemoval() {
     const current = visit;
     const mine = removal;
+    if (mine.preview) {
+      const held = document.activeElement?.dataset.fk === `confirm ${mine.grant.id}`;
+      mine.refocus ||= held;
+      mine.pending = true;
+      redraw();
+    }
+    const turn = ++mine.turn;
     let answer = null;
     let failure = null;
     try {
@@ -390,15 +431,19 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     } catch (error) {
       failure = error;
     }
-    if (current !== visit || mine !== removal) {
+    if (current !== visit || mine !== removal || turn !== mine.turn) {
       return;
     }
     if (failure && failure.code === "not_found") {
       return changedMeanwhile();
     }
-    if (mine.preview && answer && String(warningTexts(mine.preview)) !== String(warningTexts(answer))) {
+    if (!answer || (mine.preview && String(warningTexts(mine.preview)) !== String(warningTexts(answer)))) {
       mine.confirming = false;
     }
+    if (answer) {
+      mine.unsure = null;
+    }
+    mine.pending = false;
     const first = !mine.preview && !mine.error;
     mine.preview = answer;
     mine.error = failure;
@@ -406,11 +451,15 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (first) {
       reveal();
     }
+    if (mine.refocus && document.activeElement === document.body) {
+      focusKey(el.list, `confirm ${mine.grant.id}`);
+    }
+    mine.refocus = false;
   }
 
   async function remove() {
     const mine = removal;
-    if (!mine.preview || busy || unsure) {
+    if (!mine.preview || mine.pending || busy || unsure) {
       return;
     }
     if (warningTexts(mine.preview).length > 0 && !mine.confirming) {
@@ -422,6 +471,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     }
     const current = visit;
     busy = true;
+    mine.unsure = null;
+    mine.error = null;
     redraw();
     try {
       await save(getBoard(), { remove: { id: mine.grant.id } });
@@ -462,7 +513,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (error) {
       showError(box, error);
     }
-    const warnings = confirming ? warningTexts(preview) : [];
+    const warnings = confirming && preview ? warningTexts(preview) : [];
     return h(
       "div",
       { class: "confirm access-confirm", role: "group", "aria-label": "Confirm removal" },
@@ -490,7 +541,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
           type: "button",
           class: "danger",
           text: confirming ? "Yes, remove" : "Remove",
-          disabled: !preview || busy || unsure,
+          disabled: !preview || removal.pending || busy || unsure,
           dataset: { fk: `confirm ${grant.id}` },
           on: { click: remove },
         }),
@@ -502,7 +553,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
 
   /** The grants were read; `changed` says whether they differ from before. */
   function listRead(changed) {
-    const again = changed || unsure;
+    const recovered = unsure;
+    const again = changed || recovered;
     unsure = false;
     const grants = getGrants();
     const listed = (grant) => grants.some((other) => other.id === grant.id);
@@ -514,8 +566,10 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     if (removal && !listed(removal.grant) && !busy) {
       reset();
       el.saved.textContent = CHANGED;
-    } else if (removal && again) {
+    } else if (removal && changed && !busy) {
       previewRemoval();
+    } else if (removal && recovered) {
+      redraw();
     }
     if (form && !busy) {
       form.gone ||= Boolean(form.grant) && !listed(form.grant);

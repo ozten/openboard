@@ -18,6 +18,12 @@ const removal = (page) => pane(page).getByRole("group", { name: "Confirm removal
 const saved = (page) => pane(page).getByRole("status").filter({ hasText: /^Access saved\.$/ });
 const changedMeanwhile = (page) => pane(page).getByText("That grant changed meanwhile.");
 
+const setHidden = (page, hidden) =>
+  page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { value, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+
 async function openAccess(page, pageErrors, board, grants) {
   const link = await board.signInLink(ADA);
   const ids = [];
@@ -123,7 +129,7 @@ test("a grant that is already there is changed, not added twice", async ({ page,
   await expect(form(page)).toContainText("Who: All agents");
   await expect(can(page)).toHaveValue("Take part");
   await expect(until(page)).toHaveValue("30");
-  await expect(form(page)).toContainText("agents with no grant of their own can now: read.");
+  await expect(form(page)).toContainText("agents with no grant of their own that reaches there can now: read.");
   await save(page).click();
   await expect(saved(page)).toBeVisible();
   await expect(group(page, "build and everything under it").getByRole("listitem")).toHaveCount(1);
@@ -145,7 +151,10 @@ test("everyone can only be given no access, and a name with a slash is refused",
   await expect(can(page).locator("option[value='Read only']")).toBeDisabled();
   await expect(until(page).locator("option[value='7']")).toBeDisabled();
   await expect(form(page)).toContainText("services with no grant of their own");
+  await expect(form(page)).toContainText(`In build and everything under it, ${ADA} can now: every permission.`);
   await save(page).click();
+  await expect(confirmation(page)).toContainText("You will no longer be able to read there.");
+  await confirmation(page).getByRole("button", { name: "Yes, save" }).click();
   await expect(row(page, "build and everything under it", "Everyone")).toContainText("No access");
 });
 
@@ -179,6 +188,7 @@ test("removing one's own right to manage takes a second confirmation", async ({ 
   await expect(confirmation(page)).toContainText("You will no longer be able to manage access there.");
   await expect(confirmation(page)).toContainText("Nobody will manage the whole board.");
   await expect(confirmation(page)).toContainText("Only the operator can restore it, on the server.");
+  await expect(confirmation(page)).not.toContainText("Someone else who manages");
   await confirmation(page).getByRole("button", { name: "Back" }).click();
   await expect(confirmation(page)).toBeHidden();
   await form(page).getByRole("button", { name: "Cancel" }).click();
@@ -289,6 +299,102 @@ test("a save the board does not confirm is not sent again", async ({ page, pageE
   await expect(group(page, "docs and everything under it").getByRole("listitem")).toHaveCount(1);
   await expect(save(page)).toBeDisabled();
   expect(sent).toBe(1);
+});
+
+test("an end date shows what follows when the grant ends", async ({ page, pageErrors, networkBoard }) => {
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["*", GRACE, "read,post"],
+  ]);
+
+  await give(page, GRACE, "build", "Read only");
+  await until(page).selectOption("7");
+  await expect(form(page)).toContainText("When it ends:");
+  await expect(form(page)).toContainText(`In build and everything under it, ${GRACE} goes from read to read, post.`);
+  await save(page).scrollIntoViewIfNeeded();
+  await shot(page, "change-access-ending");
+});
+
+test("saving waits while the effect is worked out again", async ({ page, pageErrors, networkBoard }) => {
+  await page.clock.install();
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await give(page, "All agents", "docs", "Read only");
+  await page.clock.runFor(500);
+  await expect(save(page)).toBeEnabled();
+  await save(page).focus();
+
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route("**/grants/preview", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await networkBoard.grant("ops/", "agents", "read");
+  await page.clock.fastForward(61_000);
+  await expect(group(page, "ops and everything under it")).toBeVisible();
+  await expect(save(page)).toBeDisabled();
+  await page.clock.runFor(500);
+  release();
+
+  await expect(save(page)).toBeEnabled();
+  await expect(save(page)).toBeFocused();
+});
+
+test("a removal whose effect cannot be read again is not confirmed", async ({ page, pageErrors, networkBoard }) => {
+  await page.clock.install();
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(removal(page).getByRole("button", { name: "Yes, remove" })).toBeEnabled();
+
+  await page.route("**/grants/preview", (route) =>
+    route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "The board is busy." } } }),
+  );
+  pageErrors.allow(503, PREVIEW);
+  await networkBoard.grant("ops/", "agents", "read");
+  await page.clock.fastForward(61_000);
+
+  await expect(removal(page).getByRole("alert")).toContainText("The board is busy.");
+  await expect(removal(page).getByRole("button", { name: "Remove", exact: true })).toBeDisabled();
+});
+
+test("one's own removal is not read as someone else's change", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["docs/", "agents", "read"],
+  ]);
+  await page.route("**/v1/boards/general/grants/grt_*", async (route) => {
+    const answer = await route.fetch();
+    await setHidden(page, true);
+    const listed = page.waitForResponse((response) => response.url().endsWith("/grants"));
+    await setHidden(page, false);
+    await listed;
+    await route.fulfill({ response: answer });
+  });
+  await row(page, "docs and everything under it", "All agents").getByRole("button", { name: /^Remove/ }).click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+
+  await expect(saved(page)).toBeVisible();
+  await expect(changedMeanwhile(page)).toHaveCount(0);
+});
+
+test("a grant's actions sit on its line on a wide screen", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  const grant = row(page, "Whole board", ADA);
+  const top = async (locator) => (await locator.boundingBox()).y;
+  const remove = grant.getByRole("button", { name: /^Remove access/ });
+  const name = grant.getByText(ADA, { exact: true });
+  expect(Math.abs((await top(remove)) - (await top(name)))).toBeLessThan(20);
+  const lines = await name.evaluate((element) => {
+    const text = document.createRange();
+    text.selectNodeContents(element);
+    return text.getClientRects().length;
+  });
+  expect(lines).toBe(1);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await top(remove)).toBeGreaterThan((await top(name)) + 40);
 });
 
 test("leaving the view closes the form", async ({ page, pageErrors, networkBoard }) => {

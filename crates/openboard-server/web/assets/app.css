@@ -1658,6 +1658,26 @@ textarea {
   gap: 0.5rem;
 }
 
+@media (min-width: 1100px) {
+  .access {
+    max-width: 60rem;
+  }
+
+  .access-grant {
+    grid-template-columns: minmax(0, 4fr) minmax(0, 3fr) minmax(0, 2fr) minmax(0, 3fr) 10rem;
+  }
+
+  .access-actions {
+    grid-column: auto;
+    align-content: flex-start;
+  }
+}
+
+.access-when {
+  margin-top: 0.5rem;
+  font-weight: 600;
+}
+
 .access-actions button {
   font-size: 0.8125rem;
 }

@@ -90,18 +90,37 @@ function placeText(pattern) {
 }
 
 function subjectText(who) {
-  return GROUP_IDS.includes(who) ? `${who} with no grant of their own` : who;
+  return GROUP_IDS.includes(who) ? `${who} with no grant of their own that reaches there` : who;
 }
 
 function canText(verbs) {
   return verbList(verbs).length === 0 ? "nothing" : verbsText(verbs);
 }
 
-export function effectText({ who, pattern, before, after }) {
+export function differs({ before, after }) {
+  return verbList(before).sort().join() !== verbList(after).sort().join();
+}
+
+const exception = (varies) => (varies ? ", except where a narrower grant applies" : "");
+
+/** `later` says that something follows when the grant ends. */
+export function effectText(effect, later = false) {
+  const { who, pattern, before, after, varies } = effect;
   const subject = subjectText(who);
   const now = `${placeText(pattern)}, ${subject} can now: ${canText(before)}.`;
-  const same = verbList(before).sort().join() === verbList(after).sort().join();
-  return same ? `${now} This changes nothing for ${subject} there.` : `${now} After this change: ${canText(after)}.`;
+  const them = GROUP_IDS.includes(who) ? "them" : who;
+  if (differs(effect) || varies) {
+    return `${now} After this change: ${canText(after)}${exception(varies)}.`;
+  }
+  return later
+    ? `${now} Nothing changes for ${them} there until the grant ends.`
+    : `${now} This changes nothing for ${them} there.`;
+}
+
+export function endingEffectText(effect) {
+  const { who, pattern, before, after, varies } = effect;
+  const outcome = differs(effect) ? `goes from ${canText(before)} to ${canText(after)}` : `keeps ${canText(after)}`;
+  return `${placeText(pattern)}, ${subjectText(who)} ${outcome}${exception(varies)}.`;
 }
 
 export function endingText({ change: altered }) {
@@ -116,10 +135,13 @@ export function endingText({ change: altered }) {
 }
 
 export function warningTexts(preview) {
-  const restore = "Only the operator can restore it, on the server.";
+  const restore = preview.leaves_unmanaged
+    ? ""
+    : " Someone else who manages access there, or the operator, can restore it.";
   return [
-    preview.loses_manage && `You will no longer be able to manage access there. ${restore}`,
-    preview.leaves_unmanaged && `Nobody will manage the whole board. ${restore}`,
+    preview.loses_manage && `You will no longer be able to manage access there.${restore}`,
+    preview.leaves_unmanaged && "Nobody will manage the whole board. Only the operator can restore it, on the server.",
+    preview.loses_read && "You will no longer be able to read there.",
     preview.opens_reading && "A notice naming you will be posted in the channels you open.",
   ].filter(Boolean);
 }

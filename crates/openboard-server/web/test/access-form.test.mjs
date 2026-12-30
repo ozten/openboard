@@ -5,6 +5,7 @@ import {
   activeGrantFor,
   draftOperation,
   effectText,
+  endingEffectText,
   endingText,
   granteeOf,
   patternFor,
@@ -76,8 +77,8 @@ test("an effect says what can be done now and after", () => {
   );
   assert.equal(
     effectText({ who: "agents", pattern: "*", before: "none", after: "none" }),
-    "On the whole board, agents with no grant of their own can now: nothing. " +
-      "This changes nothing for agents with no grant of their own there.",
+    "On the whole board, agents with no grant of their own that reaches there can now: nothing. " +
+      "This changes nothing for them there.",
   );
   assert.equal(
     effectText({ who: "ada", pattern: "ops", before: "all", after: "none" }),
@@ -86,7 +87,27 @@ test("an effect says what can be done now and after", () => {
 });
 
 test("each thing to confirm is said", () => {
-  const preview = { loses_manage: false, leaves_unmanaged: false, opens_reading: false };
+  const preview = { loses_manage: false, leaves_unmanaged: false, loses_read: false, opens_reading: false };
   assert.deepEqual(warningTexts(preview), []);
-  assert.equal(warningTexts({ loses_manage: true, leaves_unmanaged: true, opens_reading: true }).length, 3);
+  const all = { loses_manage: true, leaves_unmanaged: true, loses_read: true, opens_reading: true };
+  assert.equal(warningTexts(all).length, 4);
+});
+
+test("only a board left unmanaged needs the operator", () => {
+  const [own] = warningTexts({ loses_manage: true });
+  assert.match(own, /Someone else who manages access there, or the operator, can restore it\./);
+  const [, board] = warningTexts({ loses_manage: true, leaves_unmanaged: true });
+  assert.match(board, /Only the operator/);
+});
+
+test("an effect that narrower grants or the end qualify says so", () => {
+  const effect = { who: "ada", pattern: "*", before: "read", after: "none", varies: true };
+  assert.equal(
+    effectText(effect),
+    "On the whole board, ada can now: read. After this change: nothing, except where a narrower grant applies.",
+  );
+  const same = { who: "ada", pattern: "ops", before: "none", after: "none", varies: false };
+  assert.equal(effectText(same, true), "In ops only, ada can now: nothing. Nothing changes for ada there until the grant ends.");
+  assert.equal(endingEffectText({ ...same, after: "read" }), "In ops only, ada goes from nothing to read.");
+  assert.equal(endingEffectText(same), "In ops only, ada keeps nothing.");
 });
