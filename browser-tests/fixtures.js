@@ -26,10 +26,10 @@ function cleanEnv(configDir) {
   return { ...env, OPENBOARD_CONFIG_DIR: configDir };
 }
 
-/** Runs one `openboard` command and returns what it wrote to stdout. */
-function run(args, env) {
+/** Runs one command, `openboard` by default, and returns what it wrote to stdout. */
+function run(args, env, command = BIN) {
   return new Promise((resolve, reject) => {
-    const child = spawn(BIN, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     child.stdout.on("data", (chunk) => (out += chunk));
@@ -92,7 +92,8 @@ async function localBoard({ browser }, use) {
 /**
  * A network board. `signInLink(email)` invites a person, `grant(pattern, who)`
  * lets someone read and post there, and `agent(name)` enrolls an agent and
- * returns an SDK client for it.
+ * returns an SDK client for it. `paste(lines, ...args)` runs `openboard` in a
+ * shell that `lines` were pasted into.
  */
 async function networkBoard({ browser }, use) {
   await serve(["--network", "--bind", "127.0.0.1"], async ({ url, fingerprint, dir, data, env }) => {
@@ -108,6 +109,7 @@ async function networkBoard({ browser }, use) {
         const login = logins[logins.length - 1];
         return board({ url, fingerprint, token: login.token });
       },
+      paste: (lines, ...args) => run(["-c", `${lines}\n"$0" "$@"`, BIN, ...args], env, "sh"),
     });
     await closePages(browser);
   });
@@ -271,6 +273,25 @@ export const message = (page, text) => messages(page).getByRole("article").filte
 /** Waits until the page's event stream is open, so later changes are not missed. */
 export async function expectLive(page) {
   await expect(page.getByRole("status").filter({ hasText: /^Live$/ })).toBeVisible();
+}
+
+export const EMAIL = "ada@example.com";
+
+/** Opens a sign-in link and presses "Sign in". */
+export async function openLink(page, link) {
+  await page.goto(link);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+}
+
+/** Signs a person in with a fresh link to a board where they may use `team/`. */
+export async function signIn(page, pageErrors, board) {
+  const link = await board.signInLink(EMAIL);
+  await board.grant("team/", EMAIL);
+  // The page asks who it is signed in as before anyone has signed in.
+  pageErrors.allow(401, "/v1/web/session");
+  await openLink(page, link);
+  await expectLive(page);
+  return link;
 }
 
 /** Starts a thread through the form. */
