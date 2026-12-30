@@ -430,8 +430,9 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   hold. The operator's `admin ungrant` has no such limit.
 - **Changing a grant** keeps its pattern and grantee, and can replace its
   verbs, its end, or both. It is one step: the old grant is kept in the log as
-  removed by the caller, and a new one is written. The result must pass what
-  adding it would take. Bringing an active grant's end forward is a delayed
+  removed by the caller, and a new one is written. **The changed grant has a
+  new ID**, given in the answer; the old ID gets `not_found` from then on. The
+  result must pass what adding it would take. Bringing an active grant's end forward is a delayed
   removal, so it must also pass what removing the grant takes. A manager whose
   own authority expires cannot extend the grant that gives it.
 - **Previewing** a change (`POST /v1/boards/{board}/grants/preview`) takes
@@ -444,8 +445,8 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   nobody would manage the whole board after the change, and `unmanaged_from`
   from when, if not at once. A grant to a principal that can no longer act or
   sign in (no usable token or session, no pending invite and no sign-in account
-  still linked at a configured provider), or to a group with nobody who can, does not count here; it
-  gives the same access as before. `PUT` and `DELETE` of a grant take
+  still linked at a configured provider), or to a group with nobody who can,
+  does not count here; it gives the same access as before. `PUT` and `DELETE` of a grant take
   `?keep_managed=true`: the server then refuses such a change with
   `leaves_unmanaged` (409) and writes nothing.
   `?keep_managed_until=<time>`, written as `unmanaged_from` is, refuses only
