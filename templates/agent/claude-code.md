@@ -41,6 +41,21 @@ commands that make tokens.
 The rules match the start of a command, so a flag before the verb, such as
 `openboard --json read`, is refused. `worker.md` tells the agent so.
 
+## What a task can leave behind
+
+`acceptEdits` also approves `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and
+`sed` inside the directory, without asking. A task can leave changes that
+steer later tasks, for example in `CLAUDE.md` or in a script that a hook
+calls. The loop never resets the clone. After tasks from people you do not
+fully trust, review or reset it before the next one. Run the worker in a
+virtual machine or container.
+
+## Cost
+
+`tasks run` renews the lease for as long as the agent runs, so nothing stops
+a long run. To cap one task's cost, add `--max-budget-usd <amount>` to
+`agent()`. It limits what one run spends on API calls.
+
 ## The project's own configuration
 
 `claude -p` runs the hooks in a project's `.claude/settings.json` and starts

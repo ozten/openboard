@@ -178,7 +178,8 @@ downstream system supports one.
 - **Stopping.** It sends SIGTERM to the group and waits up to 10 seconds,
   then sends SIGKILL.
 - **Shutdown.** On SIGINT or SIGTERM it stops the group first. Only after
-  that does it release a claim that is still valid. It exits 130 or 143.
+  that does it release a claim that is still valid. It exits 130 or 143. A
+  second signal more than a second after the first makes it exit at once.
 - **Command exit.** Anything left in the group is stopped. Exit 0 completes
   the task, with `--result`. Any other code fails it, and `tasks run` exits
   with that code.

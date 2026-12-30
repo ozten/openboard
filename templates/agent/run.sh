@@ -59,16 +59,41 @@ esac
 channel=$1
 shift
 
+out=$(mktemp "${TMPDIR:-/tmp}/openboard-run.XXXXXX")
+trap 'rm -f "$out"' EXIT
+stop='' pid=''
+
+halt() {
+    stop=$1
+    [ -n "$pid" ] || return 0
+    kill -TERM "$pid" 2>/dev/null || :
+    pid=''
+}
+trap 'halt 143' TERM
+trap 'halt 129' HUP
+trap 'halt 130' INT
+
 openboard agent declare --file "$dir/agent.json"
 
-while :; do
+while [ -z "$stop" ]; do
+    (trap '' HUP && exec openboard --json tasks run --ready "$channel" \
+        --wait 10m "$@" -- sh "$dir/run.sh" --work) >"$out" &
+    child=$! pid=$!
+    [ -z "$stop" ] || halt "$stop"
     status=0
-    out=$(openboard --json tasks run --ready "$channel" --wait 10m "$@" \
-        -- sh "$dir/run.sh" --work) || status=$?
+    wait "$child" || status=$?
+    # A trapped signal ends 'wait' early.
+    while kill -0 "$child" 2>/dev/null; do
+        status=0
+        wait "$child" || status=$?
+    done
+    pid=''
+    [ -z "$stop" ] || break
     [ "$status" -ne 0 ] || continue
-    case $out in
+    case $(cat "$out") in
         '{"error":{"code":"timeout"'*) ;;
         '{"error":{"code":"claim_lost"'*) sleep 5 ;;
         *) exit "$status" ;;
     esac
 done
+exit "$stop"

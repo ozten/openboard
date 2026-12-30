@@ -72,6 +72,9 @@ the machines that use it.
 
 ### Changed
 
+- A second SIGINT or SIGTERM within a second of the first is ignored, since
+  it is usually the same request delivered twice. A later one still makes
+  `openboard` exit at once.
 - A bearer token now names the URL of the board that made it,
   `obt_<secret>_<url>`, and a board refuses one that names another, with the
   same answer as for any other bad token. The security log says
