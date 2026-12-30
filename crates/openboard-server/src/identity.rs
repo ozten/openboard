@@ -20,6 +20,14 @@
 //! A bearer token also names the board that minted it (see
 //! [`openboard_api::auth`]), which [`authenticate`] holds against the URL
 //! the board is served under now.
+//!
+//! A renewable token's secret changes while its credential stays. The digests
+//! of the secrets it replaced are kept in `replaced_secrets`, so that one
+//! used again is known for what it is. A new secret is unconfirmed until it
+//! is first accepted, and `credentials.previous_hash` is until then the
+//! digest of the one it replaced, which can renew again: an answer lost on the
+//! way does not cost the token. An expired renewable token still exists for its owner, who can see and revoke it, but it authorizes nothing
+//! except its own renewal.
 
 use std::net::IpAddr;
 
@@ -89,6 +97,8 @@ pub mod log_kinds {
     pub const CREDENTIAL_REVOKED: &str = "credential.revoked";
     /// A derived token was minted. The detail holds its board and scope.
     pub const TOKEN_DERIVED: &str = "token.derived";
+    /// A renewable token got a new secret. The detail holds its new expiry.
+    pub const TOKEN_RENEWED: &str = "token.renewed";
     pub const LOGOUT: &str = "logout";
     pub const AUTH_FAILED: &str = "auth.failed";
     /// A client address or a credential ran into a rate limit. Written once
@@ -435,9 +445,14 @@ pub(crate) struct Credential {
     pub agent_id: Option<String>,
     /// The label of the machine it is for.
     pub machine: Option<String>,
+    /// Until when the token can be renewed, when it is renewable.
+    pub renewable_until_ms: Option<i64>,
+    /// The lifetime each renewal gives it.
+    pub renew_ttl_ms: Option<i64>,
     /// The scopes of this credential and every credential above it, as
     /// (board, `pattern=verbs` entries separated by spaces). Filled in by
-    /// [`authenticate`]; empty from the other lookups.
+    /// [`authenticate`] for a valid or expired credential; empty from the
+    /// other lookups.
     pub scopes: Vec<(String, String)>,
 }
 
@@ -462,6 +477,7 @@ impl Credential {
             kind: self.kind,
             created_at: rfc3339_from_ms(self.created_ms),
             expires_at: rfc3339_from_ms(self.expires_ms),
+            renewable_until: self.renewable_until_ms.map(rfc3339_from_ms),
             revoked_at: self.revoked_ms.map(rfc3339_from_ms),
             last_used_at: self.last_used_ms.map(rfc3339_from_ms),
             parent: self.parent_id.clone(),
@@ -473,6 +489,12 @@ impl Credential {
 
     pub(crate) fn usable_at(&self, now_ms: i64) -> bool {
         self.revoked_ms.is_none() && now_ms < self.expires_ms
+    }
+
+    /// Whether the token can still be renewed, whether or not it has
+    /// expired.
+    pub(crate) fn renewable_at(&self, now_ms: i64) -> bool {
+        self.revoked_ms.is_none() && self.renewable_until_ms.is_some_and(|until| now_ms < until)
     }
 }
 
@@ -493,19 +515,26 @@ pub(crate) fn find_credential_by_hash(
 
 const CREDENTIAL_COLUMNS: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                   c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
-                                  c.profile, c.agent_id, c.machine";
+                                  c.profile, c.agent_id, c.machine, c.renewable_until_ms, \
+                                  c.renew_ttl_ms";
+
+/// The same columns from a database older than schema 10, which the offline
+/// operator tools read without migrating: nothing there is renewable.
+const CREDENTIAL_COLUMNS_V9: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
+                                     c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
+                                     c.profile, c.agent_id, c.machine, NULL, NULL";
 
 /// The same columns from a database older than schema 9, which the offline
 /// operator tools read without migrating: it has no agent records.
 const CREDENTIAL_COLUMNS_V8: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
-                                     c.profile, NULL, NULL";
+                                     c.profile, NULL, NULL, NULL, NULL";
 
 /// The same from a database older than schema 5: no credential is derived
 /// there.
 const CREDENTIAL_COLUMNS_V4: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, NULL, NULL, \
-                                     NULL, NULL";
+                                     NULL, NULL, NULL, NULL";
 
 /// The credential columns this database has.
 fn credential_columns(conn: &Connection) -> rusqlite::Result<&'static str> {
@@ -516,8 +545,10 @@ fn credential_columns(conn: &Connection) -> rusqlite::Result<&'static str> {
             |row| row.get(0),
         )
     };
-    Ok(if has("agent_id")? {
+    Ok(if has("renewable_until_ms")? {
         CREDENTIAL_COLUMNS
+    } else if has("agent_id")? {
+        CREDENTIAL_COLUMNS_V9
     } else if has("parent_id")? {
         CREDENTIAL_COLUMNS_V8
     } else {
@@ -541,6 +572,8 @@ fn credential_from_row(row: &Row<'_>) -> rusqlite::Result<Credential> {
         profile: row.get(9)?,
         agent_id: row.get(10)?,
         machine: row.get(11)?,
+        renewable_until_ms: row.get(12)?,
+        renew_ttl_ms: row.get(13)?,
         scopes: Vec::new(),
     })
 }
@@ -554,28 +587,32 @@ pub(crate) const MAX_TOKEN_DEPTH: i64 = 8;
 struct Link {
     revoked_ms: Option<i64>,
     expires_ms: i64,
+    renewable_until_ms: Option<i64>,
     board: Option<String>,
     scope: Option<String>,
 }
 
 fn chain(conn: &Connection, credential_id: &str) -> rusqlite::Result<Vec<Link>> {
     conn.prepare_cached(
-        "WITH RECURSIVE chain(id, parent_id, revoked_ms, expires_ms, board, scope, owned, depth) AS (
-             SELECT id, parent_id, revoked_ms, expires_ms, board, scope, owned, 0
+        "WITH RECURSIVE chain(id, parent_id, revoked_ms, expires_ms, renewable_until_ms, board,
+                              scope, owned, depth) AS (
+             SELECT id, parent_id, revoked_ms, expires_ms, renewable_until_ms, board, scope,
+                    owned, 0
                FROM credentials WHERE id = ?1
              UNION ALL
-             SELECT c.id, c.parent_id, c.revoked_ms, c.expires_ms, c.board, c.scope,
-                    c.owned, chain.depth + 1
+             SELECT c.id, c.parent_id, c.revoked_ms, c.expires_ms, c.renewable_until_ms, c.board,
+                    c.scope, c.owned, chain.depth + 1
                FROM credentials c JOIN chain ON c.id = chain.parent_id
               WHERE chain.depth < ?2 AND NOT chain.owned)
-         SELECT revoked_ms, expires_ms, board, scope FROM chain ORDER BY depth",
+         SELECT revoked_ms, expires_ms, renewable_until_ms, board, scope FROM chain ORDER BY depth",
     )?
     .query_map(params![credential_id, MAX_TOKEN_DEPTH + 1], |row| {
         Ok(Link {
             revoked_ms: row.get(0)?,
             expires_ms: row.get(1)?,
-            board: row.get(2)?,
-            scope: row.get(3)?,
+            renewable_until_ms: row.get(2)?,
+            board: row.get(3)?,
+            scope: row.get(4)?,
         })
     })?
     .collect()
@@ -591,16 +628,29 @@ pub(crate) enum AuthOutcome {
     /// The token names a board that is not this one. With its credential
     /// when this board's database has it.
     OtherBoard(Option<Credential>),
+    /// The secret was replaced, at the time given, and the one the
+    /// credential has now was used since, or the credential is revoked.
+    Replaced(Credential, i64),
+    /// The secret was replaced by one that has never been used, and it is the
+    /// one that may renew again. With the digest of the current secret.
+    Previous(Credential, String),
+    /// A replaced secret while the current one has never been used, which
+    /// may not renew: it is refused and nothing more.
+    Unconfirmed(Credential),
 }
 
 /// Resolves a token or session to its credential and principal. A valid
 /// credential's last-used time is refreshed when it is at least
 /// `last_used_interval_ms` old, so that reads do not all become writes.
+///
+/// Accepting a renewable token's secret confirms it. `renewing` says that the
+/// request is a renewal, which accepts an expired secret too.
 pub(crate) fn authenticate(
     conn: &Connection,
     lookup: &Lookup,
     now_ms: i64,
     last_used_interval_ms: i64,
+    renewing: bool,
 ) -> rusqlite::Result<AuthOutcome> {
     let found = conn
         .query_row(
@@ -617,8 +667,10 @@ pub(crate) fn authenticate(
             return Ok(AuthOutcome::OtherBoard(found));
         }
     }
+    // After the other-board check, so that a secret shown to a board under
+    // another URL revokes nothing.
     let Some(credential) = found else {
-        return Ok(AuthOutcome::Unknown);
+        return replaced_outcome(conn, &lookup.hash, now_ms);
     };
     let mut credential = credential;
     let links = if credential.derived() {
@@ -630,13 +682,20 @@ pub(crate) fn authenticate(
     if credential.revoked_ms.is_some() || links.iter().any(|link| link.revoked_ms.is_some()) {
         return Ok(AuthOutcome::Revoked(credential));
     }
-    if now_ms >= credential.expires_ms || links.iter().any(|link| now_ms >= link.expires_ms) {
-        return Ok(AuthOutcome::Expired(credential));
-    }
+    let expired =
+        now_ms >= credential.expires_ms || links.iter().any(|link| now_ms >= link.expires_ms);
+    // An expired renewable token keeps its scope: renewing it is judged by
+    // what it is limited to.
     credential.scopes = links
         .into_iter()
         .filter_map(|link| Some((link.board?, link.scope?)))
         .collect();
+    if !expired || (renewing && credential.renewable_at(now_ms)) {
+        confirm_secret(conn, &credential, now_ms)?;
+    }
+    if expired {
+        return Ok(AuthOutcome::Expired(credential));
+    }
     let stale = credential
         .last_used_ms
         .is_none_or(|last| now_ms.saturating_sub(last) >= last_used_interval_ms);
@@ -647,6 +706,166 @@ pub(crate) fn authenticate(
         )?;
     }
     Ok(AuthOutcome::Valid(credential))
+}
+
+/// What a secret that is no credential's current one resolves to.
+fn replaced_outcome(
+    conn: &Connection,
+    token_hash: &str,
+    now_ms: i64,
+) -> rusqlite::Result<AuthOutcome> {
+    let replaced: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT credential_id, replaced_ms FROM replaced_secrets WHERE token_hash = ?1",
+            [token_hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, replaced_ms)) = replaced else {
+        return Ok(AuthOutcome::Unknown);
+    };
+    let Some(mut credential) = find_credential(conn, &id)? else {
+        return Ok(AuthOutcome::Unknown);
+    };
+    let Some(previous) = previous_hash(conn, &id)?.filter(|_| credential.revoked_ms.is_none())
+    else {
+        return Ok(AuthOutcome::Replaced(credential, replaced_ms));
+    };
+    if previous != token_hash || !credential.renewable_at(now_ms) {
+        return Ok(AuthOutcome::Unconfirmed(credential));
+    }
+    // What renewing it is judged by.
+    credential.scopes = chain(conn, &id)?
+        .into_iter()
+        .filter_map(|link| Some((link.board?, link.scope?)))
+        .collect();
+    let current = conn.query_row(
+        "SELECT token_hash FROM credentials WHERE id = ?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    Ok(AuthOutcome::Previous(credential, current))
+}
+
+/// The digest of the secret that the credential's current one replaced, while
+/// the current one has never been used.
+pub(crate) fn previous_hash(
+    conn: &Connection,
+    credential_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT previous_hash FROM credentials WHERE id = ?1",
+        [credential_id],
+        |row| row.get(0),
+    )
+}
+
+/// Records that the credential's current secret has reached its holder.
+///
+/// The grace of the secret it replaced starts here, not at the renewal: after
+/// a lost answer that was long ago, and the processes of the agent that still
+/// hold the old secret must not revoke it the moment one of them recovers.
+fn confirm_secret(conn: &Connection, credential: &Credential, now_ms: i64) -> rusqlite::Result<()> {
+    // Read first, so that an ordinary request does not become a write.
+    if credential.renewable_until_ms.is_none() {
+        return Ok(());
+    }
+    if let Some(previous) = previous_hash(conn, &credential.id)? {
+        conn.execute(
+            "UPDATE replaced_secrets SET replaced_ms = ?1 WHERE token_hash = ?2",
+            params![now_ms, previous],
+        )?;
+        conn.execute(
+            "UPDATE credentials SET previous_hash = NULL WHERE id = ?1",
+            [&credential.id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the answer to the secret with this digest should carry
+/// [`openboard_api::RENEW_HEADER`]: its token is renewable, is past half of
+/// its lifetime or expired, and renewing would still move the expiry.
+pub(crate) fn renewal_due(
+    conn: &Connection,
+    token_hash: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    Ok(find_credential_by_hash(conn, token_hash)?
+        .is_some_and(|credential| is_due(&credential, now_ms)))
+}
+
+/// Whether the credential is due for renewal: see [`renewal_due`].
+pub(crate) fn is_due(credential: &Credential, now_ms: i64) -> bool {
+    credential.renewable_at(now_ms)
+        && credential
+            .renewable_until_ms
+            .is_some_and(|until| credential.expires_ms < until)
+        && credential
+            .renew_ttl_ms
+            .is_some_and(|ttl| now_ms >= credential.expires_ms.saturating_sub(ttl / 2))
+}
+
+/// Replaces the secret of `credential`, whose digest is `current`, and moves
+/// its expiry to a lifetime from now, but never past the date it is renewable
+/// until. `presented` is the digest of the secret that asked, which can ask
+/// again until the new one is used. Returns the new secret, the credential,
+/// its board and scope. The caller has checked that it may be renewed and
+/// runs this inside a write transaction.
+pub(crate) fn renew(
+    conn: &Connection,
+    credential: &Credential,
+    current: &str,
+    presented: &str,
+    now_ms: i64,
+) -> Result<(String, Credential, String, String), String> {
+    let sql = |error: rusqlite::Error| error.to_string();
+    let (Some(until), Some(ttl)) = (credential.renewable_until_ms, credential.renew_ttl_ms) else {
+        return Err("a token that is not renewable cannot be renewed".to_owned());
+    };
+    let token = new_token(conn)?;
+    conn.execute(
+        "INSERT INTO replaced_secrets (token_hash, credential_id, replaced_ms)
+         VALUES (?1, ?2, ?3)",
+        params![current, credential.id, now_ms],
+    )
+    .map_err(sql)?;
+    let (board, scope) = conn
+        .query_row(
+            "UPDATE credentials SET token_hash = ?1, expires_ms = ?2, last_used_ms = ?3,
+                                    previous_hash = ?6
+              WHERE id = ?4 AND token_hash = ?5 RETURNING board, scope",
+            params![
+                sha256_hex(&token),
+                now_ms.saturating_add(ttl).min(until),
+                now_ms,
+                credential.id,
+                current,
+                presented
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            },
+        )
+        .map_err(sql)?;
+    let renewed = find_credential(conn, &credential.id)
+        .map_err(sql)?
+        .ok_or_else(|| "the renewed credential vanished".to_owned())?;
+    Ok((token, renewed, board, scope))
+}
+
+/// Drops the digests of replaced secrets of tokens that can no longer be
+/// renewed: there is nothing left that reusing one could endanger.
+pub(crate) fn forget_replaced_secrets(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM replaced_secrets WHERE credential_id IN
+             (SELECT id FROM credentials WHERE renewable_until_ms <= ?1)",
+        [now_ms],
+    )?;
+    Ok(())
 }
 
 /// Whether this database records which session a CLI login came from. The
@@ -720,9 +939,11 @@ pub(crate) fn credential_usable(
             .all(|link| link.revoked_ms.is_none() && now_ms < link.expires_ms))
 }
 
-/// The derived tokens `caller` may see and revoke, live ones only: every
-/// token derived from it, and, for a credential that is not itself derived,
-/// every derived token of its principal. With each one's board and scope.
+/// The derived tokens `caller` may see and revoke: every token derived from
+/// it, and, for a credential that is not itself derived, every derived token
+/// of its principal. With each one's board and scope. Live ones, and those
+/// that expired but can still be renewed, since their owner must be able to
+/// revoke them. Nothing here says that a listed token authorizes anything.
 pub(crate) fn derived_tokens(
     conn: &Connection,
     caller: &Credential,
@@ -735,7 +956,8 @@ pub(crate) fn derived_tokens(
              SELECT c.id, below.depth + 1 FROM credentials c JOIN below ON c.parent_id = below.id
               WHERE below.depth < ?4)
          SELECT {CREDENTIAL_COLUMNS}, c.board, c.scope FROM {CREDENTIAL_FROM}
-          WHERE c.parent_id IS NOT NULL AND c.revoked_ms IS NULL AND c.expires_ms > ?3
+          WHERE c.parent_id IS NOT NULL AND c.revoked_ms IS NULL
+            AND (c.expires_ms > ?3 OR c.renewable_until_ms > ?3)
             AND (c.id IN (SELECT id FROM below) OR (?5 AND c.principal_id = ?2))
           ORDER BY c.created_ms, c.id"
     );
@@ -752,20 +974,25 @@ pub(crate) fn derived_tokens(
             |row| {
                 Ok((
                     credential_from_row(row)?,
-                    row.get::<_, Option<String>>(12)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(15)?.unwrap_or_default(),
                 ))
             },
         )?
         .collect::<rusqlite::Result<_>>()?;
-    // Live means every token above is live too.
-    let mut live = Vec::new();
+    // Every token above must still exist in the same sense.
+    let mut kept = Vec::new();
     for row in rows {
-        if credential_usable(conn, &row.0.id, now_ms)? {
-            live.push(row);
+        let links = chain(conn, &row.0.id)?;
+        if links.iter().all(|link| {
+            link.revoked_ms.is_none()
+                && (now_ms < link.expires_ms
+                    || link.renewable_until_ms.is_some_and(|until| now_ms < until))
+        }) {
+            kept.push(row);
         }
     }
-    Ok(live)
+    Ok(kept)
 }
 
 /// What a derived token is limited to.
@@ -774,6 +1001,9 @@ pub(crate) struct Derivation<'a> {
     /// `pattern=verbs` entries, already validated.
     pub scope: &'a [String],
     pub ttl_ms: i64,
+    /// How long from now the token can be renewed. Only a person's own login
+    /// makes a renewable one; from any other parent it is ignored.
+    pub renew_ms: Option<i64>,
     pub profile: Option<&'a str>,
     /// The label of the machine it is for. The parent's when `None`.
     pub machine: Option<&'a str>,
@@ -896,6 +1126,10 @@ pub(crate) fn derive(
     } else {
         wanted.min(parent.expires_ms)
     };
+    let renewable_until = derivation
+        .renew_ms
+        .filter(|_| owned)
+        .map(|renew| now_ms.saturating_add(renew));
     // Always a bearer token, even from a person's browser session: it is
     // for handing to an agent.
     let token = new_token(conn)?;
@@ -908,8 +1142,9 @@ pub(crate) fn derive(
     let credential_id = format!("crd_{}", random_hex(8)?);
     conn.execute(
         "INSERT INTO credentials (id, principal_id, token_hash, created_ms, expires_ms,
-                                  parent_id, board, scope, profile, owned, agent_id, machine)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                  parent_id, board, scope, profile, owned, agent_id, machine,
+                                  renewable_until_ms, renew_ttl_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             credential_id,
             parent.principal_id,
@@ -923,6 +1158,8 @@ pub(crate) fn derive(
             owned,
             agent_id,
             derivation.machine.or(parent.machine.as_deref()),
+            renewable_until,
+            renewable_until.map(|_| derivation.ttl_ms),
         ],
     )
     .map_err(sql)?;

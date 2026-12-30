@@ -15,7 +15,7 @@ const CHANNEL: &str = "build/api";
 const TASKS: &str = "/v1/boards/general/tasks";
 
 impl Net {
-    async fn agent_board() -> (Self, String) {
+    pub(super) async fn agent_board() -> (Self, String) {
         let board = Self::start_with(|config| config.open = false).await;
         let lead = board.enrol("lead").await;
         board.allow("*", "lead", "all");
@@ -25,11 +25,11 @@ impl Net {
         (board, lead)
     }
 
-    fn allow(&self, pattern: &str, person: &str, verbs: &str) {
+    pub(super) fn allow(&self, pattern: &str, person: &str, verbs: &str) {
         operator::grant(&self.data_dir(), "general", pattern, person, verbs, None).unwrap();
     }
 
-    async fn connect(&self, browser: &Browser, request: Value) -> Response {
+    pub(super) async fn connect(&self, browser: &Browser, request: Value) -> Response {
         self.browser(Method::POST, TOKENS_PATH, browser)
             .json(&request)
             .send()
@@ -48,7 +48,7 @@ impl Net {
         response.json().await.unwrap()
     }
 
-    async fn agent_ids(&self, browser: &Browser) -> Vec<String> {
+    pub(super) async fn agent_ids(&self, browser: &Browser) -> Vec<String> {
         self.browser(Method::GET, TOKENS_PATH, browser)
             .send()
             .await
@@ -62,7 +62,7 @@ impl Net {
             .collect()
     }
 
-    async fn revoke_agent(&self, browser: &Browser, token: &TokenMinted) -> Response {
+    pub(super) async fn revoke_agent(&self, browser: &Browser, token: &TokenMinted) -> Response {
         self.browser(
             Method::DELETE,
             &token_path(&token.info.credential.id),
@@ -322,7 +322,7 @@ async fn an_agent_claims_ready_tasks_as_its_owner() {
 
 impl Net {
     /// Runs SQL on the board's database, for a state that takes time to reach.
-    fn sql(&self, sql: &str) {
+    pub(super) fn sql(&self, sql: &str) {
         rusqlite::Connection::open(self.data_dir().join(DB_FILE_NAME))
             .unwrap()
             .execute_batch(sql)
@@ -351,14 +351,14 @@ impl Net {
         openboard_api::auth::Invite::decode(&text).unwrap().code
     }
 
-    async fn cli_login(&self, browser: &Browser) -> String {
+    pub(super) async fn cli_login(&self, browser: &Browser) -> String {
         let response = self.join_raw(&self.cli_code(browser).await).await;
         assert_eq!(response.status(), StatusCode::OK);
         let joined: openboard_api::auth::JoinResponse = response.json().await.unwrap();
         joined.token
     }
 
-    async fn token_status(&self, token: &str) -> StatusCode {
+    pub(super) async fn token_status(&self, token: &str) -> StatusCode {
         self.http
             .get(self.at("/v1/whoami"))
             .bearer_auth(token)
@@ -368,7 +368,7 @@ impl Net {
             .status()
     }
 
-    async fn mint_with(&self, token: &str, request: Value) -> Response {
+    pub(super) async fn mint_with(&self, token: &str, request: Value) -> Response {
         self.http
             .post(self.at(TOKENS_PATH))
             .bearer_auth(token)
@@ -379,7 +379,7 @@ impl Net {
     }
 }
 
-fn worker() -> Value {
+pub(super) fn worker() -> Value {
     json!({ "board": "general", "can": ["build/=read,post"], "profile": "worker" })
 }
 
@@ -562,7 +562,7 @@ async fn an_operator_can_limit_cli_logins_to_managing_agents() {
 }
 
 impl Net {
-    async fn agents(&self, browser: &Browser) -> AgentList {
+    pub(super) async fn agents(&self, browser: &Browser) -> AgentList {
         let response = self
             .browser(Method::GET, AGENTS_PATH, browser)
             .send()
@@ -580,7 +580,7 @@ impl Net {
         response.json().await.unwrap()
     }
 
-    async fn revoke_whole(&self, browser: &Browser, id: &str) -> Response {
+    pub(super) async fn revoke_whole(&self, browser: &Browser, id: &str) -> Response {
         self.browser(Method::DELETE, &agent_path(id), browser)
             .send()
             .await
@@ -781,6 +781,10 @@ async fn upgrading_records_the_agents_that_have_tokens() {
              ALTER TABLE credentials DROP COLUMN agent_id;
              ALTER TABLE credentials DROP COLUMN machine;
              DROP TABLE agents;
+             DROP TABLE replaced_secrets;
+             ALTER TABLE credentials DROP COLUMN renewable_until_ms;
+             ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
+             ALTER TABLE credentials DROP COLUMN previous_hash;
              PRAGMA user_version = 8;",
         )
         .unwrap();

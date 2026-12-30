@@ -236,7 +236,7 @@ mod tests {
 
     const LATER: Requirement = Requirement {
         what: "`openboard frobnicate`",
-        min_api_level: 7,
+        min_api_level: 8,
     };
 
     #[test]
@@ -286,7 +286,7 @@ mod tests {
         assert!(hint.contains("older version of Openboard"), "{hint}");
         assert!(hint.contains("upgrade the server"), "{hint}");
         assert!(
-            hint.contains("`openboard frobnicate` needs API level 7"),
+            hint.contains("`openboard frobnicate` needs API level 8"),
             "{hint}"
         );
         assert!(hint.contains("older than 0.1.0"), "{hint}");
@@ -305,7 +305,7 @@ mod tests {
         // other failure, and one that never reached a board.
         let enough = ServerInfo {
             version: Some("1.0.0".into()),
-            api_level: Some(7),
+            api_level: Some(8),
         };
         let kept = explain(missing.clone(), Some(&enough), &LATER);
         assert_eq!(kept.next, missing.next);

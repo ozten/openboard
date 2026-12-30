@@ -28,6 +28,7 @@ mod grants;
 mod logins;
 mod reconnect;
 mod render;
+mod renewal;
 mod session;
 mod sse;
 mod target;
@@ -145,7 +146,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 format!("cannot start the async runtime: {error}"),
             )
         })?;
-    runtime.block_on(dispatch(cli, text, task_input))
+    runtime.block_on(async {
+        let done = dispatch(cli, text, task_input).await;
+        // A renewal cut off by leaving now would lose the token.
+        renewal::settle().await;
+        done
+    })
 }
 
 /// The message text: the argument, or stdin for `-` or a missing argument

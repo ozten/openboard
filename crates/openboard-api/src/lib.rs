@@ -167,13 +167,25 @@ pub const CURSOR_START: &str = "start";
 ///
 /// Level 6 adds `GET /v1/agents` and `DELETE /v1/agents/{id}` (see
 /// [`tokens::AgentList`]), and the machine a token is for.
-pub const API_LEVEL: u32 = 6;
+///
+/// Level 7 is token renewal: [`tokens::NewToken::renew_secs`],
+/// [`auth::CredentialInfo::renewable_until`], `POST /v1/tokens/renew`
+/// ([`tokens::RENEW_PATH`]) and [`RENEW_HEADER`].
+pub const API_LEVEL: u32 = 7;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
 /// Response header, on every response: the server's [`API_LEVEL`], in
 /// decimal.
 pub const API_LEVEL_HEADER: &str = "x-openboard-api-level";
+/// Response header, with the value [`RENEW_DUE`], on the answer to a
+/// request made with a renewable token that is past half of its lifetime or
+/// has expired, while renewing it would still move its expiry. Also on the
+/// refusal of a secret that was replaced by one never used, which can renew
+/// again. See [`tokens::RENEW_PATH`].
+pub const RENEW_HEADER: &str = "x-openboard-renew";
+/// The value of [`RENEW_HEADER`].
+pub const RENEW_DUE: &str = "due";
 /// Request header, on every request of a client that has one: the
 /// [`API_LEVEL`] the client was built for, in decimal. The server reads it
 /// for nothing yet and refuses nobody by it.

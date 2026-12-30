@@ -10,6 +10,8 @@
 
 #[path = "web/agents.rs"]
 mod agents;
+#[path = "web/renewal.rs"]
+mod renewal;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

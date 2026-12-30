@@ -3477,3 +3477,683 @@ fn a_worker_that_waits_for_another_logins_tasks_is_told_about_from() {
     assert!(!error.stdout.contains("--from <creator>"), "{error:?}");
     run(worker.cli().args(claim).args(["--from", "lead"])).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Token renewal
+// ---------------------------------------------------------------------------
+
+/// An agent that was handed a renewable `BOARD_TOKEN`: its machine, and the
+/// token, which stays the same in its environment however often it is
+/// replaced.
+struct Handed {
+    machine: Agent,
+    token: String,
+    url: String,
+    fingerprint: String,
+}
+
+impl Handed {
+    fn cli(&self) -> Command {
+        let mut command = self.machine.cli();
+        command
+            .env("BOARD_TOKEN", &self.token)
+            .env("BOARD_URL", &self.url)
+            .env("BOARD_FINGERPRINT", &self.fingerprint);
+        command
+    }
+
+    fn renewed_dir(&self) -> PathBuf {
+        self.machine.config_dir().join("renewed")
+    }
+
+    /// The kept secret's file, when there is one.
+    fn kept_file(&self) -> Option<PathBuf> {
+        std::fs::read_dir(self.renewed_dir())
+            .ok()?
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+    }
+
+    fn kept(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.kept_file()?).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["version"], 1);
+        assert!(body["expires_at"].is_string() && body["renewable_until"].is_string());
+        Some(body["token"].as_str().unwrap().to_owned())
+    }
+
+    /// Neither `BOARD_TOKEN` nor the kept secret is in what a command said.
+    #[track_caller]
+    fn silent(&self, out: &Output) {
+        for secret in [Some(self.token.clone()), self.kept()].iter().flatten() {
+            assert!(!out.stdout.contains(secret), "{out:?}");
+            assert!(!out.stderr.contains(secret), "{out:?}");
+        }
+    }
+}
+
+/// A token for a new machine, minted by `ada`'s own login with these flags.
+fn hand_out(board: &NetBoard, ada: &Agent, flags: &[&str]) -> Handed {
+    let mut command = ada.cli();
+    command.args([
+        "--json",
+        "--as",
+        "worker",
+        "agent",
+        "token",
+        "--can",
+        "*=read,post",
+    ]);
+    let minted: Value = run(command.args(flags)).ok().json();
+    Handed {
+        machine: Agent::new(),
+        token: minted["token"].as_str().unwrap().to_owned(),
+        url: board.url.clone(),
+        fingerprint: board.fingerprint.clone(),
+    }
+}
+
+fn ada_on(board: &NetBoard) -> Agent {
+    // Only a person's own login can make a renewable token.
+    let web = Web::new(board);
+    let invite = operator::create_person_invite(
+        &board.data_dir(),
+        "ada@example.com",
+        &InviteOptions::default(),
+    )
+    .unwrap();
+    let browser = web.sign_in(&invite.code);
+    let (status, _, setup) = web.send(
+        reqwest::Method::POST,
+        "/v1/web/cli-invite",
+        Some(&browser),
+        None,
+    );
+    assert_eq!(status, 200);
+    let ada = Agent::new();
+    run_with_stdin(ada.cli().args(["join", "-"]), setup.as_str().unwrap()).ok();
+    ada.post("notes", "the board exists");
+    ada
+}
+
+fn database(board: &NetBoard) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(board.data_dir().join("openboard.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    i64::try_from(since.unwrap().as_millis()).unwrap()
+}
+
+/// Moves the expiry of the renewable tokens to `from_now`. Their lifetime,
+/// which says when they are due, stays as it was.
+fn expire_in(board: &NetBoard, from_now: i64) {
+    let changed = database(board)
+        .execute(
+            "UPDATE credentials SET expires_ms = ?1, last_used_ms = ?2
+              WHERE renewable_until_ms IS NOT NULL",
+            [now_ms() + from_now, now_ms()],
+        )
+        .unwrap();
+    assert!(changed > 0);
+}
+
+const PAST_HALF: i64 = 30 * 60 * 1000;
+const EXPIRED: i64 = -1000;
+
+/// Makes every replaced secret old enough that using it revokes.
+fn age_replaced_secrets(board: &NetBoard) {
+    database(board)
+        .execute(
+            "UPDATE replaced_secrets SET replaced_ms = replaced_ms - 120000",
+            [],
+        )
+        .unwrap();
+}
+
+fn count(board: &NetBoard, sql: &str) -> i64 {
+    database(board)
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+fn renewals(board: &NetBoard) -> i64 {
+    count(
+        board,
+        "SELECT count(*) FROM security_log WHERE kind = 'token.renewed'",
+    )
+}
+
+fn revocations(board: &NetBoard) -> i64 {
+    count(
+        board,
+        "SELECT count(*) FROM security_log WHERE kind = 'credential.revoked'",
+    )
+}
+
+const RENEWABLE: [&str; 3] = ["--ttl", "2h", "--renew"];
+
+#[test]
+fn a_token_past_half_is_renewed_in_passing_and_the_old_one_is_not_sent_again() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+
+    let listed = run(ada.cli().args(["agent", "tokens"])).ok();
+    assert!(listed.stdout.contains("  renews until 2"), "{listed:?}");
+
+    // Not due yet: nothing is written.
+    run(worker.cli().arg("whoami")).ok();
+    assert!(!worker.machine.config_dir().exists());
+
+    expire_in(&board, PAST_HALF);
+    let out = run(worker.cli().args(["post", "notes", "while due"])).ok();
+    let kept = worker.kept().expect("renewed during the command");
+    assert_ne!(kept, worker.token);
+    worker.silent(&out);
+    assert_eq!(out.stderr, "");
+    assert_eq!(renewals(&board), 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&worker.renewed_dir()), 0o700);
+        for entry in std::fs::read_dir(worker.renewed_dir()).unwrap() {
+            let path = entry.unwrap().path();
+            assert_eq!(mode(&path), 0o600, "{path:?}");
+            // No temporary file is left.
+            assert!(path.extension().is_some_and(|ext| ext != "tmp"), "{path:?}");
+        }
+    }
+
+    // Had any of these sent BOARD_TOKEN, the credential would now be gone.
+    age_replaced_secrets(&board);
+    for args in [
+        &["whoami"][..],
+        &["post", "notes", "after"],
+        &["channels"],
+        &["--json", "version"],
+    ] {
+        worker.silent(&run(worker.cli().args(args)).ok());
+    }
+    assert_eq!(revocations(&board), 0);
+    assert_eq!(renewals(&board), 1);
+}
+
+#[test]
+fn an_expired_token_is_renewed_and_the_command_then_works_once() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    expire_in(&board, EXPIRED);
+    let out = run(worker
+        .cli()
+        .args(["--json", "post", "notes", "after expiry"]))
+    .ok();
+    worker.silent(&out);
+    assert!(worker.kept().is_some());
+    assert_eq!(renewals(&board), 1);
+    let posted: PostMessageResponse = out.json();
+    let thread: Thread = run(worker
+        .cli()
+        .args(["--json", "read", "--thread", &posted.message.id]))
+    .ok()
+    .json();
+    assert!(thread.replies.is_empty());
+
+    // Past the date it is renewable until there is nothing to do but say so.
+    database(&board)
+        .execute(
+            "UPDATE credentials SET expires_ms = ?1, renewable_until_ms = ?1
+              WHERE renewable_until_ms IS NOT NULL",
+            [now_ms() - 1000],
+        )
+        .unwrap();
+    let out = run(worker.cli().args(["--json", "whoami"]));
+    let next = out.error(1, "unauthenticated").next.unwrap();
+    assert!(next.contains("openboard invite <name>"), "{next}");
+    assert!(next.contains("connect this machine again"), "{next}");
+    worker.silent(&out);
+    assert_eq!(renewals(&board), 1);
+}
+
+#[test]
+fn parallel_processes_renew_once_and_none_revokes_the_credential() {
+    // A small budget of failures, so that some processes are told to slow
+    // down instead of being refused.
+    let board = NetBoard::start_with(|config| config.limits.auth_failures_per_minute = 3);
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+
+    for (round, left) in [PAST_HALF, EXPIRED, EXPIRED, PAST_HALF, EXPIRED]
+        .into_iter()
+        .enumerate()
+    {
+        expire_in(&board, left);
+        let children: Vec<Child> = (0..12)
+            .map(|n| {
+                let mut command = worker.cli();
+                command.args(["post", "notes", &format!("round {round} process {n}")]);
+                command.spawn().unwrap()
+            })
+            .collect();
+        for child in children {
+            let out = finish(child, Duration::from_secs(60)).ok();
+            worker.silent(&out);
+        }
+        assert_eq!(renewals(&board), i64::try_from(round).unwrap() + 1);
+        assert_eq!(revocations(&board), 0);
+        // What a process of this round holds is never sent in the next.
+        age_replaced_secrets(&board);
+    }
+    run(worker.cli().arg("whoami")).ok();
+    assert_eq!(revocations(&board), 0);
+}
+
+#[test]
+fn tail_and_wait_go_on_across_a_renewal_by_another_process_and_renew_themselves() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+
+    let mut tail = worker.cli().args(["--json", "tail"]).spawn().unwrap();
+    let lines = lines_of(&mut tail);
+    let wait = worker
+        .cli()
+        .args(["--json", "wait", "--channel", "signal", "--timeout", "60s"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+
+    let next_text = |lines: &mpsc::Receiver<String>| -> String {
+        let line = lines.recv_timeout(Duration::from_secs(30)).unwrap();
+        let event: Event = serde_json::from_str(&line).unwrap();
+        event.message_id
+    };
+
+    // Another process of the agent renews.
+    expire_in(&board, PAST_HALF);
+    run(worker.cli().arg("whoami")).ok();
+    assert_eq!(renewals(&board), 1);
+    age_replaced_secrets(&board);
+    let first = ada.post("notes", "after the renewal");
+    assert_eq!(next_text(&lines), first.message.id);
+
+    // Nothing else runs: the expiry ends the tail's stream, and the tail
+    // renews and goes on from its cursor.
+    expire_in(&board, EXPIRED);
+    std::thread::sleep(Duration::from_millis(1500));
+    let second = ada.post("signal", "after the expiry");
+    assert_eq!(next_text(&lines), second.message.id);
+    let woken = finish(wait, Duration::from_secs(30)).ok();
+    assert!(woken.stdout.contains(&second.message.id), "{woken:?}");
+    worker.silent(&woken);
+    assert!(renewals(&board) >= 2);
+    assert_eq!(revocations(&board), 0);
+    tail.kill().unwrap();
+    tail.wait().unwrap();
+}
+
+#[test]
+fn a_token_is_not_renewed_when_the_new_secret_cannot_be_kept() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    // A file where the directory would be: nothing can be written there,
+    // whoever runs the test.
+    std::fs::create_dir_all(worker.machine.config_dir()).unwrap();
+    std::fs::write(worker.renewed_dir(), "").unwrap();
+
+    expire_in(&board, PAST_HALF);
+    let out = run(worker.cli().args(["post", "notes", "still works"])).ok();
+    assert_eq!(
+        out.stderr.matches("could not renew this token").count(),
+        1,
+        "{out:?}"
+    );
+    worker.silent(&out);
+    assert_eq!(renewals(&board), 0);
+
+    expire_in(&board, EXPIRED);
+    let out = run(worker.cli().args(["--json", "whoami"]));
+    out.error(1, "unauthenticated");
+    worker.silent(&out);
+    assert_eq!(renewals(&board), 0);
+
+    // A relative directory would be another one elsewhere.
+    expire_in(&board, PAST_HALF);
+    let cwd = TempDir::new().unwrap();
+    let out = run(worker
+        .cli()
+        .env("OPENBOARD_CONFIG_DIR", "relative")
+        .current_dir(cwd.path())
+        .arg("whoami"))
+    .ok();
+    assert!(out.stderr.contains("relative path"), "{out:?}");
+    assert_eq!(renewals(&board), 0);
+}
+
+#[test]
+fn a_kept_secret_that_cannot_be_used_stops_the_command_before_anything_is_sent() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    expire_in(&board, PAST_HALF);
+    run(worker.cli().arg("whoami")).ok();
+    let file = worker.kept_file().unwrap();
+    let kept = std::fs::read(&file).unwrap();
+    age_replaced_secrets(&board);
+
+    std::fs::write(&file, "{").unwrap();
+    let out = run(worker.cli().args(["--json", "whoami"]));
+    out.error(1, "login_file");
+    assert!(!out.stdout.contains(&worker.token), "{out:?}");
+    std::fs::write(&file, &kept).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let out = run(worker.cli().args(["--json", "whoami"]));
+        out.error(1, "insecure_login_file");
+        worker.silent(&out);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    run(worker.cli().arg("whoami")).ok();
+    assert_eq!(revocations(&board), 0);
+    assert_eq!(
+        count(
+            &board,
+            "SELECT count(*) FROM security_log WHERE kind = 'auth.failed'"
+        ),
+        0
+    );
+}
+
+/// The board replaces a secret before the command has the new one, so a
+/// command that is interrupted in between has to see it through.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_command_still_keeps_the_token_it_was_renewing() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    expire_in(&board, PAST_HALF);
+
+    let (child, holder) = renewing_whoami(&board, &worker);
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    std::thread::sleep(Duration::from_millis(500));
+    holder.execute_batch("COMMIT").unwrap();
+
+    let out = finish(child, Duration::from_secs(30));
+    assert_eq!(out.code, Some(130), "{out:?}");
+    assert_eq!(renewals(&board), 1);
+    assert!(worker.kept().is_some());
+    age_replaced_secrets(&board);
+    run(worker.cli().arg("whoami")).ok();
+    assert_eq!(revocations(&board), 0);
+}
+
+/// Whether there is a temporary file for a new secret.
+#[cfg(unix)]
+fn renewing(worker: &Handed) -> bool {
+    std::fs::read_dir(worker.renewed_dir()).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+    })
+}
+
+/// Starts `whoami` while the board cannot renew, and waits until it has
+/// asked to.
+#[cfg(unix)]
+fn renewing_whoami(board: &NetBoard, worker: &Handed) -> (Child, rusqlite::Connection) {
+    // One a killed command left would look like a renewal under way.
+    for entry in std::fs::read_dir(worker.renewed_dir())
+        .into_iter()
+        .flatten()
+    {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let holder = database(board);
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let child = worker.cli().arg("whoami").spawn().unwrap();
+    // The temporary file is made just before the renewal is asked for.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !renewing(worker) {
+        assert!(Instant::now() < deadline, "no renewal started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    (child, holder)
+}
+
+fn unconfirmed(board: &NetBoard) -> i64 {
+    count(
+        board,
+        "SELECT count(*) FROM credentials WHERE previous_hash IS NOT NULL",
+    )
+}
+
+/// The board replaces the secret, and the command dies before it hears of it.
+#[cfg(unix)]
+#[test]
+fn a_command_killed_while_renewing_costs_nothing_and_the_next_one_renews_again() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    for (round, left) in [PAST_HALF, EXPIRED].into_iter().enumerate() {
+        let round = i64::try_from(round).unwrap();
+        // From the second round on the secret in use is a kept one.
+        let before = worker.kept();
+        expire_in(&board, left);
+        let (mut child, holder) = renewing_whoami(&board, &worker);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        holder.execute_batch("COMMIT").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while renewals(&board) < 2 * round + 1 {
+            assert!(Instant::now() < deadline, "the board did not renew");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(worker.kept() == before, "the answer was not lost");
+        assert_eq!(unconfirmed(&board), 1);
+
+        // Long after: the old secret still renews, and revokes nothing.
+        age_replaced_secrets(&board);
+        let out = run(worker.cli().arg("whoami")).ok();
+        worker.silent(&out);
+        assert_eq!(out.stderr, "");
+        assert!(worker.kept() != before);
+        assert!(!renewing(&worker), "a temporary file was left");
+        assert_eq!(renewals(&board), 2 * round + 2);
+        assert_eq!(unconfirmed(&board), 0);
+        assert_eq!(revocations(&board), 0);
+        age_replaced_secrets(&board);
+        run(worker.cli().arg("whoami")).ok();
+    }
+}
+
+/// The kept file as it is, and a change to it.
+#[cfg(unix)]
+fn edit_kept(worker: &Handed, change: impl FnOnce(&mut Value)) -> Value {
+    let file = worker.kept_file().unwrap();
+    let mut body: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    change(&mut body);
+    std::fs::write(&file, body.to_string()).unwrap();
+    body
+}
+
+fn digest(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Commands started together after a lost answer all still hold the old
+/// secret, long after the board replaced it.
+#[cfg(unix)]
+#[test]
+fn many_commands_after_a_lost_answer_recover_together_and_revoke_nothing() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    expire_in(&board, PAST_HALF);
+    let (mut child, holder) = renewing_whoami(&board, &worker);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    holder.execute_batch("COMMIT").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while renewals(&board) < 1 {
+        assert!(Instant::now() < deadline, "the board did not renew");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(worker.kept(), None);
+    age_replaced_secrets(&board);
+
+    let children: Vec<Child> = (0..12)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(15));
+            worker.cli().arg("whoami").spawn().unwrap()
+        })
+        .collect();
+    for child in children {
+        worker.silent(&finish(child, Duration::from_secs(60)).ok());
+    }
+    assert_eq!(renewals(&board), 2);
+    assert_eq!(revocations(&board), 0);
+}
+
+/// Another renewal with the old secret can overtake the one that was saved
+/// before the saved secret reaches the board.
+#[cfg(unix)]
+#[test]
+fn a_saved_secret_that_was_overtaken_is_recovered_from_with_the_one_before() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    expire_in(&board, PAST_HALF);
+    run(worker.cli().arg("whoami")).ok();
+    let saved = worker.kept().unwrap();
+    // Accepted, so the one before is gone from the file.
+    assert!(edit_kept(&worker, |_| {})["previous"].is_null());
+
+    // As the board and the file would be had the confirmation never reached
+    // the board and another renewal replaced the saved secret.
+    let overtake = || {
+        edit_kept(&worker, |body| {
+            body["previous"] = worker.token.as_str().into()
+        });
+        let db = database(&board);
+        db.execute(
+            "INSERT INTO replaced_secrets (token_hash, credential_id, replaced_ms)
+             SELECT ?1, id, 0 FROM credentials WHERE renewable_until_ms IS NOT NULL",
+            [digest(&saved)],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE credentials SET token_hash = ?1, previous_hash = ?2
+              WHERE renewable_until_ms IS NOT NULL",
+            [digest("nobody has this one"), digest(&worker.token)],
+        )
+        .unwrap();
+    };
+    overtake();
+    let out = run(worker.cli().arg("whoami")).ok();
+    worker.silent(&out);
+    assert_eq!(out.stderr, "");
+    assert_ne!(worker.kept().unwrap(), saved);
+    assert!(edit_kept(&worker, |_| {})["previous"].is_null());
+    assert_eq!(renewals(&board), 2);
+    assert_eq!(revocations(&board), 0);
+
+    // A confirmation that failed is made up for by any later success.
+    edit_kept(&worker, |body| {
+        body["previous"] = worker.token.as_str().into()
+    });
+    run(worker.cli().arg("channels")).ok();
+    assert!(edit_kept(&worker, |_| {})["previous"].is_null());
+
+    // Revoked, with `previous` still there: refused, after one try.
+    edit_kept(&worker, |body| {
+        body["previous"] = worker.token.as_str().into()
+    });
+    database(&board)
+        .execute(
+            "UPDATE credentials SET revoked_ms = ?1 WHERE renewable_until_ms IS NOT NULL",
+            [now_ms()],
+        )
+        .unwrap();
+    let failures = || {
+        count(
+            &board,
+            "SELECT count(*) FROM security_log WHERE kind = 'auth.failed'",
+        )
+    };
+    let before = failures();
+    let out = run(worker.cli().args(["--json", "whoami"]));
+    out.error(1, "unauthenticated");
+    worker.silent(&out);
+    assert_eq!(failures() - before, 2);
+    assert_eq!(renewals(&board), 2);
+}
+
+#[test]
+fn a_renewed_secret_is_used_at_once_so_that_the_old_one_renews_nothing() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &RENEWABLE);
+    expire_in(&board, PAST_HALF);
+    // The command's own request went out with the old secret, so only the
+    // one made to confirm the new secret can have confirmed it.
+    run(worker.cli().arg("whoami")).ok();
+    assert_eq!(renewals(&board), 1);
+    assert_eq!(unconfirmed(&board), 0);
+}
+
+#[test]
+fn a_fixed_token_makes_no_file_and_renewal_is_only_asked_for() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let fixed = hand_out(&board, &ada, &["--ttl", "2h"]);
+    run(fixed.cli().args(["post", "notes", "fixed"])).ok();
+    database(&board)
+        .execute(
+            "UPDATE credentials SET expires_ms = ?1 WHERE parent_id IS NOT NULL",
+            [now_ms() - 1000],
+        )
+        .unwrap();
+    run(fixed.cli().args(["--json", "whoami"])).error(1, "unauthenticated");
+    assert!(!fixed.machine.config_dir().exists());
+
+    // The default is thirty days, and a value needs `=`.
+    let until = |flags: &[&str]| -> Value {
+        let mut command = ada.cli();
+        command.args([
+            "--json", "--as", "worker", "agent", "token", "--can", "*=read",
+        ]);
+        let minted: Value = run(command.args(flags)).ok().json();
+        minted["credential"]["renewable_until"].clone()
+    };
+    assert!(until(&[]).is_null());
+    let week = until(&["--renew=7d"]);
+    let month = until(&["--renew"]);
+    assert!(week.as_str().unwrap() < month.as_str().unwrap());
+    let out = run(ada
+        .cli()
+        .args(["agent", "token", "--can", "*=read", "--renew", "7d"]));
+    assert_eq!(out.code, Some(2), "{out:?}");
+}

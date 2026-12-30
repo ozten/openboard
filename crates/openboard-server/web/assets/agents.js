@@ -13,6 +13,9 @@ const DAY = 24 * HOUR;
 /** The lifetimes offered, up to the longest the operator allows. */
 const LIFETIMES = [HOUR, 8 * HOUR, DAY, 7 * DAY, 30 * DAY, 90 * DAY];
 const DEFAULT_LIFETIME = 8 * HOUR;
+/** How long a token may be offered to renew itself, under the same limit. */
+const RENEWALS = [7 * DAY, 30 * DAY, 90 * DAY];
+const DEFAULT_RENEWAL = 30 * DAY;
 /** At most this many channels are offered as buttons. */
 const MAX_SUGGESTIONS = 12;
 
@@ -30,9 +33,9 @@ function durationText(seconds) {
   return seconds >= 60 ? plural(Math.floor(seconds / 60), "minute") : plural(seconds, "second");
 }
 
-/** The lifetimes a person may choose under the operator's limit. */
-function lifetimes(max) {
-  const allowed = LIFETIMES.filter((seconds) => seconds < max);
+/** Those of `offered` a person may choose under the operator's limit. */
+function upTo(offered, max) {
+  const allowed = offered.filter((seconds) => seconds < max);
   return [...allowed, max];
 }
 
@@ -92,6 +95,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     suggestions: byId("agent-channel-suggestions"),
     verbs: byId("agent-verbs"),
     lifetime: byId("agent-lifetime"),
+    renew: byId("agent-renew"),
+    renewHint: byId("agent-renew-hint"),
     formError: byId("agent-form-error"),
     cancel: byId("agent-cancel"),
     result: byId("agent-result"),
@@ -105,6 +110,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   let listing = null;
   /** The board the form connects to. It stays the same while the form is open. */
   let board = null;
+  /** The renewal the person wants, kept while the lifetime rules it out. */
+  let renewal = 0;
   /** What is asking to be confirmed: an agent's or a token's ID. */
   let confirming = null;
   /** True while a token is being minted: closing now would lose it. */
@@ -271,8 +278,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
       h(
         "p",
         { class: "hint" },
-        "Ends ",
-        timeElement(credential.expires_at, "clock"),
+        credential.renewable_until ? "Renews until " : "Ends ",
+        timeElement(credential.renewable_until || credential.expires_at, "clock"),
         credential.last_used_at ? " · Last used " : " · Never used",
         credential.last_used_at && timeElement(credential.last_used_at, "relative"),
       ),
@@ -368,6 +375,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.name.value = agent ? agent.name : "";
     el.name.readOnly = Boolean(agent);
     fillLifetimes();
+    fillRenewals();
     fillSuggestions();
     if (agent) {
       copyScope(agent);
@@ -376,12 +384,53 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     (agent ? el.machine : el.name).focus();
   }
 
+  function durationOption(seconds) {
+    return h("option", { value: seconds, text: durationText(seconds) });
+  }
+
   function fillLifetimes() {
     const max = listing.max_ttl_secs;
-    el.lifetime.replaceChildren(
-      ...lifetimes(max).map((seconds) => h("option", { value: seconds, text: durationText(seconds) })),
-    );
+    el.lifetime.replaceChildren(...upTo(LIFETIMES, max).map(durationOption));
     el.lifetime.value = String(Math.min(DEFAULT_LIFETIME, max));
+  }
+
+  function fillRenewals() {
+    const max = listing.max_ttl_secs;
+    el.renew.replaceChildren(
+      h("option", { value: 0, text: "Does not renew" }),
+      ...upTo(RENEWALS, max).map(durationOption),
+    );
+    renewal = Math.min(DEFAULT_RENEWAL, max);
+    offerRenewals();
+  }
+
+  /**
+   * The board refuses a renewal that is not longer than the lifetime, so
+   * only longer ones can be chosen.
+   */
+  function offerRenewals() {
+    const lifetime = Number(el.lifetime.value);
+    const options = [...el.renew.options].slice(1);
+    for (const option of options) {
+      option.disabled = Number(option.value) <= lifetime;
+    }
+    el.renew.disabled = options.every((option) => option.disabled);
+    el.renew.value = String(renewal > lifetime ? renewal : 0);
+    explainRenewal();
+  }
+
+  function explainRenewal() {
+    if (el.renew.disabled) {
+      el.renewHint.textContent = "A token that lasts this long cannot renew.";
+    } else if (el.renew.value === "0") {
+      el.renewHint.textContent = "Its token ends for good when its time is up.";
+    } else {
+      el.renewHint.textContent =
+        "The openboard command renews the token while the agent runs. " +
+        "Do not give the pasted token to other tools to use on their own: " +
+        "once it has been renewed, using the old one revokes the agent's token. " +
+        "A container that loses its files should not use a renewing token.";
+    }
   }
 
   /** A button for each top-level part of the board, and one for all of it. */
@@ -446,10 +495,14 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
         .filter((box) => box.checked)
         .map((box) => box.value)
         .join(",");
+      const lifetime = Number(el.lifetime.value);
+      const renew = Number(el.renew.value);
       return {
         board,
         can: patterns.map((pattern) => `${pattern}=${verbs}`),
-        ttl_secs: Number(el.lifetime.value),
+        ttl_secs: lifetime,
+        // Left out of the request when the token does not renew.
+        renew_secs: renew > lifetime ? renew : undefined,
         profile: name,
         machine,
       };
@@ -515,6 +568,11 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   el.cancel.addEventListener("click", backToList);
   el.done.addEventListener("click", backToList);
   el.copy.addEventListener("click", copy);
+  el.lifetime.addEventListener("change", offerRenewals);
+  el.renew.addEventListener("change", () => {
+    renewal = Number(el.renew.value);
+    explainRenewal();
+  });
   el.dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
     if (!minting) {

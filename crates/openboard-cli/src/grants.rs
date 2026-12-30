@@ -205,6 +205,9 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
         if let Some(machine) = &credential.machine {
             line.push_str(&format!("  on {}", render::safe(machine)));
         }
+        if let Some(until) = &credential.renewable_until {
+            line.push_str(&format!("  renews until {}", render::safe(until)));
+        }
         line
     }
 
@@ -225,6 +228,7 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                     ttl_secs: args.ttl.map(|ttl| ttl.as_secs().max(1)),
                     profile: ctx.global.profile.clone().filter(|p| !p.is_empty()),
                     machine: args.machine.clone(),
+                    renew_secs: args.renew.map(|renew| renew.as_secs()),
                 })
                 .await?;
             // A board older than API level 6 ignores the label.
@@ -232,6 +236,13 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                 eprintln!(
                     "openboard: the board is too old to keep a machine label, so this token has \
                      none"
+                );
+            }
+            // One older than API level 7 ignores what was asked.
+            if args.renew.is_some() && minted.info.credential.renewable_until.is_none() {
+                eprintln!(
+                    "openboard: the board is too old to make a renewable token, so this one ends \
+                     when it expires"
                 );
             }
             #[derive(serde::Serialize)]

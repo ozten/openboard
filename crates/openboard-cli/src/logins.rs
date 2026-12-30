@@ -27,7 +27,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -159,45 +159,14 @@ impl Store {
     }
 
     pub fn load_from(path: PathBuf) -> Result<Self, Failure> {
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    path,
-                    logins: Vec::new(),
-                })
-            }
-            Err(error) => return Err(io_failure("read", &path, &error)),
+        let insecure_next = "ask each board's operator to revoke your credential and invite you \
+                             again";
+        let Some(text) = read_private(&path, "login file", insecure_next)? else {
+            return Ok(Self {
+                path,
+                logins: Vec::new(),
+            });
         };
-        // Checked on the open file, so it is the file that is then read.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = file
-                .metadata()
-                .map_err(|error| io_failure("read", &path, &error))?
-                .permissions()
-                .mode()
-                & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(Failure::new(
-                    codes::INSECURE_LOGIN_FILE,
-                    format!(
-                        "refusing to use the login file {}: its mode is {mode:04o}, so other \
-                         users on this machine can access the tokens in it",
-                        path.display()
-                    ),
-                )
-                .next(format!(
-                    "run `chmod 600 {}`; if anyone else may have read it, ask each board's \
-                     operator to revoke your credential and invite you again",
-                    crate::shell_quote(&path.display().to_string())
-                )));
-            }
-        }
-        let mut text = String::new();
-        file.read_to_string(&mut text)
-            .map_err(|error| io_failure("read", &path, &error))?;
         // The parser's own message can quote a value from the file, which
         // may be a token. Only the position is passed on.
         let damaged = |line: usize, column: usize| {
@@ -295,9 +264,62 @@ impl Store {
             logins: self.logins.clone(),
         })
         .map_err(|_| Failure::new(codes::LOGIN_FILE, "cannot encode the login file"))?;
-        let temp = self
-            .dir()
-            .join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
+        Replacement::begin(&self.path)?.commit(body)
+    }
+}
+
+/// Reads a file that holds tokens. `None` when there is no such file. One
+/// that its group or anyone else can access is refused; `then` says what to
+/// do if someone else may have read it. `what` names the file in errors.
+pub(crate) fn read_private(path: &Path, what: &str, then: &str) -> Result<Option<String>, Failure> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_failure("read", path, &error)),
+    };
+    // Checked on the open file, so it is the file that is then read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(|error| io_failure("read", path, &error))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(Failure::new(
+                codes::INSECURE_LOGIN_FILE,
+                format!(
+                    "refusing to use the {what} {}: its mode is {mode:04o}, so other users on \
+                     this machine can access the tokens in it",
+                    path.display()
+                ),
+            )
+            .next(format!(
+                "run `chmod 600 {}`; if anyone else may have read it, {then}",
+                crate::shell_quote(&path.display().to_string())
+            )));
+        }
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| io_failure("read", path, &error))?;
+    Ok(Some(text))
+}
+
+/// The next contents of a file that holds tokens: a private temporary file
+/// beside it, which replaces it atomically. Removed if it never does.
+pub(crate) struct Replacement {
+    file: File,
+    temp: PathBuf,
+    path: PathBuf,
+}
+
+impl Replacement {
+    pub(crate) fn begin(path: &Path) -> Result<Self, Failure> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
         match std::fs::remove_file(&temp) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -306,16 +328,44 @@ impl Store {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         private(&mut options);
-        let written = options.open(&temp).and_then(|mut file| {
-            file.write_all(&body)?;
-            file.write_all(b"\n")?;
-            file.sync_all()
-        });
-        let moved = written.and_then(|()| std::fs::rename(&temp, &self.path));
-        moved.map_err(|error| {
-            let _ = std::fs::remove_file(&temp);
-            io_failure("write", &self.path, &error)
+        let file = options
+            .open(&temp)
+            .map_err(|error| io_failure("write", path, &error))?;
+        Ok(Self {
+            file,
+            temp,
+            path: path.to_path_buf(),
         })
+    }
+
+    /// Takes up `bytes` of disk space now, so that a full disk is found
+    /// before anything depends on the write.
+    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<(), Failure> {
+        self.file
+            .write_all(&vec![b' '; bytes])
+            .and_then(|()| self.file.sync_all())
+            .map_err(|error| io_failure("write", &self.path, &error))
+    }
+
+    pub(crate) fn commit(mut self, mut body: Vec<u8>) -> Result<(), Failure> {
+        body.push(b'\n');
+        // Over what was reserved, in place, and then cut to length.
+        self.file
+            .rewind()
+            .and_then(|()| self.file.write_all(&body))
+            .and_then(|()| self.file.set_len(body.len() as u64))
+            .and_then(|()| self.file.sync_all())
+            .and_then(|()| std::fs::rename(&self.temp, &self.path))
+            // The new name is on disk only once its directory is.
+            .and_then(|()| sync_parent(&self.path))
+            .map_err(|error| io_failure("write", &self.path, &error))
+    }
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        // Gone already once it has replaced the file.
+        let _ = std::fs::remove_file(&self.temp);
     }
 }
 
@@ -330,6 +380,36 @@ pub(crate) fn private(options: &mut OpenOptions) {
     let _ = options;
 }
 
+/// Writes the directory that holds `path` to disk, on Unix, so that a file
+/// or directory just made there outlasts a crash. A filesystem that cannot
+/// do this for a directory is left to its own devices.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        match File::open(parent)?.sync_all() {
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::Unsupported
+                ) =>
+            {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Creates the configuration directory, private to its owner on Unix. An
 /// existing directory is left as it is; the file's own mode protects it.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<(), Failure> {
@@ -340,9 +420,16 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), Failure> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
+    let existed = dir.is_dir();
     builder
         .create(dir)
-        .map_err(|error| io_failure("create", dir, &error))
+        .map_err(|error| io_failure("create", dir, &error))?;
+    if !existed {
+        // A parent that may be written but not read cannot be synced, and
+        // that is no reason to refuse to use the directory.
+        let _ = sync_parent(dir);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

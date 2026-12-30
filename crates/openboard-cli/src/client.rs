@@ -8,10 +8,12 @@
 //! request, once it has proved it is the board: by its pinned certificate,
 //! or, when no fingerprint is known for it, by a certificate for its host
 //! name that this machine's certificate authorities vouch for (see
-//! [`crate::tls`]).
+//! [`crate::tls`]). A token from the environment is sent as last renewed (see
+//! [`crate::renewal`]).
 
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use openboard_api::auth::{parse_fingerprint, token_audience, JoinRequest, JoinResponse, WhoAmI};
@@ -23,15 +25,18 @@ use openboard_api::{
     codes as api_codes, BoardList, ChannelList, EditMessageRequest, ErrorBody, EventsQuery,
     EventsResponse, Health, LabelsRequest, Message, PostMessageRequest, PostMessageResponse,
     Thread, ThreadList, ThreadsQuery, API_LEVEL, CLIENT_API_LEVEL_HEADER, PROFILE_HEADER,
+    RENEW_DUE, RENEW_HEADER,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::{Method, RequestBuilder, Response, Url};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 
 use crate::compat::{self, Requirement, Seen, ServerInfo, GRANTS, PRESENCE, TASKS};
 use crate::error::{codes, Failure};
 use crate::logins::Secret;
-use crate::target::{bad_url, Target};
+use crate::render;
+use crate::renewal::{self, bearer, Keeper, Present};
+use crate::target::{bad_url, Origin, Target};
 use crate::tls::{self, Distrust, Refusal, Trust, Verdict};
 
 /// What to do when a board no longer accepts a login.
@@ -45,6 +50,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extra time allowed on top of a long-poll's own wait.
 const LONG_POLL_GRACE: Duration = Duration::from_secs(30);
+/// How long renewing a token may take.
+pub const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the first use of a renewed token may take.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Client {
     http: reqwest::Client,
@@ -57,10 +66,30 @@ pub struct Client {
     fingerprint: Option<String>,
     /// What the certificate verifier decided, for error reports.
     verdict: Arc<Verdict>,
+    /// The current secret of a token from the environment, which a renewal
+    /// replaces; see [`crate::renewal`]. `None` for a stored login.
+    keeper: Option<Keeper>,
+    /// Whether the token came from `BOARD_TOKEN`.
+    from_env: bool,
+    /// Whether a failed renewal has been reported.
+    renewal_noted: AtomicBool,
     /// See [`Target::assumed`].
     assumed: bool,
     /// What the board has said about its version in this invocation.
     seen: Seen,
+}
+
+/// Whether the board refused the request before doing anything with it.
+fn refused(response: &Response) -> bool {
+    matches!(response.status().as_u16(), 401 | 429)
+}
+
+/// Whether the board says the token is due for renewal.
+fn due(response: &Response) -> bool {
+    response
+        .headers()
+        .get(RENEW_HEADER)
+        .is_some_and(|value| value.as_bytes() == RENEW_DUE.as_bytes())
 }
 
 /// A write to one existing message, for choosing the hint when it fails.
@@ -155,6 +184,13 @@ impl Client {
             base,
             board: board.to_owned(),
             profile: profile.map(str::to_owned),
+            keeper: token
+                .as_ref()
+                .filter(|_| target.origin == Origin::Env)
+                .cloned()
+                .and_then(Keeper::new),
+            from_env: target.origin == Origin::Env,
+            renewal_noted: AtomicBool::new(false),
             token,
             fingerprint: target.fingerprint.clone().filter(|_| network),
             verdict,
@@ -217,24 +253,159 @@ impl Client {
             request = request.header(PROFILE_HEADER, profile);
         }
         if let (Some(token), true) = (&self.token, self.is_network()) {
-            let mut value =
-                reqwest::header::HeaderValue::try_from(format!("Bearer {}", token.expose()))
-                    // A token with characters no header can carry is no token; the
-                    // board will answer `unauthenticated`.
-                    .unwrap_or_else(|_| {
-                        reqwest::header::HeaderValue::from_static("Bearer invalid")
-                    });
-            value.set_sensitive(true);
-            request = request.header(AUTHORIZATION, value);
+            request = request.header(AUTHORIZATION, bearer(token));
         }
         request
     }
 
+    /// Sends `request` with the token as it is now, and renews it when the
+    /// board says it is due.
+    ///
+    /// A 401 is refused before routing, and so is a 429 from the failure
+    /// limiter, so a request of any method is safe to send again. It is, at
+    /// most once with the secret another process has renewed to, and once
+    /// after renewing here.
+    async fn exchange(&self, request: RequestBuilder) -> Result<Response, Failure> {
+        let mut request = request.build().map_err(|error| self.transport(&error))?;
+        let execute = |request| async {
+            self.http
+                .execute(request)
+                .await
+                .map_err(|error| self.transport(&error))
+        };
+        let Some(keeper) = &self.keeper else {
+            return execute(request).await;
+        };
+        // In place of the header `request` put on it: `BOARD_TOKEN` is not
+        // sent once it has been replaced.
+        let mut sent = keeper.current()?;
+        request.headers_mut().insert(AUTHORIZATION, bearer(&sent));
+        let spare = request.try_clone();
+        // The same request with another secret.
+        let with = |token: &Secret| {
+            let mut request = spare.as_ref()?.try_clone()?;
+            request.headers_mut().insert(AUTHORIZATION, bearer(token));
+            Some(request)
+        };
+        let mut response = execute(request).await?;
+        if refused(&response) {
+            let mut newer = Some(keeper.current()?).filter(|current| *current != sent);
+            if newer.is_none() {
+                // Another process may have renewed and not yet written.
+                keeper.wait_for_renewal().await;
+                newer = Some(keeper.current()?).filter(|current| *current != sent);
+            }
+            if let Some(token) = newer {
+                if let Some(request) = with(&token) {
+                    sent = token;
+                    response = execute(request).await?;
+                }
+            }
+        }
+        // Also after sending again: a request held open across a renewal
+        // ends with a secret that has itself expired since.
+        let renew_with = if due(&response) {
+            refused(&response).then_some(Present::Current)
+        } else {
+            // A saved secret the board never accepted, and now refuses:
+            // another renewal overtook it.
+            (response.status() == StatusCode::UNAUTHORIZED && keeper.previous().is_some())
+                .then_some(Present::Previous)
+        };
+        if let Some(present) = renew_with {
+            let token = self
+                .renew(keeper, &sent, present, renewal::WAIT_FOR_RENEWAL)
+                .await;
+            if let Some(token) = token {
+                if let Some(request) = with(&token) {
+                    sent = token;
+                    response = execute(request).await?;
+                }
+            }
+        }
+        if response.status().is_success() {
+            keeper.accepted(&sent).await;
+        }
+        if renew_with.is_none() && due(&response) && !refused(&response) {
+            // Without waiting: if another process is at it, there is nothing
+            // to do here.
+            self.renew(keeper, &sent, Present::Current, Duration::ZERO)
+                .await;
+        }
+        Ok(response)
+    }
+
+    /// Renews the token whose secret is `sent`, and returns the secret to
+    /// use now, if there is one. A failure never fails the command: it is
+    /// reported once, on stderr.
+    async fn renew(
+        &self,
+        keeper: &Keeper,
+        sent: &Secret,
+        present: Present,
+        wait: Duration,
+    ) -> Option<Secret> {
+        // A renewal gives the board a say in what this agent sends from now
+        // on, so it is asked only of a board known to be the token's: the one
+        // the token names, or the one whose certificate is pinned.
+        let named = token_audience(sent.expose());
+        let here = self.base.origin();
+        let at_home = named
+            .as_deref()
+            .and_then(|named| Url::parse(named).ok())
+            .is_some_and(|named| named.origin() == here);
+        if !at_home && self.fingerprint.is_none() {
+            self.note_renewal(&format!(
+                "the token names {}, not {}; set BOARD_URL to the board it names, or pin the \
+                 board with BOARD_FINGERPRINT",
+                named.as_deref().map_or("no board".to_owned(), render::safe),
+                here.ascii_serialization()
+            ));
+            return None;
+        }
+        // Without the profile header: a renewal is the token's own, and a
+        // token bound to a profile refuses any other.
+        let request = self
+            .http
+            .post(self.root(&["tokens", "renew"]))
+            .header(CLIENT_API_LEVEL_HEADER, API_LEVEL.to_string())
+            .timeout(RENEW_TIMEOUT)
+            .build()
+            .ok()?;
+        let confirm = self
+            .http
+            .get(self.root(&["whoami"]))
+            .header(CLIENT_API_LEVEL_HEADER, API_LEVEL.to_string())
+            .timeout(CONFIRM_TIMEOUT)
+            .build()
+            .ok()?;
+        let (keeper, http, sent) = (keeper.clone(), self.http.clone(), sent.clone());
+        // In a task of its own, which goes on if this request is given up.
+        let guard = renewal::in_flight().await;
+        let renewal = tokio::spawn(async move {
+            let _guard = guard;
+            keeper
+                .renew(&http, request, confirm, &sent, present, wait)
+                .await
+        });
+        match renewal.await.ok()? {
+            Ok(token) => token,
+            Err(reason) => {
+                self.note_renewal(&reason);
+                None
+            }
+        }
+    }
+
+    /// Says on stderr, once, why the token was not renewed.
+    fn note_renewal(&self, reason: &str) {
+        if !self.renewal_noted.swap(true, Ordering::AcqRel) {
+            eprintln!("openboard: could not renew this token: {reason}");
+        }
+    }
+
     async fn send(&self, request: RequestBuilder) -> Result<Response, Failure> {
-        let response = request
-            .send()
-            .await
-            .map_err(|error| self.transport(&error))?;
+        let response = self.exchange(request).await?;
         // Every answer says which version of the board gave it.
         self.seen.record(response.headers());
         if response.status().is_success() {
@@ -320,19 +491,26 @@ impl Client {
                 )
             }),
             api_codes::IDEMPOTENCY_CONFLICT => Some("use a new --key for a new message".to_owned()),
-            api_codes::UNAUTHENTICATED => Some(match self.other_audience() {
-                // It may still be this board under another of its addresses,
-                // so the other reasons stay possible.
-                Some((audience, base)) => format!(
-                    "this login is not accepted: its token was made for the board at \
+            api_codes::UNAUTHENTICATED => Some({
+                let owner = if self.from_env {
+                    ", or ask the token's owner to connect this machine again"
+                } else {
+                    ""
+                };
+                match self.other_audience() {
+                    // It may still be this board under another of its addresses,
+                    // so the other reasons stay possible.
+                    Some((audience, base)) => format!(
+                        "this login is not accepted: its token was made for the board at \
                      {audience}, not {base}; if that is the board you meant, set BOARD_URL (or \
                      --url) to it. If {base} is, the token was revoked or has expired, or the \
-                     board's URL has changed; {NEW_INVITE_HINT}"
-                ),
-                None => format!(
-                    "this login is not accepted (any more): it was revoked, has expired or is \
-                     not for this board; {NEW_INVITE_HINT}"
-                ),
+                     board's URL has changed; {NEW_INVITE_HINT}{owner}"
+                    ),
+                    None => format!(
+                        "this login is not accepted (any more): it was revoked, has expired or is \
+                     not for this board; {NEW_INVITE_HINT}{owner}"
+                    ),
+                }
             }),
             api_codes::INVITE_INVALID => Some(
                 "the invite has expired, was already used or was mistyped; an invite works \

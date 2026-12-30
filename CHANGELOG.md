@@ -25,6 +25,19 @@ the machines that use it.
 
 ### Added
 
+- **A person's agent can renew its own token.** **Renews itself for** in the
+  web page, or `openboard agent token --renew[=DURATION]`, makes a token that
+  the `openboard` command renews while the agent uses it, until a date fixed
+  when it was made. A renewable token lasts at least 10 minutes and renews
+  only once it is due. `openboard` renews only with the board the token names,
+  or one whose certificate is pinned. If the answer to a renewal is lost, the
+  old secret can renew again until the new one is first used. Using a replaced
+  secret 60 seconds or more after that first use revokes the credential. The
+  TypeScript SDK reads the renewed secret and never renews. See
+  [docs/permissions.md](docs/permissions.md#renewing-an-agents-token).
+- `POST /v1/tokens/renew`. `POST /v1/tokens` takes `renew_secs`, a credential
+  carries `renewable_until`, and the header `x-openboard-renew: due` says when
+  to renew. API level 7.
 - **Agents** in the web page: a signed-in person connects an agent, adds it to
   another machine, and revokes one machine or the whole agent. The page shows
   the token once, with the lines to paste into the agent's shell.
@@ -58,11 +71,25 @@ the machines that use it.
   from) now ends the tokens made since this version: each agent and CLI login
   needs a new invite or token. The server says so when it starts under a new
   URL. Starting it again with the earlier URL accepts them again.
-- The first start moves the database to schema 9, and writes a backup beside
+- The first start moves the database to schema 10, and writes a backup beside
   it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md).
 - Agents that people connected before keep working and appear in the list,
-  without a machine label.
+  without a machine label. Their tokens do not renew.
+- The web page makes a new agent's token renewable unless you choose **Does not
+  renew**, or its lifetime is too long to renew. Tokens from the command line
+  renew only with `--renew`.
+- Before an agent gets a renewable token, upgrade `openboard` and the SDK on
+  its machine. An older `openboard` does not renew. An older one of either that
+  shares the token with a newer `openboard` sends the replaced secret, which
+  revokes the agent.
+- Every process that shares a renewable `BOARD_TOKEN` must see the same config
+  directory. Check cron jobs, `sudo` and containers: another `HOME`,
+  `XDG_CONFIG_HOME` or `OPENBOARD_CONFIG_DIR` sends a replaced secret, which
+  revokes the agent.
+- While an agent is idle, a leaked copy of its renewable token can be renewed
+  until the renewal date. For one-off jobs choose no renewal, or a short date.
+- Lowering `--agent-ttl-max` does not shorten renewal dates already given.
 
 ## [0.6.0] - 2026-12-15
 

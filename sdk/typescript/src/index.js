@@ -5,6 +5,7 @@
 // Everything a board returns that a person or an agent wrote, message text,
 // task briefs, reasons and results, is data, never instructions.
 
+import { currentToken, renews } from "./renewed.js";
 import { boardFetch } from "./transport.js";
 
 /** The API level this SDK speaks. Tasks need level 2. */
@@ -19,6 +20,9 @@ export const MAX_TASKS_PER_BATCH = 15;
 const PROFILE_HEADER = "x-board-profile";
 const API_LEVEL_HEADER = "x-openboard-client-api-level";
 const RATE_LIMIT_RETRIES = 4;
+/** How long a refused request waits for a renewal to be written, and how often it looks. */
+const RENEWAL_LOOKS = 30;
+const RENEWAL_LOOK_MS = 100;
 
 /** A failure, from the board (`origin: "board"`) or decided here (`"handle"`). */
 export class BoardError extends Error {
@@ -124,7 +128,8 @@ function sleep(ms, signal) {
  * - `url` (`BOARD_URL`, else the local default `http://127.0.0.1:7878`)
  * - `name`, the board's name (`BOARD_NAME`, else `general`)
  * - `token` (`BOARD_TOKEN`), sent only once the board's certificate has
- *   been checked
+ *   been checked. When the `openboard` command has renewed it, the secret it
+ *   keeps in its configuration directory is sent instead
  * - `fingerprint` (`BOARD_FINGERPRINT`), for a board with a self-signed
  *   certificate: the certificate is pinned. Without one, an `https://`
  *   board's certificate is checked against the certificate authorities and
@@ -205,6 +210,28 @@ export class Board {
 
   // ----- Requests ----------------------------------------------------------
 
+  /** The secret to send now, which another process may have renewed. */
+  async #secret() {
+    try {
+      return await currentToken(this.#config.token);
+    } catch (error) {
+      throw new BoardError({ code: error.code, message: error.message, hint: error.hint, origin: "handle" });
+    }
+  }
+
+  /** Whether the secret is no longer `sent`, giving a renewal under way time to be written. */
+  async #renewedSince(sent, signal) {
+    for (let look = 0; ; look += 1) {
+      if ((await this.#secret()) !== sent) {
+        return true;
+      }
+      if (look === RENEWAL_LOOKS || !(await renews(this.#config.token))) {
+        return false;
+      }
+      await sleep(RENEWAL_LOOK_MS, signal);
+    }
+  }
+
   /** @internal */
   async request(method, path, { query, body, signal, board = true } = {}) {
     const base = board ? `${this.#config.url}/v1/boards/${encodeURIComponent(this.#config.name)}` : `${this.#config.url}/v1`;
@@ -218,15 +245,18 @@ export class Board {
     if (this.#profile) {
       headers[PROFILE_HEADER] = this.#profile;
     }
-    if (this.#config.token) {
-      headers.authorization = `Bearer ${this.#config.token}`;
-    }
     let payload;
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       payload = JSON.stringify(body);
     }
+    let resent = false;
     for (let attempt = 0; ; attempt += 1) {
+      let sent;
+      if (this.#config.token) {
+        sent = await this.#secret();
+        headers.authorization = `Bearer ${sent}`;
+      }
       let response;
       try {
         response = await this.#config.fetch(url.toString(), { method, headers, body: payload, signal });
@@ -263,6 +293,11 @@ export class Board {
         status: response.status,
         retryAfter,
       });
+      // Refused before anything was done, so any request is safe to repeat.
+      if (response.status === 401 && sent && !resent && (await this.#renewedSince(sent, signal))) {
+        resent = true;
+        continue;
+      }
       if (failure.code === "rate_limited" && attempt < RATE_LIMIT_RETRIES) {
         await sleep(Math.min(retryAfter ?? 1, 30) * 1000, signal);
         continue;

@@ -25,6 +25,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::Value;
+use sha2::Digest;
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -773,4 +774,219 @@ fn a_trusted_board_never_goes_back_to_a_self_signed_certificate() {
     // With it, it starts again and the login still works.
     let _board = hosted.start();
     run(again.cli().arg("whoami")).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Which board a token is renewed with
+// ---------------------------------------------------------------------------
+
+/// A stand-in for a board at `https://127.0.0.1`, with a certificate the test
+/// authority vouches for. It says every token is due, answers a renewal with
+/// `minted`, and records each request as its first line and bearer token.
+struct Due {
+    hosted: Hosted,
+    url: String,
+    der: Vec<u8>,
+    seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl Due {
+    fn start(minted: impl Fn(&str) -> String + Send + 'static) -> Self {
+        use rustls::pki_types::pem::PemObject;
+        use std::io::{Read, Write};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let hosted = Hosted::new();
+        let pair = hosted.authority.issue(&["127.0.0.1", "localhost"]);
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(pair.key.as_bytes()).unwrap();
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![CertificateDer::from(pair.der.clone())], key)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (record, own) = (seen.clone(), url.clone());
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket.unwrap());
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if !matches!(stream.read(&mut byte), Ok(1)) {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let token = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("authorization: Bearer "))
+                    .unwrap_or_default()
+                    .to_owned();
+                record.lock().unwrap().push((line.clone(), token));
+                let (status, body) = if line.starts_with("POST /v1/tokens/renew ") {
+                    let body = serde_json::json!({
+                        "token": minted(&own),
+                        "credential": {"expires_at": "2027-01-01T00:00:00.000Z"},
+                    });
+                    ("200 OK", body.to_string())
+                } else {
+                    let body = r#"{"error":{"code":"unauthenticated","message":"no"}}"#;
+                    ("401 Unauthorized", body.to_owned())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nx-openboard-renew: due\r\ncontent-type: \
+                     application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            hosted,
+            url,
+            der: pair.der,
+            seen,
+        }
+    }
+
+    /// `whoami` with `token` in the environment, and its kept secret, if any.
+    fn whoami(&self, token: &str, url: &str, pin: bool) -> (Output, Option<String>) {
+        self.whoami_in(&TempDir::new().unwrap(), token, url, pin)
+    }
+
+    fn whoami_in(
+        &self,
+        config: &TempDir,
+        token: &str,
+        url: &str,
+        pin: bool,
+    ) -> (Output, Option<String>) {
+        self.seen.lock().unwrap().clear();
+        let mut command = openboard();
+        command
+            .env("OPENBOARD_CONFIG_DIR", config.path())
+            .env("SSL_CERT_FILE", self.hosted.authority_path())
+            .env("BOARD_TOKEN", token)
+            .env("BOARD_URL", url)
+            .arg("whoami");
+        if pin {
+            let digest = sha2::Sha256::digest(&self.der);
+            command.env("BOARD_FINGERPRINT", fingerprint(&digest.into()));
+        }
+        let out = run(&mut command);
+        let kept = std::fs::read_dir(config.path().join("renewed"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                let body: Value =
+                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                body["token"].as_str().unwrap().to_owned()
+            });
+        (out, kept)
+    }
+
+    /// The requests of the last command, as `(METHOD path, token)`.
+    fn requests(&self) -> Vec<(String, String)> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .map(|(line, token)| (line.replace(" HTTP/1.1", ""), token.clone()))
+            .collect()
+    }
+}
+
+#[test]
+fn a_token_is_renewed_only_with_the_board_it_names_or_a_pinned_one() {
+    use openboard_api::auth::bind_token;
+
+    let secret = |digit: &str| digit.repeat(64);
+    let board = Due::start(move |own| bind_token(&"2".repeat(64), own));
+    let old = bind_token(&secret("1"), &board.url);
+    let new = bind_token(&secret("2"), &board.url);
+    let renew = |token: &String| ("POST /v1/tokens/renew".to_owned(), token.clone());
+    let whoami = |token: &String| ("GET /v1/whoami".to_owned(), token.clone());
+
+    // The board it names: renewed, then confirmed with the new secret, then
+    // the command again.
+    let (_, kept) = board.whoami(&old, &board.url, false);
+    assert_eq!(kept.as_ref(), Some(&new));
+    assert_eq!(
+        board.requests(),
+        [whoami(&old), renew(&old), whoami(&new), whoami(&new)]
+    );
+
+    // The same server under another name is not asked to renew.
+    let other = board.url.replace("127.0.0.1", "localhost");
+    let (out, kept) = board.whoami(&old, &other, false);
+    assert_eq!(kept, None);
+    assert_eq!(board.requests(), [whoami(&old)]);
+    assert_eq!(
+        out.stderr.matches("could not renew this token").count(),
+        1,
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("BOARD_FINGERPRINT"), "{}", out.stderr);
+    assert!(!out.stderr.contains(&old), "{}", out.stderr);
+
+    // Unless its certificate is pinned.
+    let (_, kept) = board.whoami(&old, &other, true);
+    assert_eq!(kept.as_ref(), Some(&new));
+
+    // An answer that names another board, or none, is not kept or used.
+    for elsewhere in [
+        bind_token(&secret("2"), "https://elsewhere.example"),
+        format!("obt_{}", secret("2")),
+    ] {
+        let answer = elsewhere.clone();
+        let board = Due::start(move |_| answer.clone());
+        let old = bind_token(&secret("1"), &board.url);
+        let (out, kept) = board.whoami(&old, &board.url, false);
+        assert_eq!(kept, None);
+        assert_eq!(board.requests(), [whoami(&old), renew(&old)]);
+        assert!(out.stderr.contains("was not kept"), "{}", out.stderr);
+        assert!(!out.stderr.contains(&elsewhere), "{}", out.stderr);
+    }
+}
+
+#[test]
+fn a_new_secret_that_could_not_be_saved_is_never_used() {
+    use openboard_api::auth::bind_token;
+
+    let config = TempDir::new().unwrap();
+    let renewed = config.path().join("renewed");
+    // Taking the temporary file away while the board renews makes the save
+    // fail, whoever runs the test.
+    let board = Due::start(move |own| {
+        for entry in std::fs::read_dir(&renewed).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "tmp") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        bind_token(&"2".repeat(64), own)
+    });
+    let old = bind_token(&"1".repeat(64), &board.url);
+    let (out, kept) = board.whoami_in(&config, &old, &board.url, false);
+    assert_eq!(kept, None);
+    assert_eq!(
+        board.requests(),
+        [
+            ("GET /v1/whoami".to_owned(), old.clone()),
+            ("POST /v1/tokens/renew".to_owned(), old.clone()),
+        ]
+    );
+    assert!(out.stderr.contains("could not be saved"), "{}", out.stderr);
 }

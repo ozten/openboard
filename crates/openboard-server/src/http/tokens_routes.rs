@@ -2,6 +2,10 @@
 //! own credential for one board, with a scope its access is intersected with
 //! at every request, an expiry no later than its parent's, and its own
 //! credential ID to revoke.
+//!
+//! One a person mints from their own login can also be renewable: it trades
+//! its secret for a new one and a later expiry, up to a date fixed when it
+//! was minted, and stays the same credential.
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
@@ -10,15 +14,16 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use openboard_api::tokens::{
     Agent, AgentList, NewToken, TokenInfo, TokenList, TokenMinted, DEFAULT_TOKEN_TTL_SECS,
-    MAX_SCOPE_ENTRIES, MAX_TOKEN_TTL_SECS,
+    MAX_SCOPE_ENTRIES, MAX_TOKEN_TTL_SECS, MIN_RENEWABLE_TTL_SECS,
 };
 use openboard_api::{codes, ActorKind};
 
-use super::{bad_path, read_json, ApiResult, AppError, Identity, Shared};
+use super::{bad_path, bearer_token, read_json, ApiResult, AppError, Identity, Shared};
 use crate::authz::Action;
 use crate::grants::Ceiling;
-use crate::identity::{Credential, Derivation, MAX_TOKEN_DEPTH};
+use crate::identity::{log_kinds, token_lookup_hash, Credential, Derivation, MAX_TOKEN_DEPTH};
 use crate::names;
+use crate::store::Renewal;
 
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::invalid(message).next("see `openboard agent token --help`")
@@ -131,6 +136,36 @@ pub(super) async fn mint(
         }
         Some(secs) => secs,
     };
+    if let Some(renew_secs) = request.renew_secs {
+        // Renewal is for a person's agent, whose owner can see and revoke it.
+        if parent.kind != ActorKind::Person || parent.derived() {
+            return Err(invalid(
+                "only a token a person's own login mints can be renewable",
+            ));
+        }
+        if renew_secs == 0 {
+            return Err(invalid("renew_secs must be more than zero"));
+        }
+        if renew_secs > max_ttl_secs {
+            return Err(invalid(format!(
+                "renew_secs may be at most {max_ttl_secs} seconds ({:.1} days)",
+                max_ttl_secs as f64 / 86_400.0
+            )));
+        }
+        if ttl_secs < MIN_RENEWABLE_TTL_SECS {
+            return Err(invalid(format!(
+                "a renewable token's lifetime is at least {MIN_RENEWABLE_TTL_SECS} seconds"
+            )));
+        }
+        if renew_secs <= ttl_secs {
+            return Err(invalid(format!(
+                "renew_secs must be more than the token's lifetime, {ttl_secs} seconds"
+            )));
+        }
+    }
+    let renew_ms = request
+        .renew_secs
+        .map(|secs| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX));
     let client = identity.client;
     let board = request.board.clone();
     let profile = request.profile.clone();
@@ -144,6 +179,7 @@ pub(super) async fn mint(
                     board: &board,
                     scope: &stored_scope,
                     ttl_ms: i64::try_from(ttl_secs * 1000).unwrap_or(i64::MAX),
+                    renew_ms,
                     profile: profile.as_deref(),
                     machine: machine.as_deref(),
                 },
@@ -183,6 +219,85 @@ pub(super) async fn list(
             .map(|(credential, board, scope)| info(&credential, board, &scope))
             .collect(),
     }))
+}
+
+/// `POST /v1/tokens/renew`: a new secret and a later expiry for the token
+/// that asks, once it is due, which includes after it expired. The gate lets
+/// an expired one through to here and nowhere else, and likewise a secret
+/// whose replacement was never used, which renews again.
+pub(super) async fn renew(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+) -> ApiResult<Json<TokenMinted>> {
+    state.require_global(&identity.principal, Action::Session)?;
+    let caller = credential_of(&identity)?;
+    let refused = |message: &str| {
+        AppError::new(codes::DERIVED_TOKEN, message.to_owned())
+            .next("ask its owner to connect the agent again")
+    };
+    // Only the secret itself renews: a browser session never does.
+    let Some(presented) = bearer_token(&headers).and_then(token_lookup_hash) else {
+        return Err(refused(
+            "only a renewable token can renew itself, not a browser session",
+        ));
+    };
+    if caller.renewable_until_ms.is_none() {
+        return Err(refused(
+            "this token was not made renewable, so it ends when it expires",
+        ));
+    }
+    if !caller.renewable_at(crate::time::now_ms()) {
+        return Err(refused("this token can no longer be renewed"));
+    }
+    // A token that can do nothing is not kept alive. Judged by the owner's
+    // grants as they are now, narrowed as the token is.
+    let authority = state.caller(&identity, &headers).await?.authority;
+    if !authority.is_some_and(|authority| {
+        caller
+            .scopes
+            .iter()
+            .any(|(board, _)| authority.holds_anything(board))
+    }) {
+        return Err(AppError::new(
+            codes::FORBIDDEN,
+            "the token's owner no longer gives it access to anything, so it was not renewed",
+        )
+        .next("ask an operator or a channel manager for a grant"));
+    }
+    let client = identity.client;
+    let hash = presented.hash;
+    let current = identity.repeats.clone().unwrap_or_else(|| hash.clone());
+    let renewal = state
+        .db(move |state| state.store.renew_token(&hash, &current, client))
+        .await?;
+    match renewal {
+        Renewal::Done(renewed) => {
+            let (token, credential, board, scope) = *renewed;
+            Ok(Json(TokenMinted {
+                token,
+                info: info(&credential, board, &scope),
+            }))
+        }
+        // Another process of this agent renewed first.
+        Renewal::Refused => {
+            state
+                .log_failure(
+                    log_kinds::AUTH_FAILED,
+                    Some(&caller),
+                    client,
+                    "replaced token",
+                )
+                .await;
+            Err(AppError::unauthenticated())
+        }
+        Renewal::NotRenewable => Err(refused("this token can no longer be renewed")),
+        Renewal::NotDue => Err(AppError::new(
+            codes::DERIVED_TOKEN,
+            "this token is not due yet for renewal",
+        )
+        .next("renew it when an answer says it is due")),
+    }
 }
 
 /// `DELETE /v1/tokens/{id}`: revokes a derived token the caller may revoke,
@@ -232,7 +347,8 @@ fn person_login(identity: &Identity) -> ApiResult<Credential> {
     Ok(caller)
 }
 
-/// `GET /v1/agents`: the caller's agents, each with its live tokens.
+/// `GET /v1/agents`: the caller's agents, each with its live tokens and those
+/// that expired but can still be renewed.
 pub(super) async fn list_agents(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
