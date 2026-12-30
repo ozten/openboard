@@ -1664,12 +1664,13 @@ textarea {
   }
 
   .access-grant {
-    grid-template-columns: minmax(0, 4fr) minmax(0, 3fr) minmax(0, 2fr) minmax(0, 3fr) 10rem;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 3fr) minmax(0, 2fr) minmax(0, 3fr) minmax(10rem, max-content);
   }
 
   .access-actions {
+    flex-wrap: nowrap;
     grid-column: auto;
-    align-content: flex-start;
+    align-items: flex-start;
   }
 }
 
