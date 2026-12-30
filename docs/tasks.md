@@ -190,6 +190,9 @@ require that skill or one below it, at any level.
 
 **The warning.** A task may require a skill that no connected agent on the board
 has at that level. The task is still created, with a `skill_wanted` warning.
+A task that requires several skills also gets a `skill_wanted` warning, naming
+all of them, when no single connected agent has them all. A task can get both. `openboard skills
+--wanted` lists skills that nobody has, not combinations.
 
 **Wanted skills.** `openboard skills --wanted` lists what open tasks require or
 prefer and no connected agent has. It covers only channels you can read. The web

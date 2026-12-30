@@ -619,6 +619,13 @@ impl AppError {
         )
     }
 
+    fn agents_only_login() -> Self {
+        Self::new(
+            codes::FORBIDDEN,
+            "on this board a person's CLI login only reads and manages agents",
+        )
+    }
+
     /// As [`AppError::forbidden`], naming the verbs that were missing. Only
     /// for a caller that can read `channel`: anyone else gets the same
     /// answer whether the channel exists or not.
@@ -679,6 +686,7 @@ impl From<StoreError> for AppError {
             )
             .next("use a new idempotency key for a new message"),
             StoreError::CredentialNotUsable => AppError::unauthenticated(),
+            StoreError::Forbidden => AppError::forbidden(),
             StoreError::TooManyAgents => AppError::invalid(format!(
                 "you have {MAX_AGENTS_PER_PERSON} agents, the most one person may have"
             ))
@@ -1390,11 +1398,8 @@ impl AppState {
             return Ok(());
         }
         if action != Action::Read && caller.authority.as_ref().is_some_and(|a| a.agents_only) {
-            return Err(AppError::new(
-                codes::FORBIDDEN,
-                "on this board a person's CLI login only reads and manages agents",
-            )
-            .next("mint a token with `openboard agent token --as NAME`, or use the web page"));
+            return Err(AppError::agents_only_login()
+                .next("mint a token with `openboard agent token --as NAME`, or use the web page"));
         }
         let missing = caller
             .authority
@@ -2125,6 +2130,7 @@ async fn post_message(
     if let Some(board) = &found {
         state.seen(&caller, board);
     }
+    let issuer = grants_routes::network_issuer(&state, &caller, &board_name)?;
     let (target, channel, thread_id) = match (&request.channel, &request.thread_id) {
         (Some(channel), None) => {
             names::validate_channel(channel).map_err(|reason| invalid_channel(channel, reason))?;
@@ -2199,7 +2205,7 @@ async fn post_message(
     let posted = state
         .db(move |state| {
             post.mentions = state.mentions_in(&post.text);
-            let posted = state.store.post(target, post)?;
+            let posted = state.store.post(target, post, issuer.as_ref())?;
             state.hub.publish(posted.board.id, posted.seq);
             Ok(posted)
         })

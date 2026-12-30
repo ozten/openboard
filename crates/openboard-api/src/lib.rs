@@ -300,7 +300,8 @@ pub mod codes {
     /// The task requires a skill the agent lacks. `409`. Nothing changed.
     pub const NOT_ELIGIBLE: &str = "not_eligible";
     /// A warning on a created task: no agent on the board has a skill it
-    /// requires.
+    /// requires, or it requires several and no single agent has them all.
+    /// A task can get both.
     pub const SKILL_WANTED: &str = "skill_wanted";
     /// Tasks cannot be created or claimed in an intake channel (S4).
     pub const INTAKE_CHANNEL: &str = "intake_channel";
