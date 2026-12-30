@@ -380,9 +380,7 @@ pub(crate) struct Credential {
     pub parent_id: Option<String>,
     /// The profile a derived token is bound to.
     pub profile: Option<String>,
-    /// The person's agent this is a token of.
     pub agent_id: Option<String>,
-    /// The label of the machine it is for.
     pub machine: Option<String>,
     /// The scopes of this credential and every credential above it, as
     /// (board, `pattern=verbs` entries separated by spaces). Filled in by
@@ -444,14 +442,12 @@ const CREDENTIAL_COLUMNS: &str = "c.id, c.principal_id, p.handle, p.kind, c.crea
                                   c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
                                   c.profile, c.agent_id, c.machine";
 
-/// The same columns from a database older than schema 9, which the offline
-/// operator tools read without migrating: it has no agent records.
 const CREDENTIAL_COLUMNS_V8: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
                                      c.profile, NULL, NULL";
 
-/// The same from a database older than schema 5: no credential is derived
-/// there.
+/// The same columns from a database older than schema 5, which the offline
+/// operator tools read without migrating: no credential is derived there.
 const CREDENTIAL_COLUMNS_V4: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, NULL, NULL, \
                                      NULL, NULL";
@@ -713,18 +709,15 @@ pub(crate) struct Derivation<'a> {
     pub scope: &'a [String],
     pub ttl_ms: i64,
     pub profile: Option<&'a str>,
-    /// The label of the machine it is for. The parent's when `None`.
     pub machine: Option<&'a str>,
 }
 
-/// One row of `agents`.
 pub(crate) struct AgentRow {
     pub id: String,
     pub name: String,
     pub created_ms: i64,
 }
 
-/// The agents of the person `owner_id` that are not revoked, by name.
 pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<AgentRow>> {
     conn.prepare(
         "SELECT id, name, created_ms FROM agents
@@ -740,8 +733,6 @@ pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<
     .collect()
 }
 
-/// The ID of the person's agent called `name`, recorded now if the person
-/// has none.
 fn ensure_agent(
     conn: &Connection,
     owner_id: &str,
@@ -769,9 +760,6 @@ fn ensure_agent(
     Ok(id)
 }
 
-/// Revokes one agent of `caller`'s principal and every live token it has,
-/// each logged. False when there is no such agent. The caller runs this
-/// inside a write transaction.
 pub(crate) fn revoke_agent(
     conn: &Connection,
     caller: &Credential,
@@ -838,7 +826,6 @@ pub(crate) fn derive(
     // for handing to an agent.
     let token = format!("{TOKEN_PREFIX}{}", random_hex(SECRET_BYTES)?);
     let profile = derivation.profile.or(parent.profile.as_deref());
-    // What an agent mints is a token of the same agent.
     let agent_id = match profile {
         Some(name) if owned => Some(ensure_agent(conn, &parent.principal_id, name, now_ms)?),
         _ => parent.agent_id.clone(),

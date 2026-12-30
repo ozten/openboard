@@ -85,12 +85,6 @@ ALTER TABLE invites ADD COLUMN session_id TEXT REFERENCES credentials(id);
 CREATE INDEX invites_by_session ON invites(session_id) WHERE session_id IS NOT NULL;
 ";
 
-/// From `user_version` 8 to 9: a record for each person's agent, and the
-/// machine a token is for.
-///
-/// Every named token a person holds becomes a credential of the agent with
-/// that name. An agent whose tokens were all revoked is recorded as revoked.
-/// A revoked agent keeps its record, and its name can be used again.
 const MIGRATE_V8_TO_V9: &str = "
 CREATE TABLE agents (
     id         TEXT NOT NULL PRIMARY KEY,
@@ -406,7 +400,6 @@ pub(crate) enum StoreError {
     Task(TaskError),
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
-    /// The credential the change is made with is not usable.
     CredentialNotUsable,
     /// Another server holds the lock on the data directory.
     DataDirInUse,
@@ -620,10 +613,8 @@ pub(crate) struct Store {
     _lock: File,
 }
 
-/// What [`Store::agents`] found.
 pub(crate) struct AgentListing {
     pub agents: Vec<identity::AgentRow>,
-    /// Every live derived token of the person, with its board and scope.
     pub tokens: Vec<(Credential, String, String)>,
     pub max_ttl_secs: u64,
     pub url: String,
@@ -1146,8 +1137,6 @@ impl Store {
 
     /// Mints a token derived from `parent`, logged in the same transaction.
     /// `None` when the chain of derived tokens is already as deep as allowed.
-    /// Checks the parent again in that transaction, and refuses with
-    /// [`StoreError::CredentialNotUsable`] when it is not usable.
     pub(crate) fn derive_token(
         &self,
         parent: &Credential,
@@ -1188,8 +1177,6 @@ impl Store {
         Ok(identity::people_settings(&self.conn())?)
     }
 
-    /// The agents of the person `caller` signed in as, and what connecting
-    /// another one takes.
     pub(crate) fn agents(&self, caller: &Credential) -> Result<AgentListing> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1203,8 +1190,6 @@ impl Store {
         })
     }
 
-    /// Revokes an agent of the person `caller` signed in as, with every
-    /// token it has. False when the person has no such agent.
     pub(crate) fn revoke_agent(
         &self,
         caller: &Credential,

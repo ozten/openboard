@@ -516,8 +516,6 @@ textarea {
   white-space: nowrap;
 }
 
-/* ----- The person's agents --------------------------------------------- */
-
 .agents {
   width: min(36rem, 94vw);
   max-height: 92vh;

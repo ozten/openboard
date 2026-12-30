@@ -208,12 +208,6 @@ pub(super) async fn revoke(
     Ok(Json(info(&credential, board, &scope)))
 }
 
-// ---------------------------------------------------------------------------
-// A person's agents
-// ---------------------------------------------------------------------------
-
-/// The person's own login behind the request. Agents belong to a person, and
-/// a token derived from the person's login does not manage them.
 fn person_login(identity: &Identity) -> ApiResult<Credential> {
     let caller = credential_of(identity)?;
     if caller.kind != ActorKind::Person {
@@ -232,7 +226,6 @@ fn person_login(identity: &Identity) -> ApiResult<Credential> {
     Ok(caller)
 }
 
-/// `GET /v1/agents`: the caller's agents, each with its live tokens.
 pub(super) async fn list_agents(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
@@ -271,8 +264,6 @@ pub(super) async fn list_agents(
     }))
 }
 
-/// `DELETE /v1/agents/{id}`: revokes one of the caller's agents and every
-/// token it has. The name can be used again, for a new agent.
 pub(super) async fn revoke_agent(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
