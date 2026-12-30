@@ -58,6 +58,14 @@ use crate::Mode;
 
 pub use crate::identity::{log_kinds, PeopleSettings};
 
+mod signin;
+
+pub use signin::{
+    add_signin_provider, link_signin, list_signin_providers, remove_signin_provider,
+    set_signin_provider, NewSignInProvider, SignInLink, SignInProviderChange, SignInProviderInfo,
+    SignInRemoved,
+};
+
 /// Why an operator function failed.
 #[derive(Debug)]
 pub enum OperatorError {
@@ -90,6 +98,14 @@ pub enum OperatorError {
     BackupNotWritten(PathBuf, String),
     InvalidContact(&'static str),
     ContactNeedsMigration,
+    /// A sign-in provider or link that is not accepted. Holds the reason.
+    SignIn(String),
+    /// No sign-in provider has this name.
+    NoSuchSignInProvider(String),
+    /// A sign-in provider already has this name.
+    SignInProviderExists(String),
+    /// The database is older than sign-in providers.
+    SignInNeedsStart,
     /// The database could not be read or written.
     Storage(String),
 }
@@ -111,6 +127,16 @@ impl fmt::Display for OperatorError {
                 "this data directory cannot record a contact yet: start this version of the \
                  server on it once first",
             ),
+            OperatorError::SignIn(reason) => f.write_str(reason),
+            OperatorError::NoSuchSignInProvider(name) => {
+                write!(f, "no sign-in provider is named {name}")
+            }
+            OperatorError::SignInProviderExists(name) => {
+                write!(f, "a sign-in provider named {name} exists already")
+            }
+            OperatorError::SignInNeedsStart => {
+                f.write_str("start the board once with this version first")
+            }
             OperatorError::NoSuchCredential(id) => write!(f, "no credential has the ID {id}"),
             OperatorError::NoSuchPrincipal(name) => write!(f, "no agent or person is named {name}"),
             OperatorError::NoSuchGrant(id) => write!(f, "no grant has the ID {id}"),

@@ -4191,3 +4191,109 @@ fn an_invite_records_whom_to_ask_about_an_agent() {
     let listed = run(agent.cli().arg("agents")).ok().stdout;
     assert_eq!(listed, "helper  ask bob@example.com\n    no manifest\n");
 }
+
+#[test]
+fn admin_signin_adds_changes_lists_links_and_removes_providers() {
+    let board = NetBoard::start();
+    let data_dir = board.data_dir();
+    let admin = |args: &[&str]| -> Output {
+        run(openboard()
+            .args(["--json", "admin", "signin"])
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data_dir))
+    };
+    let key = board.dir.path().join("helper.pub");
+    // Base64url of an uncompressed point: 0x04, then 96 bytes of 0x01.
+    std::fs::write(&key, format!("BAEB{}AQ\n", "AQEB".repeat(31))).unwrap();
+    let key = key.to_str().unwrap();
+    let add = |name: &str, more: &[&str]| {
+        let mut args = vec![
+            "add",
+            name,
+            "--helper-url",
+            "https://signin.example/",
+            "--public-key",
+            key,
+        ];
+        args.extend_from_slice(more);
+        admin(&args)
+    };
+    let issuer = ["--issuer", "https://id.example/"];
+
+    let added: Value = add("corp", &issuer).ok().json();
+    assert_eq!(added["issuer"], "https://id.example/");
+    assert_eq!(added["label"], "corp");
+    assert_eq!(added["helper_url"], "https://signin.example");
+    assert_eq!(added["session_ttl_secs"], 86_400);
+    let added: Value = add("github", &[]).ok().json();
+    assert_eq!(added["issuer"], "https://github.com");
+    assert_eq!(added["label"], "GitHub");
+
+    let exists = add("corp", &issuer).error(2, "usage");
+    assert!(exists.next.unwrap().contains("admin signin set corp"));
+    for (name, more) in [
+        ("Corp", &issuer[..]),
+        ("other", &[]),
+        ("other", &["--issuer", "http://id.example"]),
+        ("other", &["--issuer", "https://id.example/?a=1"]),
+        ("other", &["--issuer", "https://github.com"]),
+        ("other", &issuer),
+        (
+            "other",
+            &["--issuer", "https://b.example", "--session-ttl", "4m"],
+        ),
+        (
+            "other",
+            &["--issuer", "https://b.example", "--session-ttl", "31d"],
+        ),
+        ("other", &["--issuer", "https://b.example", "--label", " "]),
+    ] {
+        add(name, more).error(2, "usage");
+    }
+    add("other", &["--issuer", "https://b.example"]).ok();
+    admin(&["remove", "other"]).ok();
+    add("github", &["--issuer", "https://id.example"]).error(2, "usage");
+
+    let changed: Value = admin(&[
+        "set",
+        "corp",
+        "--label",
+        "Example Corp",
+        "--session-ttl",
+        "8h",
+    ])
+    .ok()
+    .json();
+    assert_eq!(changed["label"], "Example Corp");
+    assert_eq!(changed["session_ttl_secs"], 28_800);
+    assert_eq!(admin(&["set", "corp"]).code, Some(2));
+    admin(&["set", "nobody", "--label", "x"]).error(1, "not_found");
+    admin(&["set", "corp", "--public-key", "/no/such/file"]).error(2, "usage");
+
+    let uninvited = admin(&["link", "ada@example.com", "corp", "ada@corp.example"]);
+    assert!(uninvited.error(2, "usage").message.contains("invite"));
+    for person in ["ada@example.com", "bob@example.com"] {
+        operator::create_person_invite(&data_dir, person, &InviteOptions::default()).unwrap();
+    }
+    admin(&["link", "ada@example.com", "github", "ada"]).error(2, "usage");
+    admin(&["link", "ada@example.com", "corp", "not-an-address"]).error(2, "usage");
+    admin(&["link", "ada@example.com", "corp", "old@corp.example"]).ok();
+    admin(&["link", "ada@example.com", "corp", "Ada@corp.example"]).ok();
+    admin(&["link", "bob@example.com", "corp", "ada@corp.example"]).error(2, "usage");
+
+    let list: Value = admin(&["list"]).ok().json();
+    assert_eq!(list["providers"][0]["name"], "corp");
+    assert_eq!(list["providers"][0]["waiting_links"], 1);
+    assert_eq!(list["providers"][0]["linked_people"], 0);
+    assert_eq!(list["providers"][1]["name"], "github");
+    let human = run(openboard()
+        .args(["admin", "signin", "list", "--data-dir"])
+        .arg(&data_dir))
+    .ok();
+    assert!(human.stdout.contains("Example Corp"), "{human:?}");
+
+    let removed: Value = admin(&["remove", "corp"]).ok().json();
+    assert_eq!(removed["sessions"], serde_json::json!([]));
+    admin(&["remove", "corp"]).error(1, "not_found");
+}

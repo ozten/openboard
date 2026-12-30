@@ -1,0 +1,29 @@
+[package]
+name = "openboard-signin-oidc"
+description = "OpenID Connect sign-in helper for Openboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1"] }
+base64 = "0.23.1"
+openboard-signin = { path = "../openboard-signin" }
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "rustls-no-provider"] }
+ring = "0.17.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "sync"] }
+url = "2.5.8"
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+openboard-server = { path = "../openboard-server" }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync"] }

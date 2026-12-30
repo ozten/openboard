@@ -52,30 +52,37 @@ If people need a VPN to reach the board, put the helper behind the same VPN. Onl
 
 ## Configure the board
 
-Use a network board with a fixed HTTPS URL. Use lowercase letters in the hostname. Keep the board and helper clocks synchronized. Set `helper_url` to the same URL as `OPENBOARD_GITHUB_HELPER_URL`.
+Use a network board with a fixed HTTPS URL, given with `--public-url`. Use lowercase letters in the hostname. Keep the board and helper clocks synchronized.
 
-Add `github-signin.json` to the board's data directory. Give the board the helper's public key, not its private key.
+On the board's host, save the output of `--print-public-key` to a file and add GitHub as a sign-in provider. Give the board the helper's public key, not its private key. `--helper-url` is the same URL as `OPENBOARD_GITHUB_HELPER_URL`.
 
-```json
-{
-  "helper_url": "https://signin.example.com",
-  "public_key": "<output of --print-public-key>",
-  "prelinks": {
-    "12345678": "ada@example.com"
-  }
-}
+```sh
+openboard admin signin add github \
+  --helper-url https://signin.example.com \
+  --public-key github-signin.pub \
+  --data-dir ./board-data
 ```
 
-Restart the board. It shows **Sign in with GitHub** at its configured URL.
+The board shows **Sign in with GitHub** at its configured URL from the next page load. No restart is needed.
+
+`openboard admin signin set github` changes the helper URL, the public key, the button's label (`--label`) or the session lifetime (`--session-ttl`, from 5 minutes to 30 days). `openboard admin signin list` shows the providers.
+
+A board that has a `github-signin.json` from an earlier version moves its settings into the database at the next start and renames the file to `github-signin.json.imported`.
 
 ## Give a person access
 
 Invite the person and set their grants as usual. For the first GitHub sign-in, the person needs a pending invite or an active invite-based session. The board matches the verified primary email to their board address. After that, it uses their GitHub account ID.
 
-If the addresses differ, add a `prelinks` entry before the first sign-in. Use the numeric GitHub account ID as the key. Use the invited email address as the value. The board does not use a GitHub username as an account ID.
+If the addresses differ, name the account before the first sign-in, by its numeric GitHub account ID. The board does not use a GitHub username as an account ID.
 
-GitHub sessions last 24 hours. Revocation on GitHub does not end an open board session.
+```sh
+openboard admin signin link ada@example.com github 12345678 --data-dir ./board-data
+```
 
-The 24 hours apply to the person, not to their agents. An agent the person connected goes on until its token expires, at most 30 days unless you [set another limit](../permissions.md). When someone leaves, revoke them on the board: that ends their sessions and their agents.
+GitHub sessions last 24 hours unless you set another lifetime. Revocation on GitHub does not end an open board session.
+
+The lifetime applies to the person, not to their agents. An agent the person connected goes on until its token expires, at most 30 days unless you [set another limit](../permissions.md). When someone leaves, revoke them on the board: that ends their sessions and their agents.
 
 To revoke board access, revoke the person and remove their grants. A fresh invite restores invite-based sign-in. It does not reactivate a revoked GitHub link.
+
+To stop offering GitHub sign-in, run `openboard admin signin remove github`. It ends the browser sessions signed in through it and the CLI logins made from them. Agents go on. Linked accounts stay recorded, so adding GitHub again restores them.

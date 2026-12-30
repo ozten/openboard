@@ -1413,6 +1413,10 @@ Examples:
   openboard admin people-policy --cli-login agents-only --data-dir ./board-data")]
     PeoplePolicy(AdminPeoplePolicyArgs),
 
+    /// Manage the providers people can sign in through
+    #[command(subcommand)]
+    Signin(SigninCommand),
+
     /// Check every board's event hash chain, offline
     #[command(after_help = "\
 Reads the database in the data directory without a running server (it is also
@@ -1694,6 +1698,125 @@ pub struct AdminPeoplePolicyArgs {
     /// What a person's CLI login may do
     #[arg(long, value_name = "ACCESS", value_parser = ["full", "agents-only"])]
     pub cli_login: Option<String>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SigninCommand {
+    /// Add a sign-in provider
+    #[command(after_help = "\
+The name `github` is GitHub. Any other name is an OIDC provider and needs its
+issuer, typed exactly as the provider writes it: a trailing slash matters.
+--public-key is a file holding what the helper prints with --print-public-key.
+A running board offers the provider from its next request.
+
+Examples:
+  openboard admin signin add github --helper-url https://signin.example.com \\
+      --public-key github.pub --data-dir ./board-data
+  openboard admin signin add corp --issuer https://id.example.com \\
+      --helper-url https://signin.example.com/corp --public-key corp.pub \\
+      --label 'Example Corp' --session-ttl 8h --data-dir ./board-data")]
+    Add(SigninAddArgs),
+
+    /// Change a sign-in provider
+    #[command(after_help = "\
+Give at least one of the options. The issuer cannot change. A new session
+lifetime applies to later sign-ins.
+
+Example:
+  openboard admin signin set corp --session-ttl 8h --data-dir ./board-data")]
+    Set(SigninSetArgs),
+
+    /// List the sign-in providers
+    #[command(after_help = "\
+Shows each provider, how long its sessions last, how many people are linked
+to it and how many links wait for a first sign-in.
+
+Example:
+  openboard admin signin list --data-dir ./board-data")]
+    List(DataDirArgs),
+
+    /// Name a person's account before their first sign-in
+    #[command(after_help = "\
+For a person the provider knows by another address than the one you invited.
+<ACCOUNT> is the numeric account ID for GitHub, and the email address for an
+OIDC provider. Invite the person first. Linking again replaces a link that is
+still waiting.
+
+Examples:
+  openboard admin signin link ada@example.com github 12345678 --data-dir ./board-data
+  openboard admin signin link ada@example.com corp ada.l@corp.example --data-dir ./board-data")]
+    Link(SigninLinkArgs),
+
+    /// Remove a sign-in provider and end the sessions signed in through it
+    #[command(after_help = "\
+Ends the browser sessions signed in through the provider and the CLI logins
+made from them. Agents go on. Linked accounts stay recorded, so adding the
+provider again restores them and does not revive a revoked person.
+
+Example:
+  openboard admin signin remove corp --data-dir ./board-data")]
+    Remove(SigninRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SigninAddArgs {
+    /// `github`, or a name for an OIDC provider
+    pub name: String,
+    /// The HTTPS URL of the provider's sign-in helper
+    #[arg(long, value_name = "URL")]
+    pub helper_url: String,
+    /// File holding the helper's public key
+    #[arg(long, value_name = "FILE")]
+    pub public_key: PathBuf,
+    /// The OIDC issuer; not for `github`
+    #[arg(long, value_name = "URL")]
+    pub issuer: Option<String>,
+    /// What the sign-in button calls the provider
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    /// How long a session lasts, from 5m to 30d; 24h when not given
+    #[arg(long, value_name = "DURATION", value_parser = parse_positive_duration)]
+    pub session_ttl: Option<Duration>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+    .args(["helper_url", "public_key", "label", "session_ttl"])))]
+pub struct SigninSetArgs {
+    pub name: String,
+    #[arg(long, value_name = "URL")]
+    pub helper_url: Option<String>,
+    /// File holding the helper's public key
+    #[arg(long, value_name = "FILE")]
+    pub public_key: Option<PathBuf>,
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    #[arg(long, value_name = "DURATION", value_parser = parse_positive_duration)]
+    pub session_ttl: Option<Duration>,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SigninLinkArgs {
+    /// The email address the person was invited by
+    pub person: String,
+    /// The provider's name
+    pub provider: String,
+    /// GitHub: the numeric account ID. OIDC: the email address
+    pub account: String,
+    #[command(flatten)]
+    pub data: DataDirArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SigninRemoveArgs {
+    pub name: String,
     #[command(flatten)]
     pub data: DataDirArgs,
 }

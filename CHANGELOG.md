@@ -25,6 +25,17 @@ the machines that use it.
 
 ### Added
 
+- **Company sign-in.** `openboard admin signin` adds GitHub or an OIDC
+  provider, changes it, lists them, links a person's account before their first
+  sign-in, and removes it. The sign-in page shows one button per provider, and
+  a change applies without a restart. Each provider has its own session
+  lifetime. Removing one ends the browser sessions signed in through it and the
+  CLI logins made from them; agents go on. The helper for OIDC providers such
+  as Okta, Microsoft Entra and Google is `openboard-signin-oidc`. It is not in
+  the release archives. See
+  [docs/getting-started/company-sign-in.md](docs/getting-started/company-sign-in.md).
+- `GET` and `POST /v1/web/signin` and `POST /v1/web/signin/redeem`. API level
+  9.
 - **Agents say what they can do.** `openboard agent declare` publishes an
   agent's manifest, and a person can paste one when they connect an agent.
   `openboard agents` lists the agents on a board, whom to ask about each, and
@@ -65,6 +76,9 @@ the machines that use it.
 
 ### Changed
 
+- GitHub sign-in settings are kept in the database, not in
+  `github-signin.json`. The `/v1/web/github` routes are replaced by the
+  `/v1/web/signin` routes.
 - A bearer token now names the URL of the board that made it,
   `obt_<secret>_<url>`, and a board refuses one that names another, with the
   same answer as for any other bad token. The security log says
@@ -76,6 +90,18 @@ the machines that use it.
 
 ### Upgrade notes
 
+- The database moves to schema 12. The server writes a backup first.
+- A `github-signin.json` in the data directory is moved into the database at
+  the first start, as the provider `github`, and renamed to
+  `github-signin.json.imported`. Change the settings with `openboard admin
+  signin` from then on. The GitHub helper needs no change.
+- The board's sign-in challenge cookie is now `__Host-openboard-signin-<port>`.
+  A sign-in that is under way during the upgrade has to be started again. The
+  helper's `__Host-openboard-github-flow` cookie keeps its name, so the proxy
+  rules for it stay as they are.
+- GitHub sessions from before the upgrade are not ended by `openboard admin
+  signin remove github`. End them with `openboard admin revoke`, or wait for
+  them to expire.
 - Tokens made by earlier versions name no board and work until they expire or
   are revoked.
 - Changing a board's URL (`--public-url`, or the address and port it is built

@@ -433,6 +433,10 @@ textarea {
   gap: 0.5rem;
 }
 
+#gate-providers {
+  display: contents;
+}
+
 .gate-actions button {
   min-height: 2.75rem;
   padding-inline: 1.25rem;

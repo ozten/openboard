@@ -88,6 +88,13 @@ pub mod log_kinds {
     pub const TOKEN_DERIVED: &str = "token.derived";
     pub const TOKEN_RENEWED: &str = "token.renewed";
     pub const LOGOUT: &str = "logout";
+    /// The detail of these names the provider.
+    pub const SIGNIN_PROVIDER_ADDED: &str = "signin.provider.added";
+    pub const SIGNIN_PROVIDER_CHANGED: &str = "signin.provider.changed";
+    pub const SIGNIN_PROVIDER_REMOVED: &str = "signin.provider.removed";
+    /// A person was linked to an account at a provider, or an operator
+    /// named the account to link at their first sign-in.
+    pub const SIGNIN_LINKED: &str = "signin.person.linked";
     pub const AUTH_FAILED: &str = "auth.failed";
     /// A client address or a credential ran into a rate limit. Written once
     /// per address or credential per window.

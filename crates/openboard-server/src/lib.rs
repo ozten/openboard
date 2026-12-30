@@ -119,7 +119,6 @@ use tokio::sync::{mpsc, watch};
 
 pub mod authz;
 mod chain;
-mod github_signin;
 pub mod grants;
 mod http;
 mod identity;
@@ -131,6 +130,7 @@ pub mod operator;
 mod pages;
 mod presence;
 mod serve;
+mod signin;
 mod store;
 mod time;
 mod tls;
@@ -546,14 +546,12 @@ async fn bind_inner(
         }
         _ => None,
     };
-    let github_dir = config.data_dir.clone();
-    let github_url = public_url.clone();
-    let github_signin = tokio::task::spawn_blocking(move || {
-        github_signin::GithubSignIn::load(&github_dir, github_url.as_deref())
-    })
-    .await
-    .map_err(|error| ServeError::Storage(error.to_string()))?
-    .map_err(ServeError::Storage)?;
+    // Checked before anything is written, and read again under the data directory lock.
+    let (import_dir, import_url) = (config.data_dir.clone(), public_url.clone());
+    tokio::task::spawn_blocking(move || signin::read_import(&import_dir, import_url.as_deref()))
+        .await
+        .map_err(|error| ServeError::Storage(error.to_string()))?
+        .map_err(ServeError::Storage)?;
     let supplied = match (&config.tls_cert, &config.tls_key) {
         (None, None) => None,
         (Some(cert_path), Some(key_path)) => {
@@ -593,8 +591,10 @@ async fn bind_inner(
         ),
     };
 
+    let signin_audience = public_url.clone();
     let (data_dir, bind_ip) = (config.data_dir.clone(), config.bind);
     let (open, admin) = (config.open, config.admin.clone());
+    let signin_url = public_url.clone();
     let opened = tokio::task::spawn_blocking(move || {
         let store = store::Store::open(&data_dir).map_err(|error| match error {
             store::StoreError::DataDirInUse => ServeError::DataDirInUse(data_dir.clone()),
@@ -615,6 +615,15 @@ async fn bind_inner(
                  certificate and key files again"
                     .to_owned(),
             ));
+        }
+        import_signin_file(&store, &data_dir, signin_url.as_deref())?;
+        if !store.signin_providers().map_err(storage)?.is_empty()
+            && signin::require_origin(signin_url.as_deref()).is_err()
+        {
+            eprintln!(
+                "openboard-server: sign-in providers are not offered: the board needs \
+                 --public-url with a canonical HTTPS origin"
+            );
         }
         // Before the default board, which starts with the grants of the
         // access mode.
@@ -711,6 +720,7 @@ async fn bind_inner(
     };
     let certificate_expires_at = reloader.as_ref().and_then(tls::Reloader::expires_at);
 
+    let signin_audience = signin_audience.filter(|url| signin::is_canonical_origin(url));
     let policy = policy.unwrap_or_else(|| match mode {
         Mode::Local => Arc::new(authz::LocalPolicy),
         Mode::Network => Arc::new(authz::NetworkPolicy),
@@ -727,7 +737,7 @@ async fn bind_inner(
         shutdown: stopping,
         in_use,
         hsts: is_supplied,
-        github_signin,
+        signin_audience,
     });
     Ok(Server {
         nobody_manages,
@@ -745,6 +755,36 @@ async fn bind_inner(
         stop,
         released,
     })
+}
+
+fn import_signin_file(
+    store: &store::Store,
+    data_dir: &std::path::Path,
+    public_url: Option<&str>,
+) -> Result<(), ServeError> {
+    let Some(import) = signin::read_import(data_dir, public_url).map_err(ServeError::Storage)?
+    else {
+        return Ok(());
+    };
+    store
+        .import_github(&import)
+        .map_err(|error| ServeError::Storage(error.to_string()))?;
+    std::fs::rename(
+        data_dir.join(signin::IMPORT_FILE),
+        data_dir.join(signin::IMPORTED_FILE),
+    )
+    .map_err(|error| {
+        ServeError::Storage(format!(
+            "the settings in github-signin.json are now in the database, but the file could not \
+             be renamed to github-signin.json.imported: {error}. Move it out of the data \
+             directory, or a removed provider would come back at the next start"
+        ))
+    })?;
+    eprintln!(
+        "openboard-server: the settings in github-signin.json moved into the database; \
+         `openboard admin signin` manages them now"
+    );
+    Ok(())
 }
 
 /// Runs a board server until `shutdown` completes.

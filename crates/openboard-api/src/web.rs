@@ -147,6 +147,37 @@ pub struct LoginRequest {
     pub code: String,
 }
 
+/// A way to sign in through a company's identity provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInProvider {
+    pub name: String,
+    pub label: String,
+}
+
+/// Response of `GET /v1/web/signin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInProviders {
+    pub providers: Vec<SignInProvider>,
+}
+
+/// Body of `POST /v1/web/signin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInStart {
+    pub provider: String,
+}
+
+/// Response of `POST /v1/web/signin`: where to send the browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInStarted {
+    pub url: String,
+}
+
+/// Body of `POST /v1/web/signin/redeem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInAssertionRequest {
+    pub assertion: String,
+}
+
 /// Response of `POST /v1/web/login` and `GET /v1/web/session`.
 ///
 /// `GET /v1/web/session` describes whoever the request is authenticated as.

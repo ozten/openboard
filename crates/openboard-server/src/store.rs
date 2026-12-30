@@ -34,6 +34,7 @@ use crate::Mode;
 pub mod grants;
 pub(crate) mod manifests;
 mod presence;
+pub(crate) mod signin;
 mod tasks;
 
 pub(crate) use grants::{Access, Snapshot};
@@ -47,7 +48,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -762,6 +763,9 @@ impl Store {
         if version < 11 {
             tx.execute_batch(MIGRATE_V10_TO_V11)?;
         }
+        if version < 12 {
+            tx.execute_batch(signin::MIGRATE_V11_TO_V12)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         // A server that was killed, or stopped while something else read
@@ -1056,107 +1060,6 @@ impl Store {
             client,
             replaces,
         )
-    }
-
-    pub(crate) fn github_login(
-        &self,
-        sign_in: &crate::github_signin::VerifiedSignIn,
-        prelinks: &std::collections::BTreeMap<String, String>,
-        client: Option<IpAddr>,
-        replaces: Option<&str>,
-    ) -> Result<Option<(String, Credential)>> {
-        use crate::github_signin::ISSUER;
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = now_ms();
-        if sign_in.expires_ms <= now {
-            return Ok(None);
-        }
-        let linked: Option<(String, bool)> = tx
-            .query_row(
-                "SELECT person_id, disabled FROM person_identities
-                 WHERE issuer = ?1 AND subject = ?2",
-                [ISSUER, &sign_in.subject],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let person_id = match linked {
-            Some((id, false)) => id,
-            Some((_, true)) => return Ok(None),
-            None => {
-                let handle = match prelinks.get(&sign_in.subject) {
-                    Some(handle) => handle,
-                    None => {
-                        let Some(email) = &sign_in.email_handle else {
-                            return Ok(None);
-                        };
-                        if prelinks.values().any(|name| name == email) {
-                            return Ok(None);
-                        }
-                        email
-                    }
-                };
-                // A principal can outlive revocation or expiry of all its
-                // credentials and invites, including on older schemas.
-                let id: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM principals
-                         WHERE handle_key = ?1 AND kind = 'person'
-                           AND NOT EXISTS (
-                               SELECT 1 FROM person_identities
-                                WHERE person_id = principals.id AND issuer = ?3
-                           )
-                           AND (
-                               EXISTS (SELECT 1 FROM invites WHERE principal_id = principals.id
-                                       AND used_ms IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
-                               OR EXISTS (SELECT 1 FROM credentials WHERE principal_id = principals.id
-                                          AND parent_id IS NULL AND revoked_ms IS NULL AND expires_ms > ?2)
-                           )",
-                        params![handle, now, ISSUER],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let Some(id) = id else { return Ok(None) };
-                tx.execute(
-                    "INSERT INTO person_identities (issuer, subject, person_id) VALUES (?1, ?2, ?3)",
-                    params![ISSUER, sign_in.subject, id],
-                )?;
-                id
-            }
-        };
-        tx.execute("DELETE FROM signin_nonces WHERE expires_ms <= ?1", [now])?;
-        if tx.execute(
-            "INSERT INTO signin_nonces (nonce, expires_ms) VALUES (?1, ?2)
-             ON CONFLICT (nonce) DO NOTHING",
-            params![
-                sign_in.nonce,
-                now + crate::github_signin::CHALLENGE_LIFETIME * 1000
-            ],
-        )? == 0
-        {
-            return Ok(None);
-        }
-        let (secret, credential) = identity::issue_credential(
-            &tx,
-            InviteKind::Person,
-            &person_id,
-            now,
-            crate::github_signin::SESSION_LIFETIME_MS,
-        )
-        .map_err(StoreError::Other)?;
-        identity::log(
-            &tx,
-            &LogEntry {
-                kind: log_kinds::WEB_LOGIN_SUCCEEDED,
-                principal: Some(&credential.handle),
-                credential_id: Some(&credential.id),
-                client,
-                detail: Some("GitHub"),
-            },
-        )?;
-        replace_session(&tx, &credential, replaces, client, now)?;
-        tx.commit()?;
-        Ok(Some((secret, credential)))
     }
 
     fn redeem(

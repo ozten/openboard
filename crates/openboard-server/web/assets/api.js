@@ -171,16 +171,16 @@ export function cliInvite() {
   return request("POST", "/v1/web/cli-invite", { body: {} });
 }
 
-export async function githubEnabled() {
-  return (await send("GET", "/v1/web/github")).enabled;
+export async function signInProviders() {
+  return (await send("GET", "/v1/web/signin")).providers;
 }
 
-export async function startGitHub() {
-  return (await send("POST", "/v1/web/github", { body: {} })).url;
+export async function startSignIn(provider) {
+  return (await send("POST", "/v1/web/signin", { body: { provider } })).url;
 }
 
-export async function redeemGitHub(assertion) {
-  return adopt(await send("POST", "/v1/web/github/redeem", { body: { assertion } }));
+export async function redeemSignIn(assertion) {
+  return adopt(await send("POST", "/v1/web/signin/redeem", { body: { assertion } }));
 }
 
 function adopt(session) {

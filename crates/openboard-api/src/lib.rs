@@ -177,7 +177,12 @@ pub const CURSOR_START: &str = "start";
 /// Level 8 is agent manifests: `PUT /v1/manifest`, the agents listed on a
 /// board with their cards (see [`agents`]), and the manifest of a token and
 /// of an agent.
-pub const API_LEVEL: u32 = 8;
+///
+/// Level 9 is company sign-in: `GET` and `POST /v1/web/signin` list the
+/// sign-in providers and start a sign-in with one, and `POST
+/// /v1/web/signin/redeem` finishes it. They replace the `/v1/web/github`
+/// routes.
+pub const API_LEVEL: u32 = 9;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

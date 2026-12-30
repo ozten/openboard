@@ -595,6 +595,9 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
              ALTER TABLE credentials DROP COLUMN previous_hash;
              DROP TABLE agent_manifests;
              ALTER TABLE principals DROP COLUMN contact;
+             DROP TABLE signin_providers;
+             DROP TABLE signin_prelinks;
+             ALTER TABLE credentials DROP COLUMN signin_issuer;
              PRAGMA user_version = 9;",
         )
         .unwrap();
@@ -610,7 +613,7 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
         board.count("SELECT count(*) FROM credentials WHERE renewable_until_ms IS NOT NULL"),
         0
     );
-    assert_eq!(board.count("PRAGMA user_version"), 11);
+    assert_eq!(board.count("PRAGMA user_version"), 12);
     let ada = board.sign_in(ADA).await;
     assert!(board.agent_ids(&ada).await.contains(&id(&agent).to_owned()));
     let new = board.renewable(&ada).await;
