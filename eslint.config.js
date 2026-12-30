@@ -14,7 +14,7 @@ export default defineConfig([
     ".claude/",
   ]),
   {
-    files: ["**/*.js"],
+    files: ["**/*.js", "**/*.mjs"],
     extends: [js.configs.recommended],
     linterOptions: { reportUnusedDisableDirectives: "error" },
     rules: {
@@ -27,6 +27,11 @@ export default defineConfig([
   {
     files: ["crates/openboard-server/web/assets/*.js"],
     languageOptions: { sourceType: "module", globals: globals.browser },
+  },
+  {
+    // The page's logic that needs no browser, run by `node --test`.
+    files: ["crates/openboard-server/web/test/*.mjs"],
+    languageOptions: { sourceType: "module", globals: globals.node },
   },
   {
     files: ["website/site.js"],
