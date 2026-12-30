@@ -339,6 +339,11 @@ URL. Spellings of one URL, such as `https://Board.example:443` and
 board, such as one given with `openboard invite --url`, is fine: what counts
 is the board's own public URL, not the address a client uses.
 
+The `openboard` command and the TypeScript SDK send a `BOARD_TOKEN` that names
+a board only to that board's URL, and refuse any other before connecting. A
+pinned fingerprint (`BOARD_FINGERPRINT`) lifts this, since the certificate
+proves which board answers at another `https://` address.
+
 A token made before boards did this names none, and works until it expires or
 is revoked. Browser sessions are not affected.
 

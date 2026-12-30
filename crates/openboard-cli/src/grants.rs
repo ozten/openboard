@@ -2,10 +2,14 @@
 //! the grant commands an agent or a person runs against a network board.
 //! The operator's own are under `openboard admin`.
 
+use openboard_api::auth::token_audience;
 use openboard_api::grants::{Grant, NewChannel, NewGrant};
+use reqwest::Url;
 
 use crate::cli::{ChannelCreateArgs, ExplainArgs, GrantArgs, UngrantArgs};
 use crate::error::Failure;
+use crate::logins::Secret;
+use crate::target::other_board;
 use crate::{render, Ctx};
 
 fn line(grant: &Grant) -> String {
@@ -244,6 +248,13 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
                      when it expires"
                 );
             }
+            let named = token_audience(&minted.token).filter(|_| {
+                let secret = Secret::new(minted.token.clone());
+                ctx.target.fingerprint.is_none()
+                    && Url::parse(&ctx.target.url)
+                        .is_ok_and(|url| other_board(&secret, &url).is_some())
+            });
+            let url = named.as_deref().unwrap_or(&ctx.target.url);
             #[derive(serde::Serialize)]
             struct Out<'a> {
                 #[serde(flatten)]
@@ -254,13 +265,13 @@ pub async fn agent(ctx: &Ctx<'_>, command: &crate::cli::AgentCommand) -> Result<
             }
             let out = Out {
                 minted: &minted,
-                url: &ctx.target.url,
+                url,
                 fingerprint: ctx.target.fingerprint.as_deref(),
             };
             ctx.print(&out, || {
                 let mut lines = vec![
                     format!("# derived token {}", describe(&minted.info)),
-                    format!("export BOARD_URL={}", crate::shell_quote(&ctx.target.url)),
+                    format!("export BOARD_URL={}", crate::shell_quote(url)),
                     match &ctx.target.fingerprint {
                         Some(fingerprint) => format!(
                             "export BOARD_FINGERPRINT={}",

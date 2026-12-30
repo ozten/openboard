@@ -33,9 +33,8 @@ use serde::de::DeserializeOwned;
 use crate::compat::{self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, TASKS};
 use crate::error::{codes, Failure};
 use crate::logins::Secret;
-use crate::render;
 use crate::renewal::{self, bearer, Keeper, Present};
-use crate::target::{bad_url, Origin, Target};
+use crate::target::{bad_url, other_board, Origin, Target};
 use crate::tls::{self, Distrust, Refusal, Trust, Verdict};
 
 /// What to do when a board no longer accepts a login.
@@ -320,19 +319,10 @@ impl Client {
         present: Present,
         wait: Duration,
     ) -> Option<Secret> {
-        let named = token_audience(sent.expose());
-        let here = self.base.origin();
-        let token_names_this_board = named
-            .as_deref()
-            .and_then(|named| Url::parse(named).ok())
-            .is_some_and(|named| named.origin() == here);
-        if !token_names_this_board && self.fingerprint.is_none() {
-            self.report_renewal_failure_once(&format!(
-                "the token names {}, not {}; set BOARD_URL to the board it names, or pin the \
-                 board with BOARD_FINGERPRINT",
-                named.as_deref().map_or("no board".to_owned(), render::safe),
-                here.ascii_serialization()
-            ));
+        if self.fingerprint.is_none() && token_audience(sent.expose()).is_none() {
+            self.report_renewal_failure_once(
+                "the token names no board; pin the board with BOARD_FINGERPRINT",
+            );
             return None;
         }
         let request = self
@@ -424,10 +414,8 @@ impl Client {
     }
 
     fn other_audience(&self) -> Option<(String, String)> {
-        let audience = token_audience(self.token.as_ref()?.expose())?;
-        let audience = Url::parse(&audience).ok()?.origin();
-        let base = self.base.origin();
-        (audience != base).then(|| (audience.ascii_serialization(), base.ascii_serialization()))
+        let audience = other_board(self.token.as_ref()?, &self.base)?;
+        Some((audience, self.base.origin().ascii_serialization()))
     }
 
     /// Turns a server error into a failure, replacing API-level hints with

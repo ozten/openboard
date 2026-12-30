@@ -553,6 +553,40 @@ fn agents_join_a_trusted_board_by_its_host_name_with_no_fingerprint() {
 }
 
 #[test]
+fn a_derived_token_is_printed_with_the_url_it_names() {
+    let hosted = Hosted::new();
+    hosted.install(&hosted.authority.issue(&["localhost", "127.0.0.1"]));
+    let _board = hosted.start();
+    let by_address = format!("https://127.0.0.1:{}", hosted.port);
+    let invite = altered(&hosted.invite("agent-a"), |invite| {
+        invite.url.clone_from(&by_address);
+    });
+    let agent = hosted.agent();
+    run(agent.cli().args(["join", &invite])).ok();
+    let mint = ["agent", "token", "--can", "notes=read", "--ttl", "10m"];
+
+    let minted = run(agent.cli().arg("--json").args(mint)).ok().json();
+    assert_eq!(minted["url"], hosted.url(), "{minted}");
+    let lines = run(agent.cli().args(mint)).ok();
+    assert!(
+        lines
+            .stdout
+            .contains(&format!("export BOARD_URL={}\n", hosted.url())),
+        "{lines:?}"
+    );
+
+    let who = run(hosted
+        .agent()
+        .cli()
+        .env("BOARD_URL", minted["url"].as_str().unwrap())
+        .env("BOARD_TOKEN", minted["token"].as_str().unwrap())
+        .args(["--json", "whoami"]))
+    .ok()
+    .json();
+    assert_eq!(who["actor"]["handle"], "agent-a", "{who}");
+}
+
+#[test]
 fn a_certificate_no_trusted_authority_vouches_for_is_refused_before_anything_is_sent() {
     let hosted = Hosted::new();
     let _board = hosted.start();
@@ -584,23 +618,20 @@ fn a_certificate_no_trusted_authority_vouches_for_is_refused_before_anything_is_
     // Nothing was sent: the single-use code is still good.
     let agent = hosted.agent();
     run(agent.cli().args(["join", &invite])).ok();
-    let token = agent.logins()["logins"][0]["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
 
     // The certificate is for `localhost` and for no other name, the
     // address it is reached at included.
+    let unnamed = format!("obt_{}", "0".repeat(64));
     let by_address = format!("https://127.0.0.1:{}", hosted.port);
     let out = run(hosted
         .agent()
         .cli()
         .env("BOARD_URL", &by_address)
-        .env("BOARD_TOKEN", &token)
+        .env("BOARD_TOKEN", &unnamed)
         .args(["--json", "whoami"]));
     let error = out.error(1, "certificate_untrusted");
     assert!(error.message.contains("is not for 127.0.0.1"), "{out:?}");
-    assert!(!format!("{out:?}").contains(&token), "{out:?}");
+    assert!(!format!("{out:?}").contains(&unnamed), "{out:?}");
 }
 
 #[test]
@@ -919,13 +950,8 @@ fn a_token_is_renewed_only_with_the_board_it_names_or_a_pinned_one() {
     let other = board.url.replace("127.0.0.1", "localhost");
     let (out, kept) = board.whoami(&old, &other, false);
     assert_eq!(kept, None);
-    assert_eq!(board.requests(), [whoami(&old)]);
-    assert_eq!(
-        out.stderr.matches("could not renew this token").count(),
-        1,
-        "{}",
-        out.stderr
-    );
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    assert!(board.requests().is_empty());
     assert!(out.stderr.contains("BOARD_FINGERPRINT"), "{}", out.stderr);
     assert!(!out.stderr.contains(&old), "{}", out.stderr);
 

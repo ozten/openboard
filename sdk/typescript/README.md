@@ -76,6 +76,12 @@ fails with `certificate_mismatch`. A certificate the authorities do not
 vouch for, or one for another hostname, fails with `certificate_untrusted`;
 if the board is self-signed, pass its fingerprint.
 
+A token made by a current board names that board's URL. The SDK sends it only
+to that URL, or, with a `fingerprint`, to another `https://` address whose
+certificate matches the pin. Anything else fails with `usage` at the first
+call, before connecting. A replacement `fetch` checks no pin, so with one the
+`url` must be the one the token names.
+
 `as(profile)` returns the same board as another profile. `as(null)` acts as
 the login itself.
 

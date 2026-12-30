@@ -19,11 +19,13 @@
 
 use std::path::PathBuf;
 
-use openboard_api::auth::parse_fingerprint;
+use openboard_api::auth::{parse_fingerprint, token_audience};
+use reqwest::Url;
 
 use crate::cli::DEFAULT_URL;
 use crate::error::{codes, Failure, EXIT_USAGE};
 use crate::logins::{same_principal, same_url, Login, Secret, Store};
+use crate::render;
 
 const GET_AN_INVITE: &str = "ask the board's operator for an invite (`openboard invite <name>` \
                              on the board's host), then run `openboard join <invite>`";
@@ -149,6 +151,15 @@ fn is_http(url: &str) -> bool {
     starts_with_ignoring_case(url, "http://")
 }
 
+pub fn other_board(token: &Secret, url: &Url) -> Option<String> {
+    let named = token_audience(token.expose())?;
+    match Url::parse(&named) {
+        Ok(named) if named.origin() == url.origin() => None,
+        Ok(named) => Some(named.origin().ascii_serialization()),
+        Err(_) => Some(render::safe(&named)),
+    }
+}
+
 pub fn bad_url(url: &str, why: &str) -> Failure {
     Failure::usage(format!("the board URL {url:?} {why}")).next(
         "set --url or BOARD_URL to something like http://127.0.0.1:7878 for a local board, or \
@@ -213,8 +224,21 @@ pub fn resolve(
                 // against the certificate authorities.
                 None => None,
             };
+        let url = url.trim_end_matches('/');
+        if let (None, Ok(base)) = (&fingerprint, Url::parse(url)) {
+            if let Some(named) = other_board(token, &base) {
+                let here = base.origin().ascii_serialization();
+                return Err(Failure::usage(format!(
+                    "BOARD_TOKEN is for the board at {named}, not {here}, so it is not sent"
+                ))
+                .next(format!(
+                    "set BOARD_URL (or --url) to {named}, or, if {here} is the same board under \
+                     another address, pin it with BOARD_FINGERPRINT"
+                )));
+            }
+        }
         return Ok(Target {
-            url: url.trim_end_matches('/').to_owned(),
+            url: url.to_owned(),
             fingerprint,
             token: Some(token.clone()),
             principal: None,
@@ -473,6 +497,66 @@ mod tests {
             assert_eq!(failure.exit, EXIT_USAGE, "{failure:?}");
             assert!(!format!("{failure:?}").contains("envtoken"), "{failure:?}");
         }
+    }
+
+    fn with_token_for(named: &str, url: &str, fingerprint: Option<String>) -> Wanted {
+        Wanted {
+            url: Some(url.to_owned()),
+            login: None,
+            token: Some(Secret::new(openboard_api::auth::bind_token(
+                &"5e".repeat(32),
+                named,
+            ))),
+            fingerprint,
+        }
+    }
+
+    #[test]
+    fn a_token_that_names_another_board_is_refused_without_a_pin() {
+        for (named, url) in [
+            ("https://board.example", "https://other.example"),
+            ("https://board.example", "https://board.example:8443"),
+            ("https://board.example", "https://board.example."),
+            (
+                "https://board.example",
+                "https://board.example@evil.example",
+            ),
+            (
+                "https://board.example",
+                "https://board.example:443@evil.example",
+            ),
+            ("https://[2001:db8::1]:7878", "https://[2001:db8::2]:7878"),
+            ("https://?", "https://board.example"),
+        ] {
+            let wanted = with_token_for(named, url, None);
+            let failure = resolve(&wanted, never).unwrap_err();
+            assert_eq!(failure.exit, EXIT_USAGE, "{url}");
+            assert!(failure.message.contains(named), "{failure:?}");
+            let shown = format!("{failure:?}");
+            assert!(!shown.contains("obt_"), "{shown}");
+            assert!(!shown.contains(&"5e".repeat(32)), "{shown}");
+            assert!(shown.contains("BOARD_FINGERPRINT"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_token_is_accepted_at_its_board_or_at_a_pinned_one() {
+        for (named, url) in [
+            ("https://board.example", "HTTPS://Board.Example:443/"),
+            ("https://Board.example:443/", "https://board.example"),
+            (
+                "https://[2001:db8::1]:7878",
+                "https://[2001:DB8:0:0::1]:7878",
+            ),
+            ("https://board.example", "https://someone@board.example"),
+        ] {
+            assert!(
+                resolve(&with_token_for(named, url, None), never).is_ok(),
+                "{url}"
+            );
+        }
+        let pinned = with_token_for("https://board.example", "https://10.0.0.1:1", Some(fp()));
+        assert!(resolve(&pinned, never).is_ok());
     }
 
     #[test]

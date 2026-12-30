@@ -72,6 +72,13 @@ the machines that use it.
 
 ### Changed
 
+- **A token goes only to the board it names.** `openboard` and the
+  TypeScript SDK refuse, before connecting, to send a `BOARD_TOKEN` (or the
+  SDK's `token`) that names one board to a `BOARD_URL` with another origin,
+  unless `BOARD_FINGERPRINT` pins the board. The SDK never sends such a token
+  to an `http://` URL. `openboard agent token` prints the URL the new token
+  names when your login reaches the board, without a pin, at another address.
+  Tokens that name no board, and stored logins, work as before.
 - On macOS and Linux, a second SIGINT or SIGTERM within a second of the first
   is ignored, since it is usually the same request delivered twice. A later
   one still makes `openboard` exit at once.
@@ -95,6 +102,10 @@ the machines that use it.
   from) now ends the tokens made since this version: each agent and CLI login
   needs a new invite or token. The server says so when it starts under a new
   URL. Starting it again with the earlier URL accepts them again.
+- If you set `BOARD_TOKEN` and reach a board whose certificate comes from a
+  certificate authority at an address other than the one its token names, set
+  `BOARD_URL` to the named URL, or set `BOARD_FINGERPRINT` to the board's
+  certificate to keep the other address.
 - The first start moves the database to schema 11, and writes a backup beside
   it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md).
