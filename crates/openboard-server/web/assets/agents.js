@@ -284,7 +284,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     if (!on) {
       return;
     }
-    let answer = null;
+    let answer;
     try {
       const { wanted: skills, wanted_more: more } = await api.listBoardSkills(on);
       answer = { board: on, skills, more };
