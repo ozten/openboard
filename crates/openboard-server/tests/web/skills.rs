@@ -1,7 +1,7 @@
 use super::{csrf_failed, error_of, Browser, Net};
 use openboard_api::agents::{
     agent_skills_path, board_agents_path, board_skills_path, BoardAgents, BoardSkills, SkillLevel,
-    SkillRecord, VouchRequest, VouchedSkills, MANIFEST_PATH,
+    SkillRecord, VouchRequest, VouchedSkills, MANIFEST_PATH, MAX_WANTED_SKILLS,
 };
 use openboard_api::tasks::{
     ClaimReadyResponse, CreateTaskResponse, CreateTasksResponse, TaskList, TaskView, Warning,
@@ -82,7 +82,7 @@ impl Net {
         withdraw: &[&str],
     ) -> Vec<SkillRecord> {
         let request = VouchRequest {
-            declared_at: agent.declared_at.clone(),
+            declared_at: (!approve.is_empty()).then(|| agent.declared_at.clone()),
             approve: approve.iter().map(|s| (*s).to_owned()).collect(),
             withdraw: withdraw.iter().map(|s| (*s).to_owned()).collect(),
         };
@@ -150,6 +150,12 @@ impl Net {
         assert_eq!(response.status(), StatusCode::OK);
         response.json().await.unwrap()
     }
+}
+
+fn approve_as_operator(board: &Net, name: &str, skill: &str) {
+    let dir = board.data_dir();
+    let read = operator::agent_skills(&dir, name).unwrap().declared_at;
+    operator::vouch(&dir, name, read.as_deref(), &[skill.to_owned()], &[]).unwrap();
 }
 
 fn levels(records: &[SkillRecord]) -> Vec<(&str, SkillLevel, &str)> {
@@ -374,7 +380,7 @@ async fn a_worker_token_holds_its_agents_skills() {
     board
         .declared(&lead, &skilled("1", &[("review", "text")]))
         .await;
-    operator::vouch(&board.data_dir(), "lead", &["review".to_owned()], &[]).unwrap();
+    approve_as_operator(&board, "lead", "review");
 
     let narrower = json!({ "board": "general", "can": [format!("build/={VERBS}")] });
     for (parent, skill) in [(&agent.token, "coding"), (&lead, "review")] {
@@ -675,7 +681,7 @@ async fn upgrading_from_schema_11_starts_every_skill_at_self() {
         Err(OperatorError::SkillsNeedMigration)
     ));
     assert!(matches!(
-        operator::vouch(&data_dir, "lead", &["review".to_owned()], &[]),
+        operator::vouch(&data_dir, "lead", None, &["review".to_owned()], &[]),
         Err(OperatorError::SkillsNeedMigration)
     ));
 
@@ -718,14 +724,28 @@ async fn the_operator_vouches_for_a_standalone_agent() {
         .unwrap();
     assert_eq!(declared.status(), StatusCode::OK);
 
-    let (handle, manifest, records) = operator::agent_skills(&dir, "LEAD").unwrap();
-    assert_eq!(handle, "lead");
-    assert_eq!(manifest.unwrap().version, "1");
-    assert_eq!(levels(&records), [("review", SelfDeclared, "lead")]);
-    let (_, _, records) = operator::vouch(&dir, "lead", &review, &[]).unwrap();
+    let found = operator::agent_skills(&dir, "LEAD").unwrap();
+    assert_eq!(found.handle, "lead");
+    assert_eq!(found.manifest.unwrap().version, "1");
+    assert_eq!(levels(&found.vouched), [("review", SelfDeclared, "lead")]);
+    let read = found.declared_at.unwrap();
+    assert!(matches!(
+        operator::vouch(&dir, "lead", None, &review, &[]),
+        Err(OperatorError::InvalidSkills(_))
+    ));
+    assert!(matches!(
+        operator::vouch(&dir, "lead", Some("2020-01-01T00:00:00.000Z"), &review, &[]),
+        Err(OperatorError::SkillsChanged(_))
+    ));
+    let records = operator::vouch(&dir, "lead", Some(&read), &review, &[])
+        .unwrap()
+        .vouched;
     assert_eq!(levels(&records), [("review", Owner, "the operator")]);
-    let (_, _, records) = operator::vouch(&dir, "lead", &[], &review).unwrap();
+    let records = operator::vouch(&dir, "lead", None, &[], &review)
+        .unwrap()
+        .vouched;
     assert_eq!(levels(&records), [("review", SelfDeclared, "lead")]);
+    operator::vouch(&dir, "lead", None, &[], &["gone".to_owned()]).unwrap();
     assert!(operator::security_log(&dir, None)
         .unwrap()
         .iter()
@@ -737,11 +757,11 @@ async fn the_operator_vouches_for_a_standalone_agent() {
                 .ends_with("review, by operator")));
 
     assert!(matches!(
-        operator::vouch(&dir, "lead", &["ios".to_owned()], &[]),
+        operator::vouch(&dir, "lead", Some(&read), &["ios".to_owned()], &[]),
         Err(OperatorError::InvalidSkills(_))
     ));
     assert!(matches!(
-        operator::vouch(&dir, ADA, &review, &[]),
+        operator::vouch(&dir, ADA, Some(&read), &review, &[]),
         Err(OperatorError::PersonSkills(_))
     ));
     assert!(matches!(
@@ -757,11 +777,11 @@ async fn revoking_a_standalone_agent_ends_its_approvals() {
     board
         .declared(&lead, &skilled("1", &[("review", "text")]))
         .await;
-    operator::vouch(&dir, "lead", &["review".to_owned()], &[]).unwrap();
+    approve_as_operator(&board, "lead", "review");
     operator::revoke_principal(&dir, "lead").unwrap();
 
     let again = board.enrol("lead").await;
-    let (_, _, records) = operator::agent_skills(&dir, "lead").unwrap();
+    let records = operator::agent_skills(&dir, "lead").unwrap().vouched;
     assert_eq!(levels(&records), [("review", SelfDeclared, "lead")]);
     let task = board
         .created(&again, json!({ "requires": ["review"] }))
@@ -785,4 +805,198 @@ async fn an_agents_only_cli_login_approves_skills() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_approval_needs_the_read_text_and_a_withdrawal_does_not() {
+    let (board, _, ada) = Net::skills_board().await;
+    let agent = board
+        .skilled_agent(&ada, "worker", &["coding", "docs"])
+        .await;
+    board.vouch(&ada, &agent, &["coding", "docs"], &[]).await;
+    let error = error_of(
+        board
+            .vouch_raw(&ada, &agent.id, json!({ "approve": ["coding"] }))
+            .await,
+        StatusCode::BAD_REQUEST,
+        codes::INVALID_REQUEST,
+    )
+    .await;
+    assert!(error.error.message.contains("declared_at"), "{error:?}");
+
+    board
+        .declared(&agent.token, &skilled("2", &[("coding", "text")]))
+        .await;
+    let response = board
+        .vouch_raw(&ada, &agent.id, json!({ "withdraw": ["docs", "coding"] }))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let vouched = response.json::<VouchedSkills>().await.unwrap().vouched;
+    assert_eq!(
+        levels(&vouched),
+        [("coding", SelfDeclared, "ada@example.com/worker")]
+    );
+}
+
+#[tokio::test]
+async fn any_change_to_a_skill_drops_its_approval() {
+    let (board, _, ada) = Net::skills_board().await;
+    let mut agent = board.skilled_agent(&ada, "worker", &["coding"]).await;
+    let mut manifest = skilled("1", &[("coding", "text")]);
+    for (field, value) in [
+        ("name", json!("Other")),
+        ("tags", json!(["new"])),
+        ("examples", json!(["do it"])),
+    ] {
+        board.vouch(&ada, &agent, &["coding"], &[]).await;
+        manifest["skills"][0][field] = value;
+        agent.declared_at = board.declared(&agent.token, &manifest).await.declared_at;
+        assert_eq!(
+            board.count("SELECT count(*) FROM agent_skills WHERE level = 'self'"),
+            1,
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoking_the_last_credential_ends_approvals_by_any_path() {
+    let (board, lead, _) = Net::skills_board().await;
+    let dir = board.data_dir();
+    board
+        .declared(&lead, &skilled("1", &[("review", "text")]))
+        .await;
+    let approved = "SELECT count(*) FROM agent_skills WHERE level = 'owner'";
+    let ids = || -> Vec<String> {
+        operator::list_credentials(&dir)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.principal == "lead" && c.revoked_at.is_none())
+            .map(|c| c.id)
+            .collect()
+    };
+
+    let second = board.enrol("lead").await;
+    approve_as_operator(&board, "lead", "review");
+    let both = ids();
+    operator::revoke_credential(&dir, &both[0]).unwrap();
+    assert_eq!(board.count(approved), 1);
+    operator::revoke_credential(&dir, &both[1]).unwrap();
+    assert_eq!(board.count(approved), 0);
+    drop(second);
+
+    let third = board.enrol("lead").await;
+    assert_eq!(board.count(approved), 0);
+    approve_as_operator(&board, "lead", "review");
+    let response = board
+        .http
+        .post(board.at("/v1/logout"))
+        .bearer_auth(&third)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(board.count(approved), 0);
+    let again = board.enrol("lead").await;
+    let task = board
+        .created(&again, json!({ "requires": ["review"] }))
+        .await
+        .task;
+    board.not_eligible(&again, &task.id, "review:owner").await;
+}
+
+#[tokio::test]
+async fn the_wanted_list_is_bounded() {
+    let (board, lead, _) = Net::skills_board().await;
+    for batch in 0..2 {
+        let tasks: Vec<Value> = (0..13)
+            .map(|at| {
+                let skills: Vec<String> = (0..8).map(|n| format!("s{batch}-{at}-{n}")).collect();
+                json!({ "text": "work", "requires": skills })
+            })
+            .collect();
+        let response = board
+            .task_post(
+                &lead,
+                "/batch",
+                json!({ "channel": "build/api", "tasks": tasks }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let seen = board.skills_seen(&lead).await;
+    assert_eq!(seen.wanted.len(), MAX_WANTED_SKILLS);
+    assert!(seen.wanted_more);
+}
+
+#[tokio::test]
+async fn satisfied_tasks_do_not_fill_the_wanted_window() {
+    let (board, lead, _) = Net::skills_board().await;
+    board
+        .declared(&lead, &skilled("1", &[("review", "text")]))
+        .await;
+    approve_as_operator(&board, "lead", "review");
+    board
+        .created(&lead, json!({ "requires": ["payroll"] }))
+        .await;
+    let met = board
+        .created(&lead, json!({ "requires": ["review"] }))
+        .await
+        .task
+        .id;
+    board.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2100)
+         INSERT INTO messages (id, board_id, channel, thread_id, actor_id, text, created_at, seq)
+         SELECT 'copy' || i, board_id, channel, thread_id, actor_id, text, created_at, seq + i
+           FROM n, messages WHERE id = '{met}';
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2100)
+         INSERT INTO tasks (id, board_id, channel, state, creator_actor, creator_principal,
+                            changed_actor, changed_at, brief_revision, created_seq)
+         SELECT 'copy' || i, board_id, channel, state, creator_actor, creator_principal,
+                changed_actor, changed_at, brief_revision, created_seq + i
+           FROM n, tasks WHERE id = '{met}'"
+    ));
+    board.sql(
+        "INSERT INTO task_skills (task_id, required, skill, level)
+         SELECT id, 1, 'review', 'owner' FROM tasks WHERE id LIKE 'copy%'",
+    );
+    let seen = board.skills_seen(&lead).await;
+    assert_eq!(wanted(&seen), [("payroll", Owner, true, 1)]);
+    assert!(!seen.wanted_more);
+
+    board.sql("UPDATE task_skills SET skill = 'other' WHERE task_id LIKE 'copy%'");
+    let seen = board.skills_seen(&lead).await;
+    assert_eq!(wanted(&seen), [("other", Owner, true, 2000)]);
+    assert!(seen.wanted_more);
+}
+
+#[tokio::test]
+async fn an_expired_credential_does_not_keep_approvals() {
+    let (board, lead, _) = Net::skills_board().await;
+    let dir = board.data_dir();
+    board
+        .declared(&lead, &skilled("1", &[("review", "text")]))
+        .await;
+    board.enrol("lead").await;
+    approve_as_operator(&board, "lead", "review");
+    let ids: Vec<String> = operator::list_credentials(&dir)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.principal == "lead")
+        .map(|c| c.id)
+        .collect();
+    board.sql(&format!(
+        "UPDATE credentials SET expires_ms = 0 WHERE id = '{}'",
+        ids[0]
+    ));
+    operator::revoke_credential(&dir, &ids[1]).unwrap();
+    assert_eq!(
+        board.count("SELECT count(*) FROM agent_skills WHERE level = 'owner'"),
+        0
+    );
+    let read = operator::agent_skills(&dir, "lead").unwrap().declared_at;
+    assert!(matches!(
+        operator::vouch(&dir, "lead", read.as_deref(), &["review".to_owned()], &[]),
+        Err(OperatorError::InvalidSkills(_))
+    ));
 }

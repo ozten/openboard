@@ -1158,7 +1158,54 @@ pub(crate) fn revoke_credential(
     if changed == 1 {
         end_cli_logins(conn, credential_id, now_ms)?;
     }
-    Ok(find_credential(conn, credential_id)?.map(|credential| (credential, changed == 1)))
+    let found = find_credential(conn, credential_id)?;
+    if let Some(credential) = found.as_ref().filter(|_| changed == 1) {
+        end_standalone_approvals(conn, &credential.principal_id, now_ms)?;
+    }
+    Ok(found.map(|credential| (credential, changed == 1)))
+}
+
+/// Whether the principal has a top-level credential that can still be used:
+/// not revoked, and unexpired or renewable.
+pub(crate) fn has_usable_credential(
+    conn: &Connection,
+    principal_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM credentials
+                         WHERE principal_id = ?1 AND parent_id IS NULL AND revoked_ms IS NULL
+                           AND (expires_ms > ?2 OR renewable_until_ms > ?2))",
+        params![principal_id, now_ms],
+        |row| row.get(0),
+    )
+}
+
+/// Ends the operator's approvals of a principal's skills once it has no
+/// usable top-level credential. Every revocation of such a credential must
+/// call this.
+fn end_standalone_approvals(
+    conn: &Connection,
+    principal_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    // Offline operator commands can open databases before migration.
+    if !conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'agent_skills')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? || has_usable_credential(conn, principal_id, now_ms)?
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE agent_skills
+            SET level = 'self', vouched_ms = ?1,
+                vouched_by = (SELECT handle FROM principals WHERE id = ?2)
+          WHERE principal_id = ?2 AND level = 'owner'",
+        params![now_ms, principal_id],
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,17 +1591,7 @@ pub(crate) fn revoke_principal(
             params![now_ms, principal_id],
         )?;
     }
-    if conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'agent_skills')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        conn.execute(
-            "UPDATE agent_skills SET level = 'self', vouched_by = ?1, vouched_ms = ?2
-              WHERE principal_id = ?3 AND level = 'owner'",
-            params![handle, now_ms, principal_id],
-        )?;
-    }
+    end_standalone_approvals(conn, &principal_id, now_ms)?;
     for id in &credentials {
         log(
             conn,

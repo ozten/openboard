@@ -5,16 +5,15 @@ use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use openboard_api::agents::{
-    BoardSkills, SkillHolder, SkillInUse, VouchRequest, VouchedSkills, WantedSkill,
-};
+use openboard_api::agents::{BoardSkills, SkillHolder, SkillInUse, VouchRequest, VouchedSkills};
 use openboard_api::codes;
 
 use super::agents_routes::{agents_on, entry};
 use super::tokens_routes::person_login;
-use super::{bad_path, read_json, ApiResult, AppError, Identity, Shared};
+use super::{bad_path, read_json, ApiResult, AppError, AppState, Identity, Shared};
 use crate::authz::Action;
-use crate::store::skills::{check_names, satisfied_by, written, VouchError};
+use crate::store::manifests::ListedAgent;
+use crate::store::skills::{check_names, satisfied_by, VouchError};
 use crate::Mode;
 
 pub(super) fn vouch_error(error: VouchError) -> AppError {
@@ -48,13 +47,19 @@ pub(super) async fn vouch(
             .status(StatusCode::PAYLOAD_TOO_LARGE)
     })?;
     check_names(&request.approve, &request.withdraw).map_err(AppError::invalid)?;
+    if !request.approve.is_empty() && request.declared_at.is_none() {
+        return Err(AppError::invalid(
+            "approving needs `declared_at`, the time of the manifest you read",
+        )
+        .next("read the agent's skills and send the `declared_at` shown with them"));
+    }
     let client = identity.client;
     let (handle, vouched) = state
         .db(move |state| {
             state.store.vouch_agent(
                 &caller,
                 &id,
-                &request.declared_at,
+                request.declared_at.as_deref(),
                 &request.approve,
                 &request.withdraw,
                 client,
@@ -76,16 +81,24 @@ pub(super) async fn list(
     if state.mode == Mode::Local {
         return Ok(Json(BoardSkills::default()));
     }
-    let (name, board_id) = (board.name.clone(), board.id);
-    let (agents, open) = state
+    let reader = state.clone();
+    state
         .db(move |state| {
-            Ok((
-                agents_on(state, &name, None)?,
-                state.store.open_task_skills(board_id)?,
-            ))
+            let agents = agents_on(state, &board.name, None)?;
+            let can_read =
+                |channel: &str| reader.allows(&caller, Action::Read, &board.name, Some(channel));
+            Ok(board_skills(state, board.id, agents, &can_read))
         })
-        .await?;
+        .await?
+        .map(Json)
+}
 
+fn board_skills(
+    state: &AppState,
+    board_id: i64,
+    agents: Vec<ListedAgent>,
+    can_read: &dyn Fn(&str) -> bool,
+) -> ApiResult<BoardSkills> {
     let mut held = BTreeSet::new();
     let mut in_use: BTreeMap<String, Vec<SkillHolder>> = BTreeMap::new();
     for agent in agents {
@@ -107,29 +120,10 @@ pub(super) async fn list(
             SkillInUse { id, agents }
         })
         .collect();
-
-    let mut tasks = BTreeMap::new();
-    for open in open {
-        if !state.allows(&caller, Action::Read, &board.name, Some(&open.channel))
-            || held.contains(&written(&open.skill, open.level))
-        {
-            continue;
-        }
-        *tasks
-            .entry((open.required, open.skill, open.level))
-            .or_insert(0) += open.tasks;
-    }
-    let mut wanted: Vec<WantedSkill> = tasks
-        .into_iter()
-        .map(|((required, id, level), tasks)| WantedSkill {
-            id,
-            level,
-            required,
-            tasks,
-        })
-        .collect();
-    wanted.sort_by(|a, b| {
-        (b.required, b.tasks, &a.id, a.level).cmp(&(a.required, a.tasks, &b.id, b.level))
-    });
-    Ok(Json(BoardSkills { skills, wanted }))
+    let (wanted, wanted_more) = state.store.wanted_skills(board_id, &held, can_read)?;
+    Ok(BoardSkills {
+        skills,
+        wanted,
+        wanted_more,
+    })
 }

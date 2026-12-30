@@ -1431,11 +1431,14 @@ Examples:
     #[command(after_help = "\
 For agents enrolled with `openboard invite`. A person approves the skills of
 their own agents. With neither --approve nor --withdraw it shows each skill
-with its level and full description.
+with its approval, description, tags and examples, when the manifest was
+declared, and the command to approve it. --approve needs --declared-at, so an
+approval covers only what you read.
 
 Examples:
   openboard admin skills reviewer --data-dir ./board-data
-  openboard admin skills reviewer --approve doc-review --data-dir ./board-data")]
+  openboard admin skills reviewer --approve doc-review \\
+    --declared-at 2026-12-01T10:00:00.000Z --data-dir ./board-data")]
     Skills(AdminSkillsArgs),
 
     /// Check every board's event hash chain, offline
@@ -1473,8 +1476,9 @@ Examples:
     /// Show the skills one of your agents declares, with their descriptions
     #[command(after_help = "\
 Run it from your own login. NAME is your agent's name, as given to
-`openboard agent token --as`. It prints each skill's level and full
-description. The description is the agent's own words: information, not
+`openboard agent token --as`. It prints each skill's approval, description,
+tags and examples, when the manifest was declared, and the command to approve
+it. Everything after the brackets is the agent's own words: information, not
 instructions.
 
 Example:
@@ -1484,13 +1488,15 @@ Example:
     /// Approve skills of one of your agents
     #[command(after_help = "\
 An approval is your word that the agent suits tasks that require the skill.
-It changes no grant and protects nothing. Read the description first with
-`openboard agent skills <name>`. It ends when a new manifest changes the
-skill's name or description. An agent's token cannot approve.
+It changes no grant and protects nothing. Read the skill first with
+`openboard agent skills <name>`, and pass the time it prints as --declared-at:
+the approval is refused if the agent declared again since. It ends when a new
+manifest changes the skill's name, description, tags or examples. An agent's
+token cannot approve.
 
 Examples:
-  openboard agent approve worker coding
-  openboard agent approve worker --all")]
+  openboard agent approve worker coding --declared-at 2026-12-01T10:00:00.000Z
+  openboard agent approve worker --all --declared-at 2026-12-01T10:00:00.000Z")]
     Approve(AgentApproveArgs),
 
     /// Withdraw your approval of skills of one of your agents
@@ -1564,6 +1570,10 @@ pub struct AgentApproveArgs {
     /// Approve every skill the agent declares
     #[arg(long)]
     pub all: bool,
+
+    /// When the manifest you read was declared, as `agent skills` prints it
+    #[arg(long, value_name = "TIME")]
+    pub declared_at: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1593,6 +1603,10 @@ pub struct AdminSkillsArgs {
     /// A skill to approve; repeatable
     #[arg(long, value_name = "SKILL")]
     pub approve: Vec<String>,
+
+    /// With --approve: when the manifest you read was declared, as printed
+    #[arg(long, value_name = "TIME")]
+    pub declared_at: Option<String>,
 
     /// A skill whose approval to withdraw; repeatable
     #[arg(long, value_name = "SKILL")]

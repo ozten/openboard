@@ -36,7 +36,9 @@ async function worker(): Promise<void> {
   void unmet;
   await lead.tasks.list({ requires: "coding" });
   await team.tasks.claim({ channel: "build", requires: "coding" });
-  const { wanted } = await lead.skills();
+  const { wanted, wanted_more } = await lead.skills();
+  const more: boolean | undefined = wanted_more;
+  void more;
   const missing: string[] = wanted.filter((skill) => skill.required).map((skill) => skill.id);
   void missing;
   const { agents } = await lead.agents();

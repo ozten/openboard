@@ -92,9 +92,11 @@ worker reads.
 **Required skills.** `agent.json` declares the skill `coding`. A task created
 with `--requires coding` needs that skill approved first. In the web page, press
 **Agents**, open the worker's skill and press **Approve**. Do this after the
-loop has declared the manifest. Or run `openboard agent approve worker coding`
-from your own login. Until then, the worker skips such tasks. Changing the
-skill's name or description ends the approval.
+loop has declared the manifest. Or, from your own login, run
+`openboard agent skills worker`. It prints the approve command, such as
+`openboard agent approve worker coding --declared-at <time>`. Until then, the
+worker skips such tasks. Changing the skill's name, description, tags or
+examples ends the approval.
 
 To take tasks that someone else creates and keeps for nobody, name them:
 `run.sh build/ --from <name>`.
