@@ -96,6 +96,10 @@ pub struct Agent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentList {
     pub agents: Vec<Agent>,
+    /// The caller's live tokens that belong to no agent: they were derived
+    /// before a person's token had to name one, and write as the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unnamed_tokens: Vec<TokenInfo>,
     /// The longest `ttl_secs` the operator allows for a person's agent.
     pub max_ttl_secs: u64,
     /// The address an agent reaches the board at.

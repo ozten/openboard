@@ -406,6 +406,8 @@ pub(crate) enum StoreError {
     Task(TaskError),
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
+    /// The credential the change is made with is not usable.
+    CredentialNotUsable,
     /// Another server holds the lock on the data directory.
     DataDirInUse,
     Sqlite(rusqlite::Error),
@@ -426,6 +428,7 @@ impl fmt::Display for StoreError {
             StoreError::TooManyReactions => f.write_str("too many reactions"),
             StoreError::Task(error) => write!(f, "task: {error:?}"),
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
+            StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
@@ -1148,6 +1151,8 @@ impl Store {
 
     /// Mints a token derived from `parent`, logged in the same transaction.
     /// `None` when the chain of derived tokens is already as deep as allowed.
+    /// Checks the parent again in that transaction, and refuses with
+    /// [`StoreError::CredentialNotUsable`] when it is not usable.
     pub(crate) fn derive_token(
         &self,
         parent: &Credential,
@@ -1156,8 +1161,11 @@ impl Store {
     ) -> Result<Option<(String, Credential)>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let minted =
-            identity::derive(&tx, parent, derivation, now_ms()).map_err(StoreError::Other)?;
+        let now = now_ms();
+        if !identity::credential_usable(&tx, &parent.id, now)? {
+            return Err(StoreError::CredentialNotUsable);
+        }
+        let minted = identity::derive(&tx, parent, derivation, now).map_err(StoreError::Other)?;
         if let Some((_, credential)) = &minted {
             let detail = format!(
                 "from {} on {}: {}",
@@ -3093,6 +3101,57 @@ mod tests {
         FILL_STATEMENTS.set(0);
         let result = read();
         (result, FILL_STATEMENTS.get())
+    }
+
+    #[test]
+    fn minting_checks_the_parent_credential() {
+        const TTL_MS: i64 = 60_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // A token names the board's URL, which a network start records.
+        identity::meta_set(&store.conn(), identity::META_URL, "https://board.example").unwrap();
+        let sign_in = || {
+            let kind = InviteKind::Person;
+            let invite = identity::create_invite(
+                &store.conn(),
+                "ada@example.com",
+                kind,
+                TTL_MS,
+                TTL_MS,
+                now_ms(),
+            )
+            .unwrap();
+            store
+                .web_login(&invite.code, None, None)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let mint = |parent: &Credential| {
+            let scope = ["*=read".to_owned()];
+            let derivation = identity::Derivation {
+                board: "general",
+                scope: &scope,
+                ttl_ms: TTL_MS,
+                profile: Some("worker"),
+                machine: None,
+            };
+            store.derive_token(parent, &derivation, None)
+        };
+        let refused =
+            |parent: &Credential| matches!(mint(parent), Err(StoreError::CredentialNotUsable));
+
+        let signed_out = sign_in();
+        assert!(mint(&signed_out).unwrap().is_some());
+        store.logout(&signed_out, None, None).unwrap();
+        assert!(refused(&signed_out));
+
+        let revoked = sign_in();
+        let agent = mint(&revoked).unwrap().unwrap().1;
+        assert!(mint(&agent).unwrap().is_some());
+        identity::revoke_principal(&store.conn(), "ada@example.com", now_ms()).unwrap();
+        assert!(refused(&revoked));
+        assert!(refused(&agent));
     }
 
     #[test]

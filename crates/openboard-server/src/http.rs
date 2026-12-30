@@ -660,6 +660,7 @@ impl From<StoreError> for AppError {
                 "the idempotency key was already used with a different request",
             )
             .next("use a new idempotency key for a new message"),
+            StoreError::CredentialNotUsable => AppError::unauthenticated(),
             StoreError::ThreadMissing => thread_not_found(),
             StoreError::MessageMissing => message_not_found(),
             StoreError::MessageDeleted => AppError::new(
