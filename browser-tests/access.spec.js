@@ -43,7 +43,7 @@ test("someone who manages the board sees its grants and checks access", async ({
   await expect(page).toHaveURL(/view=access/);
   await expect(page).toHaveTitle(/^Access · /);
   await expect(accessLink(page)).toHaveAttribute("aria-current", "true");
-  await expect(threadList(page).getByRole("region").getByRole("heading")).toHaveText([
+  await expect(page.locator("#access-groups").getByRole("heading")).toHaveText([
     "Whole board",
     "build and everything under it",
     "build only",
@@ -111,7 +111,7 @@ test("someone who manages one area sees it, a note, and can check access there",
   ]);
   await accessLink(page).click();
 
-  await expect(threadList(page).getByRole("region").getByRole("heading")).toHaveText(["build and everything under it"]);
+  await expect(page.locator("#access-groups").getByRole("heading")).toHaveText(["build and everything under it"]);
   await expect(note(page)).toBeVisible();
 
   await check(page, GRACE, "build/api");

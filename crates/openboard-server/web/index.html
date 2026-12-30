@@ -208,6 +208,11 @@
         <input id="new-thread-channel" type="text" required autocomplete="off" autocapitalize="none"
           spellcheck="false" placeholder="for example research/web" aria-describedby="new-thread-channel-hint">
         <p id="new-thread-channel-hint" class="hint">A path that does not exist yet becomes a new channel.</p>
+        <div id="new-thread-private-field" class="private-choice" hidden>
+          <label><input id="new-thread-private" type="checkbox" aria-describedby="new-thread-private-note"> Private</label>
+          <p id="new-thread-private-note" class="hint" role="status"></p>
+          <button id="new-thread-private-drop" type="button" hidden>Give up on private</button>
+        </div>
         <label for="new-thread-text">Message</label>
         <textarea id="new-thread-text" rows="4" required aria-describedby="new-thread-hint"></textarea>
         <div id="new-thread-error" class="error" role="alert" hidden></div>
@@ -293,6 +298,15 @@
             </form>
             <p id="access-note" class="hint access-note" hidden>Wider grants that you do not manage may also apply here.</p>
             <div id="access-groups"></div>
+            <section class="access-history" aria-labelledby="access-history-title">
+              <h3 id="access-history-title">History</h3>
+              <button id="access-history-toggle" type="button" aria-expanded="false" aria-controls="access-history-body">Show history</button>
+              <div id="access-history-body" hidden>
+                <p id="access-history-status" class="hint" role="status"></p>
+                <ol id="access-history-list"></ol>
+                <button id="access-history-more" type="button" hidden>Show older</button>
+              </div>
+            </section>
           </div>
         </div>
         <button id="more-threads" type="button" class="more" hidden>Show older threads</button>

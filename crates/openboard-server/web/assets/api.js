@@ -288,6 +288,16 @@ export function getPresence(board) {
 }
 
 /** The grants the person may manage: `GrantList`. */
+/** A page of the history of the grants, newest first: `HistoryList`. */
+export function listHistory(board, cursor) {
+  return request("GET", boardPath(board, "/grants/history"), { query: { cursor } });
+}
+
+/** `channel` is `{ path, private }`. */
+export function createChannel(board, channel) {
+  return request("POST", boardPath(board, "/channels"), { body: channel });
+}
+
 export function listGrants(board) {
   return request("GET", boardPath(board, "/grants"));
 }

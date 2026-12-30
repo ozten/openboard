@@ -1,5 +1,6 @@
 import { createGrantEditor, grantKey } from "./access-edit.js";
-import { groupGrants, managesBoard, patternTitle, presetName, slashText, verbsText, verdictText, whoText } from "./access-groups.js";
+import { createHistory } from "./access-history.js";
+import { GROUP_OF, groupGrants, managesBoard, patternTitle, presetName, slashText, verbsText, verdictText, whoText } from "./access-groups.js";
 import * as api from "./api.js";
 import { h, keepFocus, timeElement } from "./dom.js";
 import { bindSendForm, clearError } from "./forms.js";
@@ -27,6 +28,7 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
   let agents = [];
   let latest = 0;
   let checked = 0;
+  const history = createHistory({ getBoard });
   const editor = createGrantEditor({
     getBoard,
     getGrants: () => grants || [],
@@ -59,6 +61,7 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     el.channels.replaceChildren();
     clearAnswer();
     editor.reset();
+    history.reset();
     render();
   }
 
@@ -100,8 +103,14 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
       render();
     }
     if (listed.length > 0) {
+      history.refresh(JSON.stringify(ownGrants(listed)));
       refreshAgents(read, board);
     }
+  }
+
+  function ownGrants(listed) {
+    const { handle, kind } = getSession().actor;
+    return listed.filter((grant) => grant.grantee === handle || grant.grantee === GROUP_OF[kind]);
   }
 
   async function refreshAgents(read, board) {
