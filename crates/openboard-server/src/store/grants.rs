@@ -395,6 +395,8 @@ pub(crate) struct IssuerSpec {
     /// The ceilings that apply on this board.
     pub ceilings: Vec<crate::grants::Ceiling>,
     pub derived: bool,
+    /// `None` on a local board, which has no credentials.
+    pub credential_id: Option<String>,
 }
 
 impl IssuerSpec {
@@ -458,6 +460,29 @@ pub(crate) struct GrantRemoved {
 #[derive(Debug)]
 pub(crate) struct ChannelMade {
     pub grants: Vec<StoredGrant>,
+}
+
+fn require_held(
+    conn: &Connection,
+    board_id: i64,
+    issuer: &IssuerSpec,
+    path: &str,
+    needed: Verbs,
+    now: i64,
+) -> super::Result<()> {
+    let held: Vec<Grant> = board_grants(conn, board_id)?
+        .into_iter()
+        .map(|stored| stored.grant)
+        .collect();
+    let ceilings: Vec<&crate::grants::Ceiling> = issuer.ceilings.iter().collect();
+    let access = crate::grants::effective(&held, &issuer.subject, &ceilings, path, now);
+    if !access.verbs.contains_all(needed) {
+        return Err(refused(crate::grants::GrantError::NoAuthority {
+            pattern: Pattern::Channel(path.to_owned()),
+            missing: needed.minus(access.verbs),
+        }));
+    }
+    Ok(())
 }
 
 fn board_grants(conn: &Connection, board_id: i64) -> rusqlite::Result<Vec<StoredGrant>> {
@@ -537,15 +562,16 @@ impl super::Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
+        super::require_usable(&tx, issuer.credential_id.as_deref(), now)?;
+        let mut unknown = None;
         let grantee = match who {
             Who::Everyone => Grantee::Everyone,
             Who::Group(group) => Grantee::Group(*group),
             Who::Handle(handle) => match principal_by_handle(&tx, handle)? {
                 Some((id, _, _)) => Grantee::Principal(id),
                 None => {
-                    return Err(super::StoreError::Grant(GrantFailure::NoSuchPrincipal(
-                        handle.clone(),
-                    )))
+                    unknown = Some(handle);
+                    Grantee::Principal(String::new())
                 }
             },
         };
@@ -563,6 +589,11 @@ impl super::Store {
         let authorized_by = issuer
             .check(|iss| crate::grants::check_add(&held, iss, &new, now).map(|g| g.id.clone()))
             .map_err(refused)?;
+        if let Some(handle) = unknown {
+            return Err(super::StoreError::Grant(GrantFailure::NoSuchPrincipal(
+                handle.clone(),
+            )));
+        }
         new.id = insert(
             &tx,
             board.id,
@@ -608,6 +639,7 @@ impl super::Store {
     ) -> super::Result<GrantRemoved> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::require_usable(&tx, issuer.credential_id.as_deref(), now_ms())?;
         let stored = board_grants(&tx, board.id)?;
         let held: Vec<Grant> = stored.iter().map(|stored| stored.grant.clone()).collect();
         let authorized_by = issuer
@@ -684,16 +716,21 @@ impl super::Store {
         &self,
         board: &super::BoardRef,
         principal_id: &str,
+        credential_id: Option<&str>,
         profile: &str,
         scope: &[String],
     ) -> super::Result<()> {
-        self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::require_usable(&tx, credential_id, now_ms())?;
+        tx.execute(
             "INSERT INTO profile_limits (principal_id, board_id, profile, scope, set_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (principal_id, board_id, profile)
              DO UPDATE SET scope = excluded.scope, set_ms = excluded.set_ms",
             params![principal_id, board.id, profile, scope.join(" "), now_ms()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -702,12 +739,18 @@ impl super::Store {
         &self,
         board: &super::BoardRef,
         principal_id: &str,
+        credential_id: Option<&str>,
         profile: &str,
     ) -> super::Result<bool> {
-        Ok(self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::require_usable(&tx, credential_id, now_ms())?;
+        let cleared = tx.execute(
             "DELETE FROM profile_limits WHERE principal_id = ?1 AND board_id = ?2 AND profile = ?3",
             params![principal_id, board.id, profile],
-        )? == 1)
+        )? == 1;
+        tx.commit()?;
+        Ok(cleared)
     }
 
     /// The limited profiles of `principal_id` on `board`: (profile, scope).
@@ -769,13 +812,28 @@ impl super::Store {
     pub(crate) fn set_channel_intake(
         &self,
         board_id: i64,
+        issuer: Option<&IssuerSpec>,
         path: &str,
         intake: bool,
     ) -> super::Result<bool> {
-        Ok(self.conn().execute(
+        use crate::grants::{GrantError, Verb};
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(issuer) = issuer {
+            let now = now_ms();
+            super::require_usable(&tx, issuer.credential_id.as_deref(), now)?;
+            if issuer.derived {
+                return Err(refused(GrantError::DerivedToken));
+            }
+            let needed = Verbs::of(&[Verb::Read, Verb::GrantManage]);
+            require_held(&tx, board_id, issuer, path, needed, now)?;
+        }
+        let found = tx.execute(
             "UPDATE channels SET intake = ?3 WHERE board_id = ?1 AND path = ?2",
             params![board_id, path, intake],
-        )? == 1)
+        )? == 1;
+        tx.commit()?;
+        Ok(found)
     }
 
     pub(crate) fn board_grants(&self, board_id: i64) -> super::Result<Vec<StoredGrant>> {
@@ -785,8 +843,8 @@ impl super::Store {
     /// Creates an empty channel. A private one is closed to everyone and
     /// owned by its creator, in the same transaction (Z7). Fails if the
     /// channel or any channel under it exists, and for a private one if a
-    /// grant already reaches it. The caller checked `create` for a public
-    /// one.
+    /// grant already reaches it. A public one takes `read` and `create` there
+    /// on a network board.
     pub(crate) fn create_channel(
         &self,
         board: &super::BoardRef,
@@ -798,6 +856,12 @@ impl super::Store {
     ) -> super::Result<ChannelMade> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::require_usable(&tx, issuer.credential_id.as_deref(), now_ms())?;
+        if !private && issuer.credential_id.is_some() {
+            use crate::grants::Verb;
+            let needed = Verbs::of(&[Verb::Read, Verb::Create]);
+            require_held(&tx, board.id, issuer, path, needed, now_ms())?;
+        }
         // Z7's "nothing under it" rule protects a private channel's new
         // grants. A public creation fails only on the exact path, so it
         // cannot reveal a hidden child.

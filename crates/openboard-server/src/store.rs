@@ -1515,6 +1515,7 @@ impl Store {
     pub(crate) fn post(&self, target: PostTarget, post: NewPost) -> Result<Posted> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, post.credential_id.as_deref(), now_ms())?;
         let board = match target {
             PostTarget::Board(board) => board,
             PostTarget::NewBoard(name) => {
@@ -1629,6 +1630,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             return Err(StoreError::MessageDeleted);
@@ -1677,6 +1679,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             let message = load_message(&tx, board, message_id)?;
@@ -1727,6 +1730,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             return Err(StoreError::MessageDeleted);
@@ -1814,6 +1818,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             return Err(StoreError::MessageDeleted);
@@ -2428,6 +2433,20 @@ pub(crate) fn parse_cursor(prefix: &str, tag: &str, cursor: &str) -> Option<i64>
     let seq = i64::from_str_radix(digits, 16).ok()?;
     // Reject alternate spellings such as a sign or leading zeros.
     (seq >= 0 && format!("{seq:x}") == digits).then_some(seq)
+}
+
+pub(crate) fn require_usable(
+    conn: &Connection,
+    credential_id: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let Some(id) = credential_id else {
+        return Ok(());
+    };
+    if !identity::credential_usable(conn, id, now)? {
+        return Err(StoreError::CredentialNotUsable);
+    }
+    Ok(())
 }
 
 fn find_board(conn: &Connection, name: &str) -> Result<Option<BoardRef>> {
@@ -3144,7 +3163,10 @@ fn lock_data_dir(data_dir: &Path) -> Result<File> {
 
 #[cfg(test)]
 mod tests {
+    use super::grants::{IssuerSpec, Who};
     use super::*;
+    use crate::grants::{Grantee, Group, Pattern, Verb, Verbs};
+    use openboard_api::ActorKind;
 
     fn renewable(store: &Store) -> (Credential, Credential, String) {
         let now = now_ms();
@@ -3340,6 +3362,371 @@ mod tests {
         identity::revoke_principal(&store.conn(), "ada@example.com", now_ms()).unwrap();
         assert!(refused(&revoked));
         assert!(refused(&agent));
+    }
+
+    fn end_credential(store: &Store, issuer: &mut IssuerSpec, ended: &str) -> String {
+        let session = {
+            let id = issuer.credential_id.as_deref().unwrap();
+            identity::find_credential(&store.conn(), id)
+                .unwrap()
+                .unwrap()
+        };
+        let derive = |parent: &Credential| {
+            let scope = ["*=read".to_owned()];
+            let derivation = identity::Derivation {
+                board: "general",
+                scope: &scope,
+                ttl_ms: 3_600_000,
+                renew_ms: None,
+                profile: None,
+                machine: None,
+                manifest: None,
+            };
+            store
+                .derive_token(parent, &derivation, None)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let ending = if ended == "parent revoked" {
+            let parent = derive(&session);
+            issuer.credential_id = Some(derive(&parent).id);
+            parent.id
+        } else {
+            session.id
+        };
+        let conn = store.conn();
+        let other =
+            identity::issue_credential(&conn, InviteKind::Person, "prn_ada", now_ms(), 3_600_000)
+                .unwrap()
+                .1;
+        if ended == "expired" {
+            conn.execute(
+                "UPDATE credentials SET expires_ms = ?1 WHERE id = ?2",
+                params![now_ms() - 1, ending],
+            )
+            .unwrap();
+        } else {
+            identity::revoke_credential(&conn, &ending, now_ms()).unwrap();
+        }
+        other.id
+    }
+
+    fn rows(store: &Store) -> Vec<String> {
+        let conn = store.conn();
+        let mut statement = conn
+            .prepare(
+                "SELECT 'grant ' || id || ' ' || ifnull(removed_ms, '') FROM grants
+                 UNION ALL SELECT 'board ' || name || ' ' || head_seq FROM boards
+                 UNION ALL SELECT 'message ' || id || ' ' || revision || ' ' || text FROM messages
+                 UNION ALL SELECT 'task ' || id || ' ' || state || ' ' || epoch FROM tasks
+                 UNION ALL SELECT 'label ' || message_id || ' ' || key || ' ' || value FROM labels
+                 UNION ALL SELECT 'reaction ' || message_id || ' ' || name FROM reactions
+                 UNION ALL SELECT 'channel ' || path || ' ' || intake FROM channels
+                 UNION ALL SELECT 'limit ' || profile || ' ' || scope FROM profile_limits
+                 ORDER BY 1",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn manager(store: &Store) -> (BoardRef, IssuerSpec, String) {
+        let (session, _, _) = renewable(store);
+        let board = store.ensure_board("general").unwrap();
+        let grant = grants::insert(
+            &store.conn(),
+            board.id,
+            &Pattern::Board,
+            &Grantee::Principal("prn_ada".to_owned()),
+            Verbs::all(),
+            None,
+            grants::OPERATOR,
+        )
+        .unwrap();
+        let issuer = IssuerSpec {
+            subject: crate::grants::Subject {
+                id: "prn_ada".to_owned(),
+                kind: ActorKind::Person,
+            },
+            ceilings: Vec::new(),
+            derived: false,
+            credential_id: Some(session.id),
+        };
+        (board, issuer, grant)
+    }
+
+    #[test]
+    fn a_change_to_grants_channels_or_limits_needs_a_live_credential() {
+        for ended in ["revoked", "expired", "parent revoked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (board, mut live, _) = manager(&store);
+            let by = local_writer();
+            let add = |issuer: &IssuerSpec| {
+                store.add_grant(
+                    &board,
+                    &by,
+                    issuer,
+                    Pattern::Board,
+                    &Who::Group(Group::Agents),
+                    Verbs::of(&[Verb::Read]),
+                    None,
+                )
+            };
+            let create = |issuer: &IssuerSpec, path: &str, private: bool| {
+                store.create_channel(&board, &by, issuer, path, private, false)
+            };
+            let limit = |issuer: &IssuerSpec, profile: &str| {
+                store.set_profile_limit(
+                    &board,
+                    "prn_ada",
+                    issuer.credential_id.as_deref(),
+                    profile,
+                    &["*=read".to_owned()],
+                )
+            };
+            let clear = |issuer: &IssuerSpec| {
+                store.clear_profile_limit(
+                    &board,
+                    "prn_ada",
+                    issuer.credential_id.as_deref(),
+                    "worker",
+                )
+            };
+
+            create(&live, "dev", false).unwrap();
+            limit(&live, "worker").unwrap();
+            let removable = add(&live).unwrap().grant.grant.id;
+
+            let stale_id = live.credential_id.clone();
+            let other = end_credential(&store, &mut live, ended);
+            let mut stale = live.clone();
+            if ended != "parent revoked" {
+                stale.credential_id = stale_id;
+            }
+
+            let before = rows(&store);
+            let refusals = [
+                add(&stale).map(drop),
+                store
+                    .remove_grant(&board, &by, &stale, &removable)
+                    .map(drop),
+                create(&stale, "news", false).map(drop),
+                create(&stale, "secret", true).map(drop),
+                store
+                    .set_channel_intake(board.id, Some(&stale), "dev", true)
+                    .map(drop),
+                limit(&stale, "other"),
+                clear(&stale).map(drop),
+            ];
+            for (n, result) in refusals.into_iter().enumerate() {
+                assert!(
+                    matches!(result, Err(StoreError::CredentialNotUsable)),
+                    "{ended}, call {n}: {result:?}"
+                );
+            }
+            assert_eq!(rows(&store), before, "{ended}");
+
+            let mut live = live.clone();
+            live.credential_id = Some(other);
+            add(&live).unwrap();
+            store.remove_grant(&board, &by, &live, &removable).unwrap();
+            create(&live, "news", false).unwrap();
+            create(&live, "secret", true).unwrap();
+            assert!(store
+                .set_channel_intake(board.id, Some(&live), "dev", true)
+                .unwrap());
+            limit(&live, "other").unwrap();
+            assert!(clear(&live).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_board_needs_a_live_credential() {
+        for ended in ["revoked", "expired", "parent revoked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (board, mut issuer, _) = manager(&store);
+            let writer = |credential_id: &Option<String>| Writer {
+                actor: local_writer().actor,
+                principal_id: "prn_ada".to_owned(),
+                credential_id: credential_id.clone(),
+            };
+            let mentions = || MentionInput {
+                candidates: Vec::new(),
+                local: false,
+            };
+            let post = |by: &Writer, target: PostTarget, key: &str| {
+                store.post(
+                    target,
+                    NewPost {
+                        channel: "dev".to_owned(),
+                        thread_id: None,
+                        actor: by.actor.clone(),
+                        principal_id: by.principal_id.clone(),
+                        credential_id: by.credential_id.clone(),
+                        text: "text".to_owned(),
+                        idempotency: Some((key.to_owned(), "same".to_owned())),
+                        mentions: mentions(),
+                    },
+                )
+            };
+            let task = |by: &Writer, target: PostTarget, key: &str| {
+                let new = tasks::NewTask {
+                    brief: tasks::Brief::New {
+                        channel: "dev".to_owned(),
+                        text: "a task".to_owned(),
+                        mentions: mentions(),
+                    },
+                    labels: Default::default(),
+                    needs: Vec::new(),
+                    skills: Default::default(),
+                    assignee: None,
+                    claim: None,
+                    idempotency: Some((key.to_owned(), "same".to_owned())),
+                };
+                store.create_task(target, by, new, false)
+            };
+            let batch = |by: &Writer, target: PostTarget| {
+                let entry = tasks::BatchEntry {
+                    key: None,
+                    text: "a task".to_owned(),
+                    labels: Default::default(),
+                    needs: Vec::new(),
+                    skills: Default::default(),
+                    assignee: None,
+                    mentions: mentions(),
+                };
+                store.create_tasks(target, by, "dev", vec![entry], None, false)
+            };
+            let existing = || PostTarget::Board(board.clone());
+            let new_board = |name: &str| PostTarget::NewBoard(name.to_owned());
+            let claim_ready = |by: &Writer| {
+                let channel = ChannelSel::Exact("dev".to_owned());
+                store.claim_ready(&board, by, &channel, &[], &[], None, None, &|_| true, false)
+            };
+            let act = |by: &Writer, id: &str| {
+                let cancel = tasks::Act::Cancel("done with it".to_owned());
+                store.task_act(&board, by, id, cancel, &|_| true, false)
+            };
+            let label = |by: &Writer, id: &str| {
+                let request = LabelsRequest {
+                    set: [("k".to_owned(), "v".to_owned())].into(),
+                    ..LabelsRequest::default()
+                };
+                store.label(&board, id, by, &request)
+            };
+
+            let by = writer(&issuer.credential_id);
+            let message = post(&by, existing(), "p").unwrap().message.id;
+            let first = task(&by, existing(), "t").unwrap().message.id;
+            task(&by, existing(), "u").unwrap();
+
+            let before_id = issuer.credential_id.clone();
+            let other = end_credential(&store, &mut issuer, ended);
+            let stale = if ended == "parent revoked" {
+                writer(&issuer.credential_id)
+            } else {
+                writer(&before_id)
+            };
+
+            let before = rows(&store);
+            let refusals = [
+                post(&stale, existing(), "q").map(drop),
+                post(&stale, existing(), "p").map(drop),
+                post(&stale, new_board("fresh"), "q").map(drop),
+                store
+                    .edit(&board, &message, &stale, "changed", None, &mentions())
+                    .map(drop),
+                store.delete(&board, &message, &stale, None).map(drop),
+                label(&stale, &message).map(drop),
+                store
+                    .react(&board, &message, &stale, "ada", "eyes", true)
+                    .map(drop),
+                task(&stale, existing(), "v").map(drop),
+                task(&stale, existing(), "t").map(drop),
+                task(&stale, new_board("other"), "v").map(drop),
+                batch(&stale, existing()).map(drop),
+                batch(&stale, new_board("third")).map(drop),
+                store.claim_task(&board, &stale, &first, None).map(drop),
+                claim_ready(&stale).map(drop),
+                act(&stale, &first).map(drop),
+            ];
+            for (n, result) in refusals.into_iter().enumerate() {
+                assert!(
+                    matches!(result, Err(StoreError::CredentialNotUsable)),
+                    "{ended}, call {n}: {result:?}"
+                );
+            }
+            assert_eq!(rows(&store), before, "{ended}");
+
+            let live = writer(&Some(other));
+            post(&live, new_board("fresh"), "q").unwrap();
+            store
+                .edit(&board, &message, &live, "changed", None, &mentions())
+                .unwrap();
+            label(&live, &message).unwrap();
+            store
+                .react(&board, &message, &live, "ada", "eyes", true)
+                .unwrap();
+            store.delete(&board, &message, &live, None).unwrap();
+            task(&live, new_board("other"), "v").unwrap();
+            batch(&live, new_board("third")).unwrap();
+            store.claim_task(&board, &live, &first, None).unwrap();
+            assert!(claim_ready(&live).unwrap().is_some());
+            act(&live, &first).unwrap();
+        }
+    }
+
+    #[test]
+    fn creating_a_public_channel_takes_authority_held_at_the_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (board, issuer, grant) = manager(&store);
+        let create =
+            |path: &str| store.create_channel(&board, &local_writer(), &issuer, path, false, false);
+
+        create("dev").unwrap();
+        grants::remove(&store.conn(), board.id, &grant, grants::OPERATOR).unwrap();
+        let before = rows(&store);
+        for path in ["news", "dev"] {
+            assert!(matches!(
+                create(path),
+                Err(StoreError::Grant(grants::GrantFailure::NoAuthority(_)))
+            ));
+        }
+        assert_eq!(rows(&store), before);
+    }
+
+    #[test]
+    fn changing_a_channels_mode_takes_authority_held_at_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (board, issuer, grant) = manager(&store);
+        store
+            .create_channel(&board, &local_writer(), &issuer, "dev", false, false)
+            .unwrap();
+        let set = |issuer: &IssuerSpec, intake: bool| {
+            store.set_channel_intake(board.id, Some(issuer), "dev", intake)
+        };
+        let refused = |result: Result<bool>| {
+            matches!(
+                result,
+                Err(StoreError::Grant(grants::GrantFailure::NoAuthority(_)))
+            )
+        };
+
+        assert!(set(&issuer, true).unwrap());
+        let mut derived = issuer.clone();
+        derived.derived = true;
+        assert!(refused(set(&derived, false)));
+        grants::remove(&store.conn(), board.id, &grant, grants::OPERATOR).unwrap();
+        assert!(refused(set(&issuer, false)));
+        assert_eq!(store.channel_intake(board.id, "dev").unwrap(), Some(true));
     }
 
     #[test]
