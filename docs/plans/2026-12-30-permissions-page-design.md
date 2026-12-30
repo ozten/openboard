@@ -66,7 +66,7 @@ The page asks for a second confirmation in two cases:
 
 ## 3. Server changes
 
-The board can already list, add, remove and explain grants over its API. Five
+The board can already list, add, remove and explain grants over its API. Four
 things are missing or too narrow.
 
 | Change | Why the page needs it |
@@ -75,7 +75,6 @@ things are missing or too narrow.
 | Preview a change without saving it | The board works out the effect, so the page never holds a second copy of the permission rules. |
 | Explain access inside the area you manage | See below. |
 | List removed grants | The board records who removed a grant and when, but nothing can read it. |
-| Suggest names | Only names already on this board. A manager does not get a list of everyone on the server. |
 
 **This changes a documented rule.** Today explaining someone else's access
 takes `grant.manage` at `*`. With this plan, someone who manages `build/` can
@@ -87,6 +86,10 @@ their own change.
 **Ending a grant sooner is a delayed removal.** A change that brings a grant's
 end forward must pass the same check as a removal. Otherwise a manager of
 `build/` could open it to wider permissions that they do not hold.
+
+**Names need no new route.** The page suggests names from the grants, the
+roster and the agents listing, which a manager can already read. It never lists
+everyone on the server.
 
 **No live updates.** A grant change is not an event. The page reads the list
 again when it opens, after each change and when the tab is shown. If someone
