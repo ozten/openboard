@@ -121,22 +121,21 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
   }
 
   /** Lets a channel known to be private through, if who else has access was accepted. */
-  function admit(record, { others }, channel) {
+  function admit(record, { others }, channel, accepted) {
     const shown = signature(others);
-    if (others.length > 0 && record.accepted !== shown) {
-      Object.assign(record, { attempt: "open", others, shown, accepted: null });
+    Object.assign(record, { attempt: others.length > 0 ? "open" : "made", others, shown });
+    if (others.length > 0 && accepted !== shown) {
       throw failure(`Others have access to ${channel} now, so the message was not posted.`);
     }
-    record.attempt = "made";
   }
 
   /** Returns once `channel` may be posted to as private, making it if need be. */
-  async function secure(board, channel) {
+  async function secure(board, channel, accepted) {
     const record = recordOf(board, channel);
     if (record.attempt) {
       const found = await read(board, channel);
       if (found.known) {
-        return admit(record, found, channel);
+        return admit(record, found, channel, accepted);
       }
       if (record.attempt !== "unknown") {
         record.attempt = "gone";
@@ -153,7 +152,7 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
       if (unsure) {
         const found = await read(board, channel);
         if (found.known) {
-          return admit(record, found, channel);
+          return admit(record, found, channel, accepted);
         }
       }
       if (error.transient) {
@@ -194,11 +193,13 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
     const { record } = standing();
     record.accepted = record.shown;
     el.box.form.requestSubmit();
+    // For that submit alone, also when it never got as far as posting.
+    record.accepted = null;
   });
   el.channel.addEventListener("input", render);
   el.channel.addEventListener("change", () => {
-    const { channel, taken } = standing();
-    if (wanted && channel && !taken) {
+    const { channel } = standing();
+    if (wanted && channel) {
       recordOf(getBoard(), channel);
     }
   });
@@ -219,8 +220,11 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
     },
     /** Makes the channel private, then runs `post`. */
     async post(board, channel, post) {
+      const record = recordOf(board, channel);
+      const { accepted } = record;
+      record.accepted = null;
       try {
-        await secure(board, channel);
+        await secure(board, channel, accepted);
       } finally {
         if (records.get(keyOf(board, channel))?.attempt) {
           onMade();
@@ -231,8 +235,9 @@ export function createPrivateChoice({ getBoard, getChannels, getSession, onMade 
       try {
         posted = await post();
       } catch (error) {
+        const kind = record.attempt === "open" ? "channel" : "private channel";
         throw failure(
-          `The private channel ${channel} exists, but the message was not posted: ${error.message}`,
+          `The ${kind} ${channel} exists, but the message was not posted: ${error.message}`,
           error.next,
         );
       }

@@ -406,6 +406,73 @@ test("access given to others meanwhile is shown, and accepted only as shown", as
   expect(seen).toEqual(["channels", "messages", "messages"]);
 });
 
+async function othersShown(page, pageErrors, networkBoard) {
+  await networkBoard.agent("bot");
+  await signInAs(page, pageErrors, networkBoard, MEMBER);
+  const seen = writes(page);
+  await failOnce(page, pageErrors);
+  await networkBoard.grant("plans", "agents", "read");
+  await post(page).click();
+  await expect(problem(page)).toContainText("Others have access to plans now");
+  return seen;
+}
+
+test("Post anyway covers one message, also when that one fails", async ({ page, pageErrors, networkBoard }) => {
+  const seen = await othersShown(page, pageErrors, networkBoard);
+  const anyway = threadForm(page).getByRole("button", { name: "Post anyway" });
+
+  await page.route(`**${MESSAGES}`, (route) => route.fulfill(busy));
+  pageErrors.allow(503, MESSAGES);
+  await anyway.click();
+  await expect(problem(page)).toContainText("The channel plans exists, but the message was not posted");
+  await page.unroute(`**${MESSAGES}`);
+  await expect(threadForm(page)).toContainText("All agents: Read only (plans only).");
+  await expect(threadForm(page)).not.toContainText("private channel plans was created");
+  await expect(anyway).toBeVisible();
+
+  await text(page).fill("Something else.");
+  await post(page).click();
+  await expect(problem(page)).toContainText("Others have access to plans now, so the message was not posted.");
+  await expect(post(page)).toBeEnabled();
+  expect(seen).toEqual(["channels", "messages", "messages"]);
+});
+
+test("Post anyway with nothing to post accepts nothing", async ({ page, pageErrors, networkBoard }) => {
+  const seen = await othersShown(page, pageErrors, networkBoard);
+  const anyway = threadForm(page).getByRole("button", { name: "Post anyway" });
+
+  for (const nothing of ["", "  "]) {
+    await text(page).fill(nothing);
+    await anyway.click();
+    await text(page).fill("Written afterwards.");
+    await post(page).click();
+    await expect(problem(page)).toContainText("Others have access to plans now");
+    await expect(post(page)).toBeEnabled();
+  }
+  expect(seen).toEqual(["channels", "messages"]);
+});
+
+test("Private asked for an existing channel is remembered", async ({ page, pageErrors, networkBoard }) => {
+  const bot = await networkBoard.agent("bot");
+  await networkBoard.grant("*", "bot", "read,post,create");
+  await bot.post("lobby", { text: "Already here." });
+  await signInAs(page, pageErrors, networkBoard, MEMBER);
+  await expect(channels(page).getByRole("link", { name: /lobby/ })).toBeVisible();
+  const seen = writes(page);
+  await compose(page, "", "Only for us.");
+  await privateBox(page).check();
+  await channelField(page).fill("lobby");
+  await channelField(page).press("Tab");
+  await channelField(page).fill("plans");
+  await privateBox(page).uncheck();
+  await channelField(page).fill("lobby");
+
+  await expect(threadForm(page)).toContainText("You asked for a private channel, so nothing is posted there.");
+  await post(page).click();
+  await expect(threadForm(page).getByRole("button", { name: "Give up on private" })).toBeFocused();
+  expect(seen).toEqual([]);
+});
+
 test("what was meant to be private stays so while another channel is written to", async ({
   page,
   pageErrors,

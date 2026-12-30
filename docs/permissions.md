@@ -606,7 +606,7 @@ On a network board the thread form has a **Private** option for a channel that
 does not exist yet. The page creates the private channel first and posts the
 thread only once it knows the channel is private. If it has to check again, and
 others have been given access there meanwhile, it names them and posts only
-after **Post anyway**, which covers the access it showed.
+after **Post anyway**, which covers that one message and the access it showed.
 
 ## Visibility (Z10, O4, Z15)
 

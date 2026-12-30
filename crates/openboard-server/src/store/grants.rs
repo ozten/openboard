@@ -898,6 +898,22 @@ fn manages(held: &[Grant], issuer: &IssuerSpec, pattern: &Pattern, now: i64) -> 
     issuer.check(|iss| crate::grants::authority(held, iss, pattern, Verbs::NONE, now).is_ok())
 }
 
+/// Every pattern that can contain `pattern`.
+fn at_and_above(pattern: &Pattern) -> Vec<Pattern> {
+    let mut found = vec![Pattern::Board];
+    if let Pattern::Channel(path) | Pattern::Subtree(path) = pattern {
+        let ends = path.match_indices('/').map(|(end, _)| end);
+        found.extend(
+            ends.chain([path.len()])
+                .map(|end| Pattern::Subtree(path[..end].to_owned())),
+        );
+    }
+    if let Pattern::Channel(_) = pattern {
+        found.push(pattern.clone());
+    }
+    found
+}
+
 /// The notice (Z9) for a change that opens channels to the one who made it.
 fn notice_text(by: &str, request: &GrantRequest, applied: &Applied) -> String {
     let Applied {
@@ -1143,8 +1159,24 @@ impl super::Store {
                 .filter(|grant| crate::grants::can_authorize(grant, &issuer.subject, now))
                 .collect()
         };
-        let visible = |pattern: &Pattern| manages(&held, issuer, pattern, now);
-        history::read(&conn, board.id, after, limit, !held.is_empty(), visible)
+        let manages_now = !held.is_empty();
+        let mut held_at: HashMap<Pattern, Vec<Grant>> = HashMap::new();
+        for grant in held {
+            held_at
+                .entry(grant.pattern.clone())
+                .or_default()
+                .push(grant);
+        }
+        let visible = |pattern: &Pattern| {
+            let near: Vec<Grant> = at_and_above(pattern)
+                .iter()
+                .filter_map(|at| held_at.get(at))
+                .flatten()
+                .cloned()
+                .collect();
+            manages(&near, issuer, pattern, now)
+        };
+        history::read(&conn, board.id, after, limit, manages_now, visible)
     }
 
     /// The principal with this handle, as a subject of grants, with its
@@ -1363,5 +1395,28 @@ impl super::Store {
         )?;
         tx.commit()?;
         Ok(ChannelMade { grants: made })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_containing_pattern_is_at_or_above() {
+        let all: Vec<Pattern> = ["*", "a/", "a", "a/b/", "a/b", "a/b/c", "ab/", "ab"]
+            .iter()
+            .map(|raw| Pattern::parse(raw, names::validate_channel).unwrap())
+            .collect();
+        for pattern in &all {
+            let found = at_and_above(pattern);
+            for other in &all {
+                assert_eq!(
+                    found.contains(other),
+                    other.contains(pattern),
+                    "{other} {pattern}"
+                );
+            }
+        }
     }
 }
