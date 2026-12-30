@@ -19,6 +19,8 @@ export const MAX_TASKS_PER_BATCH = 15;
 
 const PROFILE_HEADER = "x-board-profile";
 const API_LEVEL_HEADER = "x-openboard-client-api-level";
+const BOARD_LEVEL_HEADER = "x-openboard-api-level";
+const SKILLS_LEVEL = 10;
 const RATE_LIMIT_RETRIES = 4;
 const RENEWAL_LOOKS = 30;
 const RENEWAL_LOOK_MS = 100;
@@ -229,7 +231,7 @@ export class Board {
   }
 
   /** @internal */
-  async request(method, path, { query, body, signal, board = true } = {}) {
+  async request(method, path, { query, body, signal, board = true, minLevel } = {}) {
     const base = board ? `${this.#config.url}/v1/boards/${encodeURIComponent(this.#config.name)}` : `${this.#config.url}/v1`;
     const url = new URL(base + path);
     for (const [key, value] of Object.entries(query || {})) {
@@ -278,6 +280,15 @@ export class Board {
         });
       }
       if (response.ok) {
+        const level = Number(response.headers.get(BOARD_LEVEL_HEADER)) || 0;
+        if (minLevel && level < minLevel) {
+          throw new BoardError({
+            code: "invalid_request",
+            message: `this needs a board at API level ${minLevel}, and the board is at ${level}`,
+            hint: "ask the board's operator to upgrade the server",
+            origin: "handle",
+          });
+        }
         return parsed;
       }
       const error = parsed?.error ?? {};
@@ -410,6 +421,15 @@ export class Board {
     return this.request("PUT", "/manifest", { board: false, body: manifest });
   }
 
+  /**
+   * The skills the board's agents have, and those open tasks require or
+   * prefer that no connected agent has. A local board lists none. Needs API
+   * level 10.
+   */
+  skills() {
+    return this.request("GET", "/skills");
+  }
+
   // ----- Events ------------------------------------------------------------
 
   #eventsQuery(query = {}) {
@@ -506,6 +526,8 @@ function taskFields(options) {
   return {
     labels: options.labels,
     needs: options.needs,
+    requires: options.requires,
+    prefers: options.prefers,
     for: options.for,
     claim: options.claim || undefined,
     lease_secs: seconds(options.lease, "lease"),
@@ -529,7 +551,8 @@ export class Tasks {
    * thread holding that message. `input` is the brief, or an object with
    * `text`, `labels`, `needs` (task IDs), `for` (a profile, or
    * `@name[/profile]`), `claim: true` and `id` (an idempotency key).
-   * Returns `{ task, claim? }`.
+   * `requires` (`skill[:level]`) and `prefers` (skill IDs) route work and
+   * hide nothing. Returns `{ task, claim?, warnings }`.
    */
   async create(target, input = {}) {
     const options = typeof input === "string" ? { text: input } : input;
@@ -540,6 +563,7 @@ export class Tasks {
       claim: response.claim ? new ClaimedTask(this, response.claim) : undefined,
       cursor: response.cursor,
       duplicate: Boolean(response.duplicate),
+      warnings: response.warnings ?? [],
     };
   }
 
@@ -556,9 +580,10 @@ export class Tasks {
   }
 
   /** Open tasks, oldest first. `state` is `open` (default), `all`, a state, or several joined by commas. */
-  list({ channel, state, label, for: assignee, limit, after } = {}) {
+  list({ channel, state, label, for: assignee, requires, limit, after } = {}) {
     return this.#board.request("GET", "/tasks", {
-      query: { channel, state, label: labelFilter(label), for: assignee, limit, cursor: after },
+      query: { channel, state, label: labelFilter(label), for: assignee, requires, limit, cursor: after },
+      minLevel: requires ? SKILLS_LEVEL : undefined,
     });
   }
 
@@ -568,7 +593,7 @@ export class Tasks {
   }
 
   /**
-   * Claims task `id`, or with `{ channel, label, from, wait, lease }` the
+   * Claims task `id`, or with `{ channel, label, from, requires, wait, lease }` the
    * oldest ready task there: one kept for this handle first, then an
    * unassigned one created under this login, or by a creator in `from`.
    * A ready claim returns null when nothing is ready within `wait`.
@@ -578,7 +603,7 @@ export class Tasks {
       const claim = await this.#act(target, "claim", { lease_secs: seconds(options.lease, "lease") }, options.signal);
       return new ClaimedTask(this, claim);
     }
-    const { channel, label, from = [], wait, lease } = target;
+    const { channel, label, from = [], requires, wait, lease } = target;
     const signal = options.signal;
     const deadline = Date.now() + (seconds(wait, "wait") ?? 0) * 1000;
     for (;;) {
@@ -588,6 +613,7 @@ export class Tasks {
           channel,
           labels: labelFilters(label),
           from,
+          requires,
           wait: left > 0 ? Math.min(left, MAX_WAIT_SECS) : undefined,
           lease_secs: seconds(lease, "lease"),
         },

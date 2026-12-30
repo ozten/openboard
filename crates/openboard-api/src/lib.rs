@@ -31,6 +31,8 @@
 //! | PUT | `/v1/manifest` | [`agents::Manifest`] | [`agents::DeclaredManifest`] |
 //! | GET | `/v1/boards/{board}/agents` | | [`agents::BoardAgents`] |
 //! | GET | `/v1/boards/{board}/agents/{id}/card` | | [`agents::AgentCard`] |
+//! | POST | `/v1/agents/{agent_id}/skills` | [`agents::VouchRequest`] | [`agents::VouchedSkills`] |
+//! | GET | `/v1/boards/{board}/skills` | | [`agents::BoardSkills`] |
 //! | | `/v1/boards/{board}/tasks...` | | see [`tasks`] |
 //!
 //! The server also serves the web UI: `GET /` and `GET /join` return the
@@ -179,7 +181,12 @@ pub const CURSOR_START: &str = "start";
 /// of an agent.
 ///
 /// Level 9 adds [`tasks::Claim::warnings`], with [`codes::NO_MANIFEST`].
-pub const API_LEVEL: u32 = 9;
+///
+/// Level 10 is skills and eligibility: tasks that require and prefer skills,
+/// [`codes::NOT_ELIGIBLE`] and [`codes::SKILL_WANTED`], vouching for an
+/// agent's skills, `GET /v1/boards/{board}/skills`, and the skill records of
+/// an agent.
+pub const API_LEVEL: u32 = 10;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
@@ -281,6 +288,11 @@ pub mod codes {
     pub const DERIVED_TOKEN: &str = "derived_token";
     /// A warning on a claim: the agent has no manifest.
     pub const NO_MANIFEST: &str = "no_manifest";
+    /// The task requires a skill the agent lacks. `409`. Nothing changed.
+    pub const NOT_ELIGIBLE: &str = "not_eligible";
+    /// A warning on a created task: no agent on the board has a skill it
+    /// requires.
+    pub const SKILL_WANTED: &str = "skill_wanted";
     /// Tasks cannot be created or claimed in an intake channel (S4).
     pub const INTAKE_CHANNEL: &str = "intake_channel";
     /// The channel, or a channel under it, exists, or a grant already

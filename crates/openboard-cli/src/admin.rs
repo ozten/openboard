@@ -104,6 +104,14 @@ fn failure_of(error: OperatorError, data_dir: &Path) -> Failure {
         OperatorError::ContactNeedsMigration => {
             Failure::new(codes::OPERATOR_FAILED, message).next(start)
         }
+        OperatorError::SkillsNeedMigration => {
+            Failure::new(codes::OPERATOR_FAILED, message).next(start)
+        }
+        OperatorError::PersonSkills(_) => Failure::usage(message)
+            .next("they run `openboard agent approve <name> <skill>` from their own login"),
+        OperatorError::InvalidSkills(_) => Failure::usage(message).next(format!(
+            "see the agent's skills with `openboard admin skills <name> --data-dir {dir}`"
+        )),
         OperatorError::NotMigrated => Failure::new(codes::OPERATOR_FAILED, message).next(format!(
             "run `openboard admin upgrade-check --data-dir {dir}`, then start the server once"
         )),
@@ -403,6 +411,7 @@ fn data_dir_of(command: &AdminCommand) -> PathBuf {
         | AdminCommand::People(args)
         | AdminCommand::Credentials(args)
         | AdminCommand::Invites(args) => args.data_dir.clone(),
+        AdminCommand::Skills(args) => args.data.data_dir.clone(),
         AdminCommand::Revoke(args) => args.data.data_dir.clone(),
         AdminCommand::SecurityLog(args) => args.data.data_dir.clone(),
         AdminCommand::Backup(args) => args.data.data_dir.clone(),
@@ -1265,6 +1274,27 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     "cli_login": cli_login,
                 }),
                 format!("agent tokens last at most: {ttl}\nCLI login: {cli_login} ({means})"),
+            )
+        }
+        AdminCommand::Skills(args) => {
+            let (name, approve, withdraw) = (
+                args.name.clone(),
+                args.approve.clone(),
+                args.withdraw.clone(),
+            );
+            let (handle, manifest, vouched) = operate(&dir, move |dir| {
+                if approve.is_empty() && withdraw.is_empty() {
+                    operator::agent_skills(dir, &name)
+                } else {
+                    operator::vouch(dir, &name, &approve, &withdraw)
+                }
+            })
+            .await?;
+            let human = render::own_skills(&handle, manifest.as_ref(), &vouched);
+            let skills = manifest.map(|manifest| manifest.skills).unwrap_or_default();
+            print(
+                json!({ "handle": handle, "skills": skills, "vouched": vouched }),
+                human,
             )
         }
         // Handled before this is reached; see `dispatch`.

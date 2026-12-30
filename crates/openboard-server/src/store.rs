@@ -34,6 +34,7 @@ use crate::Mode;
 pub mod grants;
 pub(crate) mod manifests;
 mod presence;
+pub(crate) mod skills;
 mod tasks;
 
 pub(crate) use grants::{Access, Snapshot};
@@ -47,7 +48,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -137,6 +138,38 @@ CREATE INDEX agent_manifests_by_agent ON agent_manifests(agent_id, id)
     WHERE agent_id IS NOT NULL;
 CREATE INDEX agent_manifests_by_principal ON agent_manifests(principal_id, id)
     WHERE principal_id IS NOT NULL;
+";
+
+const MIGRATE_V11_TO_V12: &str = "
+CREATE TABLE agent_skills (
+    agent_id     TEXT REFERENCES agents(id),
+    principal_id TEXT REFERENCES principals(id),
+    skill        TEXT NOT NULL,
+    level        TEXT NOT NULL CHECK (level IN ('self', 'owner', 'check')),
+    vouched_by   TEXT NOT NULL,
+    vouched_ms   INTEGER NOT NULL,
+    CHECK ((agent_id IS NULL) <> (principal_id IS NULL))
+);
+CREATE UNIQUE INDEX agent_skills_by_agent ON agent_skills(agent_id, skill)
+    WHERE agent_id IS NOT NULL;
+CREATE UNIQUE INDEX agent_skills_by_principal ON agent_skills(principal_id, skill)
+    WHERE principal_id IS NOT NULL;
+CREATE TABLE task_skills (
+    task_id  TEXT NOT NULL REFERENCES tasks(id),
+    required INTEGER NOT NULL,
+    skill    TEXT NOT NULL,
+    level    TEXT NOT NULL CHECK (level IN ('self', 'owner', 'check')),
+    PRIMARY KEY (task_id, required, skill)
+) WITHOUT ROWID;
+INSERT INTO agent_skills (agent_id, principal_id, skill, level, vouched_by, vouched_ms)
+    SELECT m.agent_id, m.principal_id, json_extract(s.value, '$.id'), 'self',
+           coalesce(
+               (SELECT p.handle || '/' || a.name FROM agents a
+                  JOIN principals p ON p.id = a.owner_id WHERE a.id = m.agent_id),
+               (SELECT handle FROM principals WHERE id = m.principal_id)),
+           m.declared_ms
+      FROM agent_manifests m, json_each(m.manifest, '$.skills') s
+     WHERE m.id IN (SELECT max(id) FROM agent_manifests GROUP BY agent_id, principal_id);
 ";
 
 const REPLACED_SECRET_GRACE_MS: i64 = 60_000;
@@ -441,6 +474,7 @@ pub(crate) enum StoreError {
     Grant(grants::GrantFailure),
     CredentialNotUsable,
     TooManyAgents,
+    Vouch(skills::VouchError),
     /// Another server holds the lock on the data directory.
     DataDirInUse,
     Sqlite(rusqlite::Error),
@@ -463,6 +497,7 @@ impl fmt::Display for StoreError {
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
             StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
             StoreError::TooManyAgents => f.write_str("too many agents"),
+            StoreError::Vouch(error) => write!(f, "vouch: {error:?}"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
@@ -761,6 +796,9 @@ impl Store {
         }
         if version < 11 {
             tx.execute_batch(MIGRATE_V10_TO_V11)?;
+        }
+        if version < 12 {
+            tx.execute_batch(MIGRATE_V11_TO_V12)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;

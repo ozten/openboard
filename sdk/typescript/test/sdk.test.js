@@ -185,6 +185,27 @@ test("a local board lists no agents and takes no manifest", async () => {
   await assert.rejects(() => as("scout").declare(manifest), { code: "invalid_request" });
 });
 
+test("tasks carry skills, and a local board checks nobody", async () => {
+  const lead = as("lead");
+  const made = await lead.tasks.create("skilled", { text: "fix", requires: ["coding"], prefers: ["coding/rust"] });
+  assert.deepEqual(made.task.task.requires, ["coding:owner"]);
+  assert.deepEqual(made.task.task.prefers, ["coding/rust"]);
+  assert.deepEqual(made.warnings, []);
+  const [batched] = await lead.tasks.createMany("skilled", [{ text: "doc", requires: ["docs:self"] }]);
+  assert.deepEqual(batched.task.requires, ["docs:self"]);
+  const listed = await lead.tasks.list({ channel: "skilled", requires: "coding" });
+  assert.deepEqual(listed.tasks.map((t) => t.root.id), [made.task.id]);
+  const claim = await as("worker-1").tasks.claim({ channel: "skilled", requires: "docs" });
+  assert.equal(claim.task.id, batched.id);
+  assert.deepEqual(await lead.skills(), { skills: [], wanted: [] });
+
+  const older = board({
+    url,
+    fetch: async () => new Response('{"tasks":[],"cursor":"ev_1_1"}', { status: 200 }),
+  });
+  await assert.rejects(older.tasks.list({ requires: "coding" }), { code: "invalid_request" });
+});
+
 test("helpers", () => {
   assert.equal(seconds("10m"), 600);
   assert.equal(seconds(5), 5);

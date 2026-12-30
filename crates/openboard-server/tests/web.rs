@@ -14,6 +14,8 @@ mod agents;
 mod manifests;
 #[path = "web/renewal.rs"]
 mod renewal;
+#[path = "web/skills.rs"]
+mod skills;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

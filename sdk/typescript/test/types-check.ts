@@ -31,6 +31,14 @@ async function worker(): Promise<void> {
     skills: [{ id: "planning", name: "Planning", description: "Splits work into tasks." }],
   });
   void declared.declared_at;
+  const made = await lead.tasks.create("build", { text: "ship", requires: ["coding"], prefers: ["coding/rust"] });
+  const unmet: string[] = made.warnings.map((warning) => warning.code);
+  void unmet;
+  await lead.tasks.list({ requires: "coding" });
+  await team.tasks.claim({ channel: "build", requires: "coding" });
+  const { wanted } = await lead.skills();
+  const missing: string[] = wanted.filter((skill) => skill.required).map((skill) => skill.id);
+  void missing;
   const { agents } = await lead.agents();
   const skills: string[] = agents.flatMap((agent) => agent.manifest?.skills?.map((skill) => skill.id) ?? []);
   void skills;
