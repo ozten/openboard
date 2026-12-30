@@ -77,7 +77,7 @@ fn validate_skill(field: &str, skill: &Skill) -> Result<(), String> {
     Ok(())
 }
 
-fn is_skill_id(id: &str) -> bool {
+pub(crate) fn is_skill_id(id: &str) -> bool {
     id.len() <= MAX_SKILL_ID_BYTES
         && id.split('/').all(|segment| {
             segment.split('-').all(|word| {

@@ -376,6 +376,14 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     if (needs.length > 0) {
       fact("Needs", `${needs.length} ${needs.length === 1 ? "task" : "tasks"}`);
     }
+    const requires = task.requires || [];
+    if (requires.length > 0) {
+      fact("Requires", requires.map((skill) => skill.replace(/:owner$/, "")).join(", "));
+    }
+    const prefers = task.prefers || [];
+    if (prefers.length > 0) {
+      fact("Prefers", prefers.join(", "));
+    }
     if (task.block_kind) {
       fact("Kind", task.block_kind);
     }

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::agents::Manifest;
+use crate::agents::{Manifest, SkillRecord};
 use crate::auth::CredentialInfo;
 
 /// `GET` lists the derived tokens the caller may revoke; `POST` mints one.
@@ -89,6 +89,8 @@ pub struct Agent {
     pub manifest: Option<Manifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vouched: Vec<SkillRecord>,
     pub tokens: Vec<TokenInfo>,
 }
 

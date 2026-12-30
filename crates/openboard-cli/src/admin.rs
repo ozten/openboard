@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::cli::{AdminCommand, Global, InviteArgs};
 use crate::error::{codes, Failure};
 use crate::{cli, render, shell_quote, write_stdout};
+use openboard_api::agents::SkillLevel;
 
 /// Every credential ID starts with this, and no agent name can: names have
 /// no underscore. That is how `admin revoke` tells the two apart.
@@ -103,6 +104,20 @@ fn failure_of(error: OperatorError, data_dir: &Path) -> Failure {
         OperatorError::InvalidContact(_) => Failure::usage(message),
         OperatorError::ContactNeedsMigration => {
             Failure::new(codes::OPERATOR_FAILED, message).next(start)
+        }
+        OperatorError::SkillsNeedMigration => {
+            Failure::new(codes::OPERATOR_FAILED, message).next(start)
+        }
+        OperatorError::PersonSkills(_) => Failure::usage(message)
+            .next("they run `openboard agent approve <name> <skill>` from their own login"),
+        OperatorError::InvalidSkills(_) => Failure::usage(message).next(format!(
+            "see the agent's skills with `openboard admin skills <name> --data-dir {dir}`"
+        )),
+        OperatorError::SkillsChanged(_) => {
+            Failure::new(openboard_api::codes::REVISION_CONFLICT, message).next(format!(
+                "read the skills again with `openboard admin skills <name> --data-dir {dir}`, \
+                 then retry"
+            ))
         }
         OperatorError::NotMigrated => Failure::new(codes::OPERATOR_FAILED, message).next(format!(
             "run `openboard admin upgrade-check --data-dir {dir}`, then start the server once"
@@ -403,6 +418,7 @@ fn data_dir_of(command: &AdminCommand) -> PathBuf {
         | AdminCommand::People(args)
         | AdminCommand::Credentials(args)
         | AdminCommand::Invites(args) => args.data_dir.clone(),
+        AdminCommand::Skills(args) => args.data.data_dir.clone(),
         AdminCommand::Revoke(args) => args.data.data_dir.clone(),
         AdminCommand::SecurityLog(args) => args.data.data_dir.clone(),
         AdminCommand::Backup(args) => args.data.data_dir.clone(),
@@ -1265,6 +1281,65 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     "cli_login": cli_login,
                 }),
                 format!("agent tokens last at most: {ttl}\nCLI login: {cli_login} ({means})"),
+            )
+        }
+        AdminCommand::Skills(args) => {
+            if !args.approve.is_empty() && args.declared_at.is_none() {
+                return Err(Failure::usage(
+                    "--approve needs --declared-at, so that it covers only what you read",
+                )
+                .next(format!(
+                    "read `openboard admin skills {} --data-dir {}`; it prints the command",
+                    shell_quote(&args.name),
+                    shell_quote(&dir.display().to_string())
+                )));
+            }
+            let (name, declared_at, approve, withdraw) = (
+                args.name.clone(),
+                args.declared_at.clone(),
+                args.approve.clone(),
+                args.withdraw.clone(),
+            );
+            let found = operate(&dir, move |dir| {
+                if approve.is_empty() && withdraw.is_empty() {
+                    operator::agent_skills(dir, &name)
+                } else {
+                    operator::vouch(dir, &name, declared_at.as_deref(), &approve, &withdraw)
+                }
+            })
+            .await?;
+            let mut human =
+                render::own_skills(&found.handle, found.manifest.as_ref(), &found.vouched);
+            if let Some(declared_at) = &found.declared_at {
+                let declared_at = render::safe(declared_at);
+                human.push_str(&format!("\ndeclared {declared_at}"));
+                let unapproved: String = found
+                    .vouched
+                    .iter()
+                    .filter(|record| record.level == SkillLevel::SelfDeclared)
+                    .map(|record| format!(" --approve {}", render::safe(&record.id)))
+                    .collect();
+                if !unapproved.is_empty() {
+                    human.push_str(&format!(
+                        "\nto approve after reading: `openboard admin skills {}{unapproved} \
+                         --declared-at {declared_at} --data-dir {}`",
+                        shell_quote(&found.handle),
+                        shell_quote(&dir.display().to_string())
+                    ));
+                }
+            }
+            let skills = found
+                .manifest
+                .map(|manifest| manifest.skills)
+                .unwrap_or_default();
+            print(
+                json!({
+                    "handle": found.handle,
+                    "declared_at": found.declared_at,
+                    "skills": skills,
+                    "vouched": found.vouched,
+                }),
+                human,
             )
         }
         // Handled before this is reached; see `dispatch`.

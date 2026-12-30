@@ -246,6 +246,16 @@ export function revokeAgent(id) {
   return request("DELETE", `/v1/agents/${encodeURIComponent(id)}`);
 }
 
+/** `change` is `{ declared_at, approve }` about the manifest that was shown, or `{ withdraw }`. */
+export function vouch(agentId, change) {
+  return request("POST", `/v1/agents/${encodeURIComponent(agentId)}/skills`, { body: change });
+}
+
+/** The skills in use on the board and the wanted ones: `BoardSkills`. */
+export function listBoardSkills(board) {
+  return request("GET", boardPath(board, "/skills"));
+}
+
 // ----- Reads -----------------------------------------------------------
 
 export function listBoards() {

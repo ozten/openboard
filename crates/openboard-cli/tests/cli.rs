@@ -2438,3 +2438,38 @@ fn a_local_board_lists_no_agents_and_points_to_who() {
         "no agents on this board\non a local board, `openboard who` shows who has been around\n"
     );
 }
+
+#[test]
+fn a_local_board_keeps_task_skills_but_checks_nobody() {
+    let board = Board::start();
+    let config = board.dir.path().join("config");
+    let cli = |args: &[&str]| {
+        run(board
+            .cli(Some("lead"))
+            .env("OPENBOARD_CONFIG_DIR", &config)
+            .args(args))
+        .ok()
+    };
+    let created = cli(&[
+        "tasks",
+        "create",
+        "build",
+        "fix it",
+        "--requires",
+        "coding:self",
+    ]);
+    assert!(created.stderr.is_empty(), "{created:?}");
+    let listed = cli(&["tasks", "--requires", "coding"]).stdout;
+    assert!(listed.contains("requires coding:self"), "{listed}");
+    let listed = cli(&["tasks", "--requires", "docs"]).stdout;
+    assert!(listed.starts_with("no open tasks"), "{listed}");
+    cli(&["tasks", "claim", "--ready", "build", "--requires", "coding"]);
+    assert_eq!(
+        cli(&["skills", "--wanted"]).stdout,
+        "a local board has no agents listed here and checks nobody's skills\n"
+    );
+    assert_eq!(
+        cli(&["--json", "skills"]).stdout,
+        "{\"skills\":[],\"wanted\":[]}\n"
+    );
+}

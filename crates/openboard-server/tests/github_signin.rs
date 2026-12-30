@@ -263,6 +263,8 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
          ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
          ALTER TABLE credentials DROP COLUMN previous_hash;
          DROP TABLE agent_manifests;
+         DROP TABLE agent_skills;
+         DROP TABLE task_skills;
          ALTER TABLE principals DROP COLUMN contact;
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
@@ -326,6 +328,8 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
          ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
          ALTER TABLE credentials DROP COLUMN previous_hash;
          DROP TABLE agent_manifests;
+         DROP TABLE agent_skills;
+         DROP TABLE task_skills;
          ALTER TABLE principals DROP COLUMN contact;
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
