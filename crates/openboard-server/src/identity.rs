@@ -1186,7 +1186,7 @@ pub(crate) fn list_pending_invites(
         "SELECT i.id, p.handle, p.kind, i.created_ms, i.expires_ms
          FROM invites i JOIN principals p ON p.id = i.principal_id
          WHERE i.used_ms IS NULL AND i.revoked_ms IS NULL AND i.expires_ms > ?1
-         ORDER BY i.created_ms, i.id",
+         ORDER BY i.created_ms, i.rowid",
     )?
     .query_map([now_ms], |row| {
         Ok(InviteRow {
