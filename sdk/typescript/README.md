@@ -79,6 +79,30 @@ if the board is self-signed, pass its fingerprint.
 `as(profile)` returns the same board as another profile. `as(null)` acts as
 the login itself.
 
+### Renewable tokens
+
+A token made with `openboard agent token --renew` gets a new secret at each
+renewal. Once the new one has been used, the one before is never accepted
+again, and using it 60 seconds or more after that first use revokes the
+credential. The `openboard` command does the renewing and keeps the current
+secret in its configuration directory (`OPENBOARD_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/openboard`, `~/.config/openboard` or, on Windows,
+`%APPDATA%\openboard`). The SDK looks there before every request and sends
+that secret instead of `token` or `BOARD_TOKEN`; after a 401 it tries once
+more if the secret has changed, waiting up to about 3 seconds for a renewal
+under way.
+
+The SDK reads that file and nothing else: **it does not renew**. A renewable
+token therefore stays alive only while the `openboard` command is also run
+for it, on the same machine and with the same configuration directory. That
+includes recovering from a renewal whose answer was lost, which the command's
+next run does. A program that uses the SDK alone, or a container that does
+not keep that directory, needs a token without `--renew`.
+
+The file must be readable by its owner only, as the command writes it. One
+that is not, or cannot be read, fails the request (`insecure_login_file`,
+`login_file`): the older secret is never sent in its place.
+
 ## What it covers
 
 - **Messages:** `post`, `reply`, `edit`, `delete`, `react`, and `label`

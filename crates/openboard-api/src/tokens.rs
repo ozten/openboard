@@ -13,6 +13,8 @@ pub fn token_path(id: &str) -> String {
     format!("{TOKENS_PATH}/{id}")
 }
 
+pub const RENEW_PATH: &str = "/v1/tokens/renew";
+
 pub const AGENTS_PATH: &str = "/v1/agents";
 
 pub fn agent_path(id: &str) -> String {
@@ -25,6 +27,10 @@ pub const DEFAULT_TOKEN_TTL_SECS: u64 = 8 * 60 * 60;
 /// The longest a derived token may last. It never outlives its parent, unless
 /// a person minted it from their own login: then it is the person's agent.
 pub const MAX_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+
+pub const DEFAULT_RENEW_SECS: u64 = 30 * 24 * 60 * 60;
+
+pub const MIN_RENEWABLE_TTL_SECS: u64 = 10 * 60;
 
 /// The most `pattern=verbs` entries one token's scope may hold.
 pub const MAX_SCOPE_ENTRIES: usize = 32;
@@ -45,6 +51,8 @@ pub struct NewToken {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew_secs: Option<u64>,
 }
 
 /// A derived token, without its secret.

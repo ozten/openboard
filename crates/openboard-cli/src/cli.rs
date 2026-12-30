@@ -45,7 +45,9 @@ Environment:
   BOARD_LOGIN        Which stored login to use, by its enrolled name
   BOARD_TOKEN        A network board's token, instead of a stored login. Needs
                      BOARD_URL, and BOARD_FINGERPRINT for a board with a
-                     self-signed certificate.
+                     self-signed certificate. A renewable one is renewed as
+                     it is used, and the new secret kept in the configuration
+                     directory (see `openboard agent token --renew`).
   BOARD_FINGERPRINT  The certificate fingerprint to pin when BOARD_TOKEN is set.
                      Leave it unset for a board whose certificate comes from a
                      certificate authority.
@@ -69,7 +71,8 @@ Which board and which identity a command uses, first match wins:
   must present a certificate for its host name that this machine's
   certificate authorities vouch for, as a browser requires. Neither check can
   be skipped, and neither is ever tried in place of the other. The token is
-  read from BOARD_TOKEN or the login file and from nowhere else.
+  read from BOARD_TOKEN, from the file that keeps what a renewable one was
+  renewed to, or from the login file, and from nowhere else.
 
 Output:
   Human-readable text by default. With --json every command writes exactly one
@@ -1440,6 +1443,21 @@ pub struct AgentTokenArgs {
     /// How long the token lasts, such as 2h or 7d [default: 8h]
     #[arg(long, value_name = "DURATION", value_parser = parse_positive_duration)]
     pub ttl: Option<Duration>,
+    /// Let openboard renew the token while the agent runs, for this long,
+    /// such as --renew=7d [default: 30d]. Without it the token ends when it
+    /// expires. Longer than --ttl, which is then at least 10m. Only openboard
+    /// renews: it keeps the new secret in its configuration directory, so do
+    /// not use this for a container that loses that directory, or for another
+    /// tool that sends BOARD_TOKEN itself
+    #[arg(
+        long,
+        value_name = "DURATION",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "30d",
+        value_parser = parse_positive_duration
+    )]
+    pub renew: Option<Duration>,
     /// A label for the machine the token is for, such as laptop. `openboard
     /// agent tokens` and the web page show it
     #[arg(long, value_name = "LABEL")]
@@ -1692,6 +1710,24 @@ mod tests {
     #[test]
     fn the_command_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn renew_alone_asks_for_the_default() {
+        let renew = |flags: &[&str]| {
+            let start = ["openboard", "agent", "token", "--can", "*=read"];
+            let cli = Cli::try_parse_from(start.iter().chain(flags)).unwrap();
+            let Command::Agent(AgentCommand::Token(args)) = cli.command else {
+                panic!("not `agent token`");
+            };
+            args.renew.map(|renew| renew.as_secs())
+        };
+        assert_eq!(renew(&[]), None);
+        assert_eq!(
+            renew(&["--renew"]),
+            Some(openboard_api::tokens::DEFAULT_RENEW_SECS)
+        );
+        assert_eq!(renew(&["--renew=7d"]), Some(7 * 24 * 60 * 60));
     }
 
     #[test]

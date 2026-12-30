@@ -334,7 +334,7 @@ struct CredentialRow {
     /// `token` for an agent's token, `session` for a person's login.
     #[serde(rename = "type")]
     credential_type: &'static str,
-    /// `active`, `revoked` or `expired`.
+    /// `active`, `revoked`, `expired` or `renewable`.
     status: &'static str,
 }
 
@@ -368,7 +368,12 @@ fn status_of(credential: &CredentialInfo, now: &str) -> &'static str {
     if credential.revoked_at.is_some() {
         "revoked"
     } else if credential.expires_at.as_str() <= now {
-        "expired"
+        let renewable = credential.renewable_until.as_deref();
+        if renewable.is_some_and(|until| until > now) {
+            "renewable"
+        } else {
+            "expired"
+        }
     } else {
         "active"
     }
@@ -1248,5 +1253,29 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
         }
         // Handled before this is reached; see `dispatch`.
         AdminCommand::VerifyLog(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_token_that_can_still_renew_is_not_called_expired() {
+        let credential = |expires: &str, renewable: Option<&str>| -> CredentialInfo {
+            serde_json::from_value(json!({
+                "id": "crd_1", "principal": "ada", "principal_id": "prn_1", "kind": "person",
+                "created_at": "2027-01-01T00:00:00.000Z", "expires_at": expires,
+                "renewable_until": renewable,
+            }))
+            .unwrap()
+        };
+        let now = "2027-02-01T00:00:00.000Z";
+        let past = "2027-01-02T00:00:00.000Z";
+        let later = "2027-03-01T00:00:00.000Z";
+        assert_eq!(status_of(&credential(later, Some(later)), now), "active");
+        assert_eq!(status_of(&credential(past, Some(later)), now), "renewable");
+        assert_eq!(status_of(&credential(past, Some(past)), now), "expired");
+        assert_eq!(status_of(&credential(past, None), now), "expired");
     }
 }

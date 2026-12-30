@@ -198,7 +198,7 @@ export interface BoardOptions {
   url?: string;
   /** `BOARD_NAME`, else `general`. */
   name?: string;
-  /** `BOARD_TOKEN`. Sent only once the board's certificate has been checked. */
+  /** `BOARD_TOKEN`, or what `openboard` renewed it to. Sent only once the certificate is checked. */
   token?: string;
   /**
    * `BOARD_FINGERPRINT`: the `sha256:` certificate pin of a board with a

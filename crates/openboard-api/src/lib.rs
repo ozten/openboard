@@ -167,13 +167,17 @@ pub const CURSOR_START: &str = "start";
 ///
 /// Level 6 adds `GET /v1/agents` and `DELETE /v1/agents/{id}` (see
 /// [`tokens::AgentList`]), and the machine a token is for.
-pub const API_LEVEL: u32 = 6;
+///
+/// Level 7 is token renewal.
+pub const API_LEVEL: u32 = 7;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
 /// Response header, on every response: the server's [`API_LEVEL`], in
 /// decimal.
 pub const API_LEVEL_HEADER: &str = "x-openboard-api-level";
+pub const RENEW_HEADER: &str = "x-openboard-renew";
+pub const RENEW_DUE: &str = "due";
 /// Request header, on every request of a client that has one: the
 /// [`API_LEVEL`] the client was built for, in decimal. The server reads it
 /// for nothing yet and refuses nobody by it.

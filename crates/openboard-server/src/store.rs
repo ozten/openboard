@@ -46,7 +46,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -108,6 +108,27 @@ UPDATE credentials SET agent_id =
  WHERE parent_id IS NOT NULL AND profile IS NOT NULL;
 CREATE INDEX credentials_by_agent ON credentials(agent_id) WHERE agent_id IS NOT NULL;
 ";
+
+const MIGRATE_V9_TO_V10: &str = "
+ALTER TABLE credentials ADD COLUMN renewable_until_ms INTEGER;
+ALTER TABLE credentials ADD COLUMN renew_ttl_ms INTEGER;
+ALTER TABLE credentials ADD COLUMN previous_hash TEXT;
+CREATE TABLE replaced_secrets (
+    token_hash    TEXT PRIMARY KEY,
+    credential_id TEXT NOT NULL REFERENCES credentials(id),
+    replaced_ms   INTEGER NOT NULL
+);
+CREATE INDEX replaced_secrets_by_credential ON replaced_secrets(credential_id);
+";
+
+const REPLACED_SECRET_GRACE_MS: i64 = 60_000;
+
+pub(crate) enum Renewal {
+    Done(Box<(String, Credential, String, String)>),
+    Refused,
+    NotRenewable,
+    NotDue,
+}
 
 /// A sign-in took the place of an earlier session in the same browser. The
 /// person did not sign out, so the CLI logins of the earlier session go on
@@ -715,6 +736,9 @@ impl Store {
         if version < 9 {
             tx.execute_batch(MIGRATE_V8_TO_V9)?;
         }
+        if version < 10 {
+            tx.execute_batch(MIGRATE_V9_TO_V10)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         // A server that was killed, or stopped while something else read
@@ -917,6 +941,7 @@ impl Store {
         &self,
         lookup: &identity::Lookup,
         last_used_interval: Duration,
+        renewing: bool,
     ) -> Result<AuthOutcome> {
         let interval_ms = i64::try_from(last_used_interval.as_millis()).unwrap_or(i64::MAX);
         Ok(identity::authenticate(
@@ -924,6 +949,7 @@ impl Store {
             lookup,
             now_ms(),
             interval_ms,
+            renewing,
         )?)
     }
 
@@ -1155,12 +1181,15 @@ impl Store {
         }
         let minted = identity::derive(&tx, parent, derivation, now).map_err(StoreError::Other)?;
         if let Some((_, credential)) = &minted {
-            let detail = format!(
+            let mut detail = format!(
                 "from {} on {}: {}",
                 parent.id,
                 derivation.board,
                 derivation.scope.join(" ")
             );
+            if let Some(until) = credential.renewable_until_ms {
+                detail.push_str(&format!(", renewable until {}", rfc3339_from_ms(until)));
+            }
             identity::log(
                 &tx,
                 &LogEntry {
@@ -1174,6 +1203,92 @@ impl Store {
         }
         tx.commit()?;
         Ok(minted)
+    }
+
+    pub(crate) fn renewal_due(&self, token_hash: &str) -> Result<bool> {
+        Ok(identity::renewal_due(&self.conn(), token_hash, now_ms())?)
+    }
+
+    pub(crate) fn renew_token(
+        &self,
+        presented: &str,
+        current: &str,
+        client: Option<IpAddr>,
+    ) -> Result<Renewal> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let Some(found) = identity::find_credential_by_hash(&tx, current)? else {
+            return Ok(Renewal::Refused);
+        };
+        let repeat = presented != current;
+        if found.revoked_ms.is_some()
+            || (repeat && identity::previous_hash(&tx, &found.id)?.as_deref() != Some(presented))
+        {
+            return Ok(Renewal::Refused);
+        }
+        if !found.renewable_at(now) {
+            return Ok(Renewal::NotRenewable);
+        }
+        if !repeat && !identity::is_due(&found, now) {
+            return Ok(Renewal::NotDue);
+        }
+        let (token, credential, board, scope) =
+            identity::renew(&tx, &found, current, presented, now).map_err(StoreError::Other)?;
+        identity::forget_replaced_secrets(&tx, now)?;
+        let repeated = if repeat {
+            "repeats a renewal whose secret was never used; "
+        } else {
+            ""
+        };
+        identity::log(
+            &tx,
+            &LogEntry {
+                kind: log_kinds::TOKEN_RENEWED,
+                principal: Some(&credential.handle),
+                credential_id: Some(&credential.id),
+                client,
+                detail: Some(&format!(
+                    "{repeated}expires {}",
+                    rfc3339_from_ms(credential.expires_ms)
+                )),
+            },
+        )?;
+        tx.commit()?;
+        Ok(Renewal::Done(Box::new((token, credential, board, scope))))
+    }
+
+    pub(crate) fn replaced_secret_used(
+        &self,
+        credential_id: &str,
+        replaced_ms: i64,
+        client: Option<IpAddr>,
+    ) -> Result<()> {
+        let now = now_ms();
+        if now.saturating_sub(replaced_ms) < REPLACED_SECRET_GRACE_MS {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        if identity::find_credential(&conn, credential_id)?
+            .is_none_or(|credential| credential.revoked_ms.is_some())
+        {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((credential, true)) = identity::revoke_credential(&tx, credential_id, now)? {
+            identity::log(
+                &tx,
+                &LogEntry {
+                    kind: log_kinds::CREDENTIAL_REVOKED,
+                    principal: Some(&credential.handle),
+                    credential_id: Some(credential_id),
+                    client,
+                    detail: Some("a replaced token was used"),
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// What the operator decided about people's agents and CLI logins.
@@ -1207,7 +1322,7 @@ impl Store {
         Ok(revoked)
     }
 
-    /// The live derived tokens `caller` may revoke, with board and scope.
+    /// The derived tokens `caller` may revoke, with board and scope.
     pub(crate) fn derived_tokens(
         &self,
         caller: &Credential,
@@ -3049,6 +3164,111 @@ fn lock_data_dir(data_dir: &Path) -> Result<File> {
 mod tests {
     use super::*;
 
+    fn renewable(store: &Store) -> (Credential, Credential, String) {
+        let now = now_ms();
+        let session = {
+            let conn = store.conn();
+            identity::meta_set(&conn, identity::META_URL, "https://board.example:1").unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO principals (id, kind, handle, handle_key, created_ms)
+                 VALUES ('prn_ada', 'person', 'ada@example.com', 'ada@example.com', ?1)",
+                [now],
+            )
+            .unwrap();
+            identity::issue_credential(&conn, InviteKind::Person, "prn_ada", now, 3_600_000)
+                .unwrap()
+                .1
+        };
+        let derivation = identity::Derivation {
+            board: "general",
+            scope: &["*=read".to_owned()],
+            ttl_ms: 3_600_000,
+            renew_ms: Some(86_400_000),
+            profile: Some("worker"),
+            machine: None,
+        };
+        let (token, agent) = store
+            .derive_token(&session, &derivation, None)
+            .unwrap()
+            .unwrap();
+        make_due(store);
+        (session, agent, identity::sha256_hex(&token))
+    }
+
+    fn make_due(store: &Store) {
+        store
+            .conn()
+            .execute(
+                "UPDATE credentials SET expires_ms = ?1 WHERE renew_ttl_ms IS NOT NULL",
+                [now_ms() + 60_000],
+            )
+            .unwrap();
+    }
+
+    fn renewed(store: &Store, presented: &str, current: &str) -> String {
+        match store.renew_token(presented, current, None).unwrap() {
+            Renewal::Done(done) => identity::sha256_hex(&done.0),
+            _ => panic!("not renewed"),
+        }
+    }
+
+    fn refused(store: &Store, presented: &str, current: &str) -> bool {
+        matches!(
+            store.renew_token(presented, current, None).unwrap(),
+            Renewal::Refused
+        )
+    }
+
+    #[test]
+    fn a_renewal_refuses_what_was_revoked_after_the_request_was_authenticated() {
+        for revoked in ["token", "agent", "owner"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (session, agent, s0) = renewable(&store);
+            match revoked {
+                "token" => {
+                    identity::revoke_credential(&store.conn(), &agent.id, now_ms()).unwrap();
+                }
+                "agent" => {
+                    let id = agent.agent_id.as_deref().unwrap();
+                    assert!(store.revoke_agent(&session, id, None).unwrap());
+                }
+                _ => {
+                    identity::revoke_principal(&store.conn(), "ada@example.com", now_ms()).unwrap();
+                }
+            }
+            assert!(refused(&store, &s0, &s0), "{revoked}");
+        }
+    }
+
+    #[test]
+    fn of_two_renewals_that_saw_one_secret_only_one_renews() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (_, _, s0) = renewable(&store);
+        let s1 = renewed(&store, &s0, &s0);
+        make_due(&store);
+        assert!(refused(&store, &s0, &s0));
+        let s2 = renewed(&store, &s0, &s1);
+        assert!(refused(&store, &s0, &s1));
+        store
+            .conn()
+            .execute("UPDATE credentials SET previous_hash = NULL", [])
+            .unwrap();
+        assert!(refused(&store, &s0, &s2));
+    }
+
+    #[test]
+    fn a_replaced_secret_of_a_revoked_credential_takes_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (_, agent, _) = renewable(&store);
+        identity::revoke_credential(&store.conn(), &agent.id, now_ms()).unwrap();
+        let other = Connection::open(dir.path().join(DB_FILE_NAME)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store.replaced_secret_used(&agent.id, 0, None).unwrap();
+    }
+
     fn local_writer() -> Writer {
         let local = crate::authz::Principal::local();
         Writer {
@@ -3116,6 +3336,7 @@ mod tests {
                 board: "general",
                 scope: &scope,
                 ttl_ms: TTL_MS,
+                renew_ms: None,
                 profile: Some("worker"),
                 machine: None,
             };

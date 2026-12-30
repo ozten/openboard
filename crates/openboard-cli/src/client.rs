@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use openboard_api::auth::{parse_fingerprint, token_audience, JoinRequest, JoinResponse, WhoAmI};
@@ -23,15 +24,18 @@ use openboard_api::{
     codes as api_codes, BoardList, ChannelList, EditMessageRequest, ErrorBody, EventsQuery,
     EventsResponse, Health, LabelsRequest, Message, PostMessageRequest, PostMessageResponse,
     Thread, ThreadList, ThreadsQuery, API_LEVEL, CLIENT_API_LEVEL_HEADER, PROFILE_HEADER,
+    RENEW_DUE, RENEW_HEADER,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::{Method, RequestBuilder, Response, Url};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 
 use crate::compat::{self, Requirement, Seen, ServerInfo, GRANTS, PRESENCE, TASKS};
 use crate::error::{codes, Failure};
 use crate::logins::Secret;
-use crate::target::{bad_url, Target};
+use crate::render;
+use crate::renewal::{self, bearer, Keeper, Present};
+use crate::target::{bad_url, Origin, Target};
 use crate::tls::{self, Distrust, Refusal, Trust, Verdict};
 
 /// What to do when a board no longer accepts a login.
@@ -45,6 +49,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extra time allowed on top of a long-poll's own wait.
 const LONG_POLL_GRACE: Duration = Duration::from_secs(30);
+pub const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Client {
     http: reqwest::Client,
@@ -57,10 +63,28 @@ pub struct Client {
     fingerprint: Option<String>,
     /// What the certificate verifier decided, for error reports.
     verdict: Arc<Verdict>,
+    keeper: Option<Keeper>,
+    from_env: bool,
+    renewal_failure_reported: AtomicBool,
     /// See [`Target::assumed`].
     assumed: bool,
     /// What the board has said about its version in this invocation.
     seen: Seen,
+}
+
+fn checks_the_token(url: &Url) -> bool {
+    !url.path().ends_with("/v1/health")
+}
+
+fn refused_unhandled(response: &Response) -> bool {
+    matches!(response.status().as_u16(), 401 | 429)
+}
+
+fn due(response: &Response) -> bool {
+    response
+        .headers()
+        .get(RENEW_HEADER)
+        .is_some_and(|value| value.as_bytes() == RENEW_DUE.as_bytes())
 }
 
 /// A write to one existing message, for choosing the hint when it fails.
@@ -155,6 +179,13 @@ impl Client {
             base,
             board: board.to_owned(),
             profile: profile.map(str::to_owned),
+            keeper: token
+                .as_ref()
+                .filter(|_| target.origin == Origin::Env)
+                .cloned()
+                .and_then(Keeper::new),
+            from_env: target.origin == Origin::Env,
+            renewal_failure_reported: AtomicBool::new(false),
             token,
             fingerprint: target.fingerprint.clone().filter(|_| network),
             verdict,
@@ -217,24 +248,132 @@ impl Client {
             request = request.header(PROFILE_HEADER, profile);
         }
         if let (Some(token), true) = (&self.token, self.is_network()) {
-            let mut value =
-                reqwest::header::HeaderValue::try_from(format!("Bearer {}", token.expose()))
-                    // A token with characters no header can carry is no token; the
-                    // board will answer `unauthenticated`.
-                    .unwrap_or_else(|_| {
-                        reqwest::header::HeaderValue::from_static("Bearer invalid")
-                    });
-            value.set_sensitive(true);
-            request = request.header(AUTHORIZATION, value);
+            request = request.header(AUTHORIZATION, bearer(token));
         }
         request
     }
 
+    async fn exchange(&self, request: RequestBuilder) -> Result<Response, Failure> {
+        let mut request = request.build().map_err(|error| self.transport(&error))?;
+        let execute = |request| async {
+            self.http
+                .execute(request)
+                .await
+                .map_err(|error| self.transport(&error))
+        };
+        let Some(keeper) = &self.keeper else {
+            return execute(request).await;
+        };
+        let mut sent = keeper.current()?;
+        request.headers_mut().insert(AUTHORIZATION, bearer(&sent));
+        let template = request.try_clone();
+        let resend_with = |token: &Secret| {
+            let mut request = template.as_ref()?.try_clone()?;
+            request.headers_mut().insert(AUTHORIZATION, bearer(token));
+            Some(request)
+        };
+        let mut response = execute(request).await?;
+        if refused_unhandled(&response) {
+            let mut newer = Some(keeper.current()?).filter(|current| *current != sent);
+            if newer.is_none() {
+                keeper.wait_for_renewal().await;
+                newer = Some(keeper.current()?).filter(|current| *current != sent);
+            }
+            if let Some(token) = newer {
+                if let Some(request) = resend_with(&token) {
+                    sent = token;
+                    response = execute(request).await?;
+                }
+            }
+        }
+        let renew_with = if due(&response) {
+            refused_unhandled(&response).then_some(Present::Current)
+        } else {
+            (response.status() == StatusCode::UNAUTHORIZED && keeper.previous().is_some())
+                .then_some(Present::Previous)
+        };
+        if let Some(present) = renew_with {
+            let token = self
+                .renew(keeper, &sent, present, renewal::WAIT_FOR_RENEWAL)
+                .await;
+            if let Some(token) = token {
+                if let Some(request) = resend_with(&token) {
+                    sent = token;
+                    response = execute(request).await?;
+                }
+            }
+        }
+        if response.status().is_success() && checks_the_token(response.url()) {
+            keeper.forget_previous_once_accepted(&sent).await;
+        }
+        if renew_with.is_none() && due(&response) && !refused_unhandled(&response) {
+            self.renew(keeper, &sent, Present::Current, Duration::ZERO)
+                .await;
+        }
+        Ok(response)
+    }
+
+    async fn renew(
+        &self,
+        keeper: &Keeper,
+        sent: &Secret,
+        present: Present,
+        wait: Duration,
+    ) -> Option<Secret> {
+        let named = token_audience(sent.expose());
+        let here = self.base.origin();
+        let token_names_this_board = named
+            .as_deref()
+            .and_then(|named| Url::parse(named).ok())
+            .is_some_and(|named| named.origin() == here);
+        if !token_names_this_board && self.fingerprint.is_none() {
+            self.report_renewal_failure_once(&format!(
+                "the token names {}, not {}; set BOARD_URL to the board it names, or pin the \
+                 board with BOARD_FINGERPRINT",
+                named.as_deref().map_or("no board".to_owned(), render::safe),
+                here.ascii_serialization()
+            ));
+            return None;
+        }
+        let request = self
+            .http
+            .post(self.root(&["tokens", "renew"]))
+            .header(CLIENT_API_LEVEL_HEADER, API_LEVEL.to_string())
+            .timeout(RENEW_TIMEOUT)
+            .build()
+            .ok()?;
+        let confirm = self
+            .http
+            .get(self.root(&["whoami"]))
+            .header(CLIENT_API_LEVEL_HEADER, API_LEVEL.to_string())
+            .timeout(CONFIRM_TIMEOUT)
+            .build()
+            .ok()?;
+        let (keeper, http, sent) = (keeper.clone(), self.http.clone(), sent.clone());
+        let guard = renewal::hold_off_exit().await;
+        let renewal = tokio::spawn(async move {
+            let _guard = guard;
+            keeper
+                .renew(&http, request, confirm, &sent, present, wait)
+                .await
+        });
+        match renewal.await.ok()? {
+            Ok(token) => token,
+            Err(reason) => {
+                self.report_renewal_failure_once(&reason);
+                None
+            }
+        }
+    }
+
+    fn report_renewal_failure_once(&self, reason: &str) {
+        if !self.renewal_failure_reported.swap(true, Ordering::AcqRel) {
+            eprintln!("openboard: could not renew this token: {reason}");
+        }
+    }
+
     async fn send(&self, request: RequestBuilder) -> Result<Response, Failure> {
-        let response = request
-            .send()
-            .await
-            .map_err(|error| self.transport(&error))?;
+        let response = self.exchange(request).await?;
         // Every answer says which version of the board gave it.
         self.seen.record(response.headers());
         if response.status().is_success() {
@@ -319,17 +458,24 @@ impl Client {
                 )
             }),
             api_codes::IDEMPOTENCY_CONFLICT => Some("use a new --key for a new message".to_owned()),
-            api_codes::UNAUTHENTICATED => Some(match self.other_audience() {
-                Some((audience, base)) => format!(
-                    "this login is not accepted: its token was made for the board at \
+            api_codes::UNAUTHENTICATED => Some({
+                let owner = if self.from_env {
+                    ", or ask the token's owner to connect this machine again"
+                } else {
+                    ""
+                };
+                match self.other_audience() {
+                    Some((audience, base)) => format!(
+                        "this login is not accepted: its token was made for the board at \
                      {audience}, not {base}; if that is the board you meant, set BOARD_URL (or \
                      --url) to it. If {base} is, the token was revoked or has expired, or the \
-                     board's URL has changed; {NEW_INVITE_HINT}"
-                ),
-                None => format!(
-                    "this login is not accepted (any more): it was revoked, has expired or is \
-                     not for this board; {NEW_INVITE_HINT}"
-                ),
+                     board's URL has changed; {NEW_INVITE_HINT}{owner}"
+                    ),
+                    None => format!(
+                        "this login is not accepted (any more): it was revoked, has expired or is \
+                     not for this board; {NEW_INVITE_HINT}{owner}"
+                    ),
+                }
             }),
             api_codes::INVITE_INVALID => Some(
                 "the invite has expired, was already used or was mistyped; an invite works \

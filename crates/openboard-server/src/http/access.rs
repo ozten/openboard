@@ -107,6 +107,15 @@ impl Authority {
         )
     }
 
+    pub(crate) fn holds_anything(&self, board: &str) -> bool {
+        let grants = self.grants_of(board);
+        let ceilings = self.ceilings_on(board);
+        let now = now_ms();
+        Verbs::all()
+            .iter()
+            .any(|verb| grants::holds_somewhere(&grants, &self.subject, &ceilings, verb, now))
+    }
+
     fn may_create_boards(&self) -> bool {
         self.snapshot.access == Access::Open
             && matches!(self.subject.kind, ActorKind::Agent | ActorKind::Person)
