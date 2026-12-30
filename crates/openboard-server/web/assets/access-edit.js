@@ -13,15 +13,23 @@ const MEANWHILE = "Access changed while you were confirming.";
 
 export const grantKey = (action, grant) => `${action} ${grant.pattern} ${grant.grantee}`;
 
-function save(board, { add, change, remove }, keepManaged) {
+/** What the server must still find, given whether the board's name was typed. */
+function conditionFor(preview, named) {
+  if (!named) {
+    return { keep_managed: true };
+  }
+  return { keep_managed_until: preview.unmanaged_from };
+}
+
+function save(board, { add, change, remove }, condition) {
   if (add) {
     return api.addGrant(board, add);
   }
   if (change) {
     const { id, ...body } = change;
-    return api.changeGrant(board, id, body, keepManaged);
+    return api.changeGrant(board, id, body, condition);
   }
-  return api.removeGrant(board, remove.id, keepManaged);
+  return api.removeGrant(board, remove.id, condition);
 }
 
 const clock = (iso) => timeElement(iso, "clock").textContent;
@@ -450,7 +458,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       return askAgain();
     }
     const field = confirmed && confirmName();
-    const keepManaged = !(field && namesBoard(field.value, getBoard()));
+    const condition = conditionFor(form.preview, Boolean(field) && namesBoard(field.value, getBoard()));
     const current = visit;
     const target = operation.add || form.grant;
     const buttons = el.form.querySelectorAll("button");
@@ -458,7 +466,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     buttons.forEach((button) => (button.disabled = true));
     clearError(el.unsure);
     try {
-      await save(getBoard(), operation, keepManaged);
+      await save(getBoard(), operation, condition);
     } catch (error) {
       if (current !== visit) {
         return;
@@ -585,13 +593,13 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       return;
     }
     const current = visit;
-    const keepManaged = !(mine.confirming && mine.preview.leaves_unmanaged);
+    const condition = conditionFor(mine.preview, mine.confirming && mine.preview.leaves_unmanaged);
     busy = true;
     mine.unsure = null;
     mine.error = null;
     redraw();
     try {
-      await save(getBoard(), { remove: { id: mine.grant.id } }, keepManaged);
+      await save(getBoard(), { remove: { id: mine.grant.id } }, condition);
     } catch (error) {
       if (current !== visit) {
         return;

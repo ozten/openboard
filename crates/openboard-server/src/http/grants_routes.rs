@@ -16,7 +16,8 @@ use openboard_api::grants::{
     ChangeGrant, ChannelCreated, Explained, Grant as GrantView, GrantChanged, GrantEffect,
     GrantList, GrantPreview, NewChannel, NewGrant, PreviewGrant,
 };
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 
 use super::{
     bad_path, bad_query, invalid_channel, read_json, ApiResult, AppError, AppState, Caller,
@@ -29,7 +30,7 @@ use crate::store::grants::{
     grantee_name, GrantFailure, GrantRequest, IssuerSpec, StoredGrant, Who,
 };
 use crate::store::BoardRef;
-use crate::time::{now_ms, rfc3339_from_ms};
+use crate::time::{ms_from_rfc3339, now_ms, rfc3339_from_ms};
 use crate::Mode;
 
 /// The error for a refused grant change or channel creation.
@@ -53,7 +54,7 @@ pub(super) fn grant_error(error: GrantFailure) -> AppError {
             codes::LEAVES_UNMANAGED,
             "nobody would manage the whole board after this change, so it was not made",
         )
-        .next("repeat the request without keep_managed to make it anyway"),
+        .next("repeat the request without that condition to make it anyway"),
         GrantFailure::ChannelExists => AppError::new(
             codes::CHANNEL_EXISTS,
             "the channel or a channel under it exists, or a grant already reaches it",
@@ -230,7 +231,7 @@ async fn make_change(
     caller: &Caller,
     board: BoardRef,
     request: GrantRequest,
-    keep_managed: bool,
+    managed_until: Option<i64>,
 ) -> ApiResult<GrantChanged> {
     let issuer = changing_issuer(caller, &board.name)?;
     let writer = caller.writer();
@@ -239,7 +240,7 @@ async fn make_change(
             let made =
                 state
                     .store
-                    .change_grants(&board, &writer, &issuer, &request, keep_managed)?;
+                    .change_grants(&board, &writer, &issuer, &request, managed_until)?;
             if let Some(seq) = made.seq {
                 state.hub.publish(board.id, seq);
             }
@@ -267,7 +268,7 @@ pub(super) async fn add_grant(
     }
     let board = state.board(&caller, board).await?;
     let request = addition(body_of(&headers, body)?)?;
-    let made = make_change(&state, &caller, board, request, false).await?;
+    let made = make_change(&state, &caller, board, request, None).await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
 
@@ -275,9 +276,27 @@ pub(super) async fn add_grant(
 pub(super) struct Condition {
     #[serde(default)]
     keep_managed: bool,
+    #[serde(default, deserialize_with = "moment")]
+    keep_managed_until: Option<i64>,
 }
 
-/// `PUT /v1/boards/{board}/grants/{id}[?keep_managed=true]`.
+impl Condition {
+    /// The moment before which the board must not become unmanaged.
+    fn managed_until(&self) -> Option<i64> {
+        self.keep_managed
+            .then_some(i64::MAX)
+            .or(self.keep_managed_until)
+    }
+}
+
+fn moment<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    ms_from_rfc3339(&text).map(Some).ok_or_else(|| {
+        D::Error::custom("keep_managed_until is a time such as 2027-01-06T12:00:00.000Z")
+    })
+}
+
+/// `PUT /v1/boards/{board}/grants/{id}[?keep_managed=true|keep_managed_until=]`.
 pub(super) async fn change_grant(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
@@ -295,11 +314,11 @@ pub(super) async fn change_grant(
     let Query(condition) = condition.map_err(bad_query)?;
     let request = alteration(id, body_of(&headers, body)?)?;
     Ok(Json(
-        make_change(&state, &caller, board, request, condition.keep_managed).await?,
+        make_change(&state, &caller, board, request, condition.managed_until()).await?,
     ))
 }
 
-/// `DELETE /v1/boards/{board}/grants/{id}[?keep_managed=true]`.
+/// `DELETE /v1/boards/{board}/grants/{id}[?keep_managed=true|keep_managed_until=]`.
 pub(super) async fn remove_grant(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
@@ -316,7 +335,7 @@ pub(super) async fn remove_grant(
     let Query(condition) = condition.map_err(bad_query)?;
     let request = GrantRequest::Remove { id };
     Ok(Json(
-        make_change(&state, &caller, board, request, condition.keep_managed).await?,
+        make_change(&state, &caller, board, request, condition.managed_until()).await?,
     ))
 }
 

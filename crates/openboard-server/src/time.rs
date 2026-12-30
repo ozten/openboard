@@ -23,6 +23,21 @@ pub(crate) fn rfc3339_from_ms(ms: i64) -> String {
     format_rfc3339(ms.div_euclid(1000), ms.rem_euclid(1000) as u32)
 }
 
+/// Reads a time written as [`rfc3339_from_ms`] writes it, and no other.
+pub(crate) fn ms_from_rfc3339(text: &str) -> Option<i64> {
+    let field = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    // Days-from-civil, after Howard Hinnant's public domain algorithm.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let secs = days * 86_400 + field(11, 13)? * 3_600 + field(14, 16)? * 60 + field(17, 19)?;
+    let ms = secs * 1_000 + field(20, 23)?;
+    (rfc3339_from_ms(ms) == text).then_some(ms)
+}
+
 /// Formats seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 pub(crate) fn format_rfc3339(secs: i64, millis: u32) -> String {
     let days = secs.div_euclid(86_400);
@@ -47,6 +62,26 @@ pub(crate) fn format_rfc3339(secs: i64, millis: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_written_time_reads_back_to_the_millisecond() {
+        for ms in [0, 1, 999, 951_825_600_000, 1_798_675_199_999] {
+            assert_eq!(
+                super::ms_from_rfc3339(&super::rfc3339_from_ms(ms)),
+                Some(ms)
+            );
+        }
+        for text in [
+            "",
+            "tomorrow",
+            "2027-01-06T00:00:00Z",
+            "2027-02-30T00:00:00.000Z",
+            "2027-01-06T00:00:00.000+00:00",
+            "2027-01-+6T00:00:00.000Z",
+        ] {
+            assert_eq!(super::ms_from_rfc3339(text), None, "{text}");
+        }
+    }
+
     use super::format_rfc3339;
 
     #[test]

@@ -1256,3 +1256,43 @@ async fn upgrading_from_schema_12_adds_providers() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn a_linked_account_manages_only_while_its_provider_is_configured() {
+    let board = TestBoard::start().await;
+    let dir = board.dir.path();
+    let corp = board.add_oidc("corp", None);
+    // An invite that is soon over, so that only the account is left to count.
+    let brief = InviteOptions {
+        ttl_secs: 2,
+        ..InviteOptions::default()
+    };
+    operator::create_person_invite(dir, "ada@example.com", &brief).unwrap();
+    let signed_in = board
+        .oidc_sign_in("corp", &corp, "s", "ada@example.com")
+        .await;
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    let invite = operator::create_invite(dir, "admin", &InviteOptions::default()).unwrap();
+    let admin = join(&board, &invite.invite.code).await.unwrap();
+    let grant = |who: &str| operator::grant(dir, "general", "*", who, "all", None).unwrap();
+    grant("ada@example.com");
+    let own = grant("admin").id;
+    let unmanaged = || async {
+        let response = board
+            .post("/v1/boards/general/grants/preview")
+            .header(header::AUTHORIZATION, &admin)
+            .json(&json!({ "remove": { "id": own } }))
+            .send()
+            .await
+            .unwrap();
+        let preview: Value = response.json().await.unwrap();
+        preview["leaves_unmanaged"].as_bool().unwrap()
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert!(!unmanaged().await);
+    operator::remove_signin_provider(dir, "corp").unwrap();
+    assert!(unmanaged().await);
+    board.add_oidc("corp", None);
+    assert!(!unmanaged().await);
+}

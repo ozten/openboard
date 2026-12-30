@@ -726,3 +726,56 @@ for (const action of ["removal", "change"]) {
     await expect(saved(page)).toBeVisible();
   });
 }
+
+for (const action of ["removed", "read only"]) {
+  test(`a name typed for a later date does not cover one's grant being ${action} at once`, async ({
+    page,
+    pageErrors,
+    networkBoard,
+  }) => {
+    await networkBoard.signInLink(GRACE);
+    const [mine] = await openAccess(page, pageErrors, networkBoard, [
+      ["*", ADA, "all"],
+      ["*", "people", "read"],
+    ]);
+    const lasting = ["--expires", "30d", "--json"];
+    const other = JSON.parse(await networkBoard.grant("*", GRACE, "all", lasting)).id;
+    const own = row(page, "Whole board", ADA);
+    await expect(row(page, "Whole board", GRACE)).toHaveCount(0);
+    await setHidden(page, true);
+    await setHidden(page, false);
+    await expect(row(page, "Whole board", GRACE)).toBeVisible();
+
+    let asked;
+    let confirm;
+    if (action === "removed") {
+      await own.getByRole("button", { name: /^Remove access/ }).click();
+      await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+      asked = removal(page);
+      confirm = asked.getByRole("button", { name: "Yes, remove" });
+    } else {
+      await own.getByRole("button", { name: /^Change access/ }).click();
+      await can(page).selectOption("Read only");
+      await page.clock.runFor(500);
+      await save(page).click();
+      asked = confirmation(page);
+      confirm = asked.getByRole("button", { name: "Yes, save" });
+    }
+    await expect(asked).toContainText(/From .+, nobody will manage/);
+    await boardName(asked).fill("general");
+
+    await networkBoard.ungrant(other);
+    pageErrors.allow(409, `/v1/boards/general/grants/${mine}`);
+    await confirm.click();
+    await page.clock.runFor(500);
+
+    await expect(asked).toContainText("Access changed while you were confirming.");
+    await expect(asked).toContainText("Nobody will manage the whole board.");
+    await expect(boardName(asked)).toHaveValue("");
+    await expect(confirm).toBeDisabled();
+    await expect(own).toContainText("Manage");
+    await boardName(asked).fill("general");
+    await confirm.click();
+    await expect(saved(page)).toBeVisible();
+  });
+}

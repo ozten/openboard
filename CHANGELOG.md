@@ -121,7 +121,8 @@ the machines that use it.
   /v1/boards/{board}/grants/preview` answers what an addition, change or
   removal would do, without making it, with `unmanaged_from` for when nobody
   would manage the board. `?keep_managed=true` on a change or removal refuses
-  it with `leaves_unmanaged` if nobody would. API level 13.
+  it with `leaves_unmanaged` if nobody would, and `?keep_managed_until=` only
+  if nobody would before that time. API level 13.
 - The notice for an administrator's own access (`board.notice=access_granted`)
   is also posted when the access starts later, as a grant ends.
 - **Explaining access in an area you manage.** Explaining someone else's access

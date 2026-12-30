@@ -444,10 +444,13 @@ private channel they cannot read. Z9 makes doing so for themselves visible.
   nobody would manage the whole board after the change, and `unmanaged_from`
   from when, if not at once. A grant to a principal that can no longer act or
   sign in (no usable token or session, no pending invite and no sign-in account
-  still linked), or to a group with nobody who can, does not count here; it
+  still linked at a configured provider), or to a group with nobody who can, does not count here; it
   gives the same access as before. `PUT` and `DELETE` of a grant take
   `?keep_managed=true`: the server then refuses such a change with
-  `leaves_unmanaged` (409) and writes nothing. Without it the change is made.
+  `leaves_unmanaged` (409) and writes nothing.
+  `?keep_managed_until=<time>`, written as `unmanaged_from` is, refuses only
+  when the board would be unmanaged before that time. With both,
+  `keep_managed` applies. Without either the change is made.
 - **Issued grants outlive their issuer.** Revoking the administrator who
   made a grant does not remove it. The grant log records who made each one.
   (Tokens are the opposite: they end with their parent.)

@@ -348,13 +348,11 @@ export function addGrant(board, grant) {
   return request("POST", boardPath(board, "/grants"), { body: grant });
 }
 
-/** With `keepManaged`, refused if it would leave the board unmanaged. */
-const condition = (keepManaged) => (keepManaged ? "?keep_managed=true" : "");
-
-export function changeGrant(board, id, change, keepManaged) {
-  return request("PUT", grantPath(board, id) + condition(keepManaged), { body: change });
+/** `condition` is the `keep_managed…` query the server must satisfy. */
+export function changeGrant(board, id, change, condition) {
+  return request("PUT", grantPath(board, id), { query: condition, body: change });
 }
 
-export function removeGrant(board, id, keepManaged) {
-  return request("DELETE", grantPath(board, id) + condition(keepManaged));
+export function removeGrant(board, id, condition) {
+  return request("DELETE", grantPath(board, id), { query: condition });
 }

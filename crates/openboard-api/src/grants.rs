@@ -8,7 +8,8 @@ pub fn grants_path(board: &str) -> String {
     format!("/v1/boards/{board}/grants")
 }
 
-/// `PUT` changes one grant, `DELETE` removes it. Both take [`KEEP_MANAGED`].
+/// `PUT` changes one grant, `DELETE` removes it. Both take [`KEEP_MANAGED`]
+/// and [`KEEP_MANAGED_UNTIL`].
 pub fn grant_path(board: &str, id: &str) -> String {
     format!("/v1/boards/{board}/grants/{id}")
 }
@@ -18,6 +19,11 @@ pub fn grant_path(board: &str, id: &str) -> String {
 /// [`codes::LEAVES_UNMANAGED`](crate::codes::LEAVES_UNMANAGED) when it would
 /// set [`GrantPreview::leaves_unmanaged`].
 pub const KEEP_MANAGED: &str = "keep_managed";
+
+/// Like [`KEEP_MANAGED`], but refuses only when the board would be unmanaged
+/// before the given moment, written as [`GrantPreview::unmanaged_from`] is.
+/// With both, [`KEEP_MANAGED`] applies.
+pub const KEEP_MANAGED_UNTIL: &str = "keep_managed_until";
 
 /// `POST` tells what a change of grants would do, without making it.
 pub fn grant_preview_path(board: &str) -> String {

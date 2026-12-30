@@ -1871,3 +1871,71 @@ async fn a_preview_lists_at_most_five_later_moments_for_each() {
     assert_eq!(later.count(), 5);
     assert_eq!(told.more_later, ["w"]);
 }
+
+#[tokio::test]
+async fn a_change_is_refused_when_the_board_would_be_unmanaged_too_early() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("other").await;
+    let own = board.grant("*", "admin", "all");
+    let other = grant_for(&board, "*", "other", "all", 30 * 86_400);
+    let removal = json!({ "remove": { "id": own } });
+    let told = previewed(&board, &admin, removal).await;
+    let shown = told.unmanaged_from.unwrap();
+    let remove = |query: String| {
+        let (board, admin, own) = (&board, &admin, &own);
+        async move { remove_if_managed(board, admin, own, &query).await }
+    };
+
+    // A millisecond later than the board stays managed, or for good.
+    let (start, rest) = shown.split_at(20);
+    let millis: u32 = rest.trim_end_matches('Z').parse().unwrap();
+    let mut refused = vec![format!("?keep_managed_until={shown}&keep_managed=true")];
+    if millis < 999 {
+        refused.push(format!("?keep_managed_until={start}{:03}Z", millis + 1));
+    }
+    for query in refused {
+        error_of(
+            remove(query).await,
+            StatusCode::CONFLICT,
+            codes::LEAVES_UNMANAGED,
+        )
+        .await;
+    }
+    for query in ["?keep_managed_until=soon", "?keep_managed_until="] {
+        assert_eq!(remove(query.into()).await.status(), StatusCode::BAD_REQUEST);
+    }
+    // Exactly what was shown is not too early.
+    let url = format!("/v1/boards/general/grants/{own}");
+    let change = json!({ "expires_in_secs": 3600 });
+    let preview = json!({ "change": { "id": own, "expires_in_secs": 3600 } });
+    board.grant("*", "people", "read");
+    let moving = previewed(&board, &admin, preview)
+        .await
+        .unmanaged_from
+        .unwrap();
+    assert_eq!(moving, shown);
+    let kept = format!("{url}?keep_managed_until={shown}");
+    let response = board.http.put(board.at(&kept)).bearer_auth(&admin);
+    let response = response.json(&change).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let own = response.json::<GrantChanged>().await.unwrap().grant.id;
+    let url = format!("/v1/boards/general/grants/{own}");
+
+    let revoked = remove_if_managed(&board, &admin, &other, "").await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let query = format!("?keep_managed_until={shown}");
+    let late = remove_if_managed(&board, &admin, &own, &query).await;
+    error_of(late, StatusCode::CONFLICT, codes::LEAVES_UNMANAGED).await;
+    // Nor is a shown end that was counted from the time of the preview.
+    let change = json!({ "expires_in_secs": 1800 });
+    let preview = json!({ "change": { "id": own, "expires_in_secs": 1800 } });
+    let moving = previewed(&board, &admin, preview)
+        .await
+        .unmanaged_from
+        .unwrap();
+    let kept = format!("{url}?keep_managed_until={moving}");
+    let response = board.http.put(board.at(&kept)).bearer_auth(&admin);
+    let response = response.json(&change).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}

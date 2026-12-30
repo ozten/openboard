@@ -3526,7 +3526,7 @@ mod tests {
                 expires_at: None,
             };
             let add =
-                |issuer: &IssuerSpec| store.change_grants(&board, &by, issuer, &addition, false);
+                |issuer: &IssuerSpec| store.change_grants(&board, &by, issuer, &addition, None);
             let removal = |id: &str| GrantRequest::Remove { id: id.to_owned() };
             let change = |id: &str| GrantRequest::Change {
                 id: id.to_owned(),
@@ -3569,10 +3569,10 @@ mod tests {
             let refusals = [
                 add(&stale).map(drop),
                 store
-                    .change_grants(&board, &by, &stale, &change(&removable), false)
+                    .change_grants(&board, &by, &stale, &change(&removable), None)
                     .map(drop),
                 store
-                    .change_grants(&board, &by, &stale, &removal(&removable), false)
+                    .change_grants(&board, &by, &stale, &removal(&removable), None)
                     .map(drop),
                 store
                     .preview_grants(&board, &by, &stale, &addition)
@@ -3600,10 +3600,10 @@ mod tests {
                 .preview_grants(&board, &by, &live, &removal(&removable))
                 .unwrap();
             let changed = store
-                .change_grants(&board, &by, &live, &change(&removable), false)
+                .change_grants(&board, &by, &live, &change(&removable), None)
                 .unwrap();
             store
-                .change_grants(&board, &by, &live, &removal(&changed.grant.grant.id), false)
+                .change_grants(&board, &by, &live, &removal(&changed.grant.grant.id), None)
                 .unwrap();
             create(&live, "news", false).unwrap();
             create(&live, "secret", true).unwrap();

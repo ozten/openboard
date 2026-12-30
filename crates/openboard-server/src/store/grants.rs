@@ -1033,22 +1033,24 @@ impl super::Store {
     /// Adds, changes or removes a grant of `board` for `by`, checked against
     /// the grants as they are in the same transaction. A change that gives
     /// its own issuer `read` in an existing channel it could not read posts a
-    /// notice there (Z9). With `keep_managed`, a change or removal that would
-    /// leave nobody managing the whole board is refused.
+    /// notice there (Z9). With `managed_until`, a change or removal that would
+    /// leave nobody managing the whole board before that moment is refused.
     pub(crate) fn change_grants(
         &self,
         board: &super::BoardRef,
         by: &super::Writer,
         issuer: &IssuerSpec,
         request: &GrantRequest,
-        keep_managed: bool,
+        managed_until: Option<i64>,
     ) -> super::Result<GrantOutcome> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
         let applied = apply(&tx, board.id, by, issuer, request, now)?;
-        if keep_managed && unmanaged_from(&tx, &applied, now)?.is_some() {
-            return Err(super::StoreError::Grant(GrantFailure::LeavesUnmanaged));
+        if let Some(until) = managed_until {
+            if unmanaged_from(&tx, &applied, now)?.is_some_and(|from| from < until) {
+                return Err(super::StoreError::Grant(GrantFailure::LeavesUnmanaged));
+            }
         }
         let text = notice_text(&by.actor.handle, request, &applied);
         let (notices, seq) = post_notices(&tx, board, by, &issuer.subject, &applied, now, &text)?;
