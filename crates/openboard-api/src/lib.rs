@@ -191,7 +191,11 @@ pub const CURSOR_START: &str = "start";
 /// sign-in providers and start a sign-in with one, and `POST
 /// /v1/web/signin/redeem` finishes it. They replace the `/v1/web/github`
 /// routes.
-pub const API_LEVEL: u32 = 11;
+///
+/// Level 12 lets a caller who holds `grant.manage` in a channel, and not only
+/// at `*`, explain someone else's access there, and adds
+/// [`grants::Explained::wider`].
+pub const API_LEVEL: u32 = 12;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

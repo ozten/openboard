@@ -506,10 +506,14 @@ in M3.
 | See the board's roster of who is around (`presence`) | `read` somewhere on the board |
 | `explain` one's own access | none |
 | List the grants inside one's own `grant.manage` grants | `grant.manage` |
-| Explain someone else's access | `grant.manage` at `*` |
+| Explain someone else's access | `grant.manage` in the channel |
 
 Every action also needs `read` in the channel, apart from `explain`.
 `delete` covers one's own messages too.
+
+Explaining someone else's access gives the verbs they end up with in the
+channel. Of the grants that decide, it names only those you may manage, and
+says when there are others (`wider`).
 
 ## Visibility (Z10, O4, Z15)
 

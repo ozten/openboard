@@ -111,12 +111,18 @@ pub struct Explained {
     /// The handle asked about: the caller's own unless `for` was given.
     pub principal: String,
     pub verbs: String,
-    /// The grants that decide. Empty means no grant applies: no access.
+    /// The grants that decide, and for someone else's access only those the
+    /// caller may manage. Empty, with `wider` false, means no grant applies:
+    /// no access.
     pub deciding: Vec<Grant>,
     /// The caller's profile or token removed some of what the grants give.
     /// Only for the caller's own access.
     #[serde(default)]
     pub narrowed: bool,
+    /// A grant the caller does not manage decides too. Only for someone
+    /// else's access.
+    #[serde(default)]
+    pub wider: bool,
 }
 
 /// The body of `POST /v1/boards/{board}/channels`.
