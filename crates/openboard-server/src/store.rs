@@ -19,6 +19,7 @@ use rusqlite::{
     params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior,
 };
 
+use crate::authz::Action;
 use crate::chain::{event_hash, EventFields, GENESIS_HASH, HASH_VERSION};
 use crate::identity::{
     self, actor_kind_name, log_kinds, parse_actor_kind, AuthOutcome, Credential, InviteKind,
@@ -474,6 +475,7 @@ pub(crate) enum StoreError {
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
     CredentialNotUsable,
+    Forbidden,
     TooManyAgents,
     Vouch(skills::VouchError),
     /// Another server holds the lock on the data directory.
@@ -497,6 +499,7 @@ impl fmt::Display for StoreError {
             StoreError::Task(error) => write!(f, "task: {error:?}"),
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
             StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
+            StoreError::Forbidden => f.write_str("forbidden"),
             StoreError::TooManyAgents => f.write_str("too many agents"),
             StoreError::Vouch(error) => write!(f, "vouch: {error:?}"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
@@ -1299,7 +1302,9 @@ impl Store {
     ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let revoked = identity::revoke_agent(&tx, caller, id, client, now_ms())?;
+        let now = now_ms();
+        require_usable(&tx, Some(&caller.id), now)?;
+        let revoked = identity::revoke_agent(&tx, caller, id, client, now)?;
         tx.commit()?;
         Ok(revoked)
     }
@@ -1324,6 +1329,7 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
+        require_usable(&tx, Some(&caller.id), now)?;
         let Some(found) = identity::derived_tokens(&tx, caller, now)?
             .into_iter()
             .find(|(credential, _, _)| credential.id == id)
@@ -1465,11 +1471,7 @@ impl Store {
     }
 
     pub(crate) fn channel_exists(&self, board_id: i64, path: &str) -> Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM channels WHERE board_id = ?1 AND path = ?2)",
-            params![board_id, path],
-            |row| row.get(0),
-        )?)
+        Ok(channel_exists(&self.conn(), board_id, path)?)
     }
 
     /// The root ID and channel of the thread that holds `message_id`.
@@ -1512,15 +1514,23 @@ impl Store {
     /// Stores a message and appends its event in one transaction. A
     /// [`PostTarget::NewBoard`] is created in that same transaction, so a
     /// board never exists without a message unless it is the default one.
-    pub(crate) fn post(&self, target: PostTarget, post: NewPost) -> Result<Posted> {
+    pub(crate) fn post(
+        &self,
+        target: PostTarget,
+        post: NewPost,
+        issuer: Option<&grants::IssuerSpec>,
+    ) -> Result<Posted> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let board = match target {
-            PostTarget::Board(board) => board,
-            PostTarget::NewBoard(name) => {
-                ensure_board(&tx, &name, Some((&post.principal_id, &post.actor.handle)))?
-            }
-        };
+        require_usable(&tx, post.credential_id.as_deref(), now_ms())?;
+        let board = open_target(
+            &tx,
+            target,
+            (&post.principal_id, &post.actor.handle),
+            issuer,
+            Some(&post.channel),
+            &[Action::Post],
+        )?;
         let board = &board;
 
         if let Some((key, fingerprint)) = &post.idempotency {
@@ -1629,6 +1639,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             return Err(StoreError::MessageDeleted);
@@ -1677,6 +1688,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             let message = load_message(&tx, board, message_id)?;
@@ -1727,6 +1739,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             return Err(StoreError::MessageDeleted);
@@ -1814,6 +1827,7 @@ impl Store {
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let current = current_message(&tx, board, message_id)?;
         if current.deleted {
             return Err(StoreError::MessageDeleted);
@@ -2428,6 +2442,62 @@ pub(crate) fn parse_cursor(prefix: &str, tag: &str, cursor: &str) -> Option<i64>
     let seq = i64::from_str_radix(digits, 16).ok()?;
     // Reject alternate spellings such as a sign or leading zeros.
     (seq >= 0 && format!("{seq:x}") == digits).then_some(seq)
+}
+
+pub(crate) fn require_usable(
+    conn: &Connection,
+    credential_id: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let Some(id) = credential_id else {
+        return Ok(());
+    };
+    if !identity::credential_usable(conn, id, now)? {
+        return Err(StoreError::CredentialNotUsable);
+    }
+    Ok(())
+}
+
+fn open_target(
+    conn: &Connection,
+    target: PostTarget,
+    creator: (&str, &str),
+    issuer: Option<&grants::IssuerSpec>,
+    channel: Option<&str>,
+    actions: &[Action],
+) -> Result<BoardRef> {
+    let board = match target {
+        PostTarget::Board(board) => board,
+        PostTarget::NewBoard(name) => match find_board(conn, &name)? {
+            Some(board) => board,
+            None => {
+                if issuer.is_some() && grants::access(conn)? != Access::Open {
+                    return Err(StoreError::Forbidden);
+                }
+                return ensure_board(conn, &name, Some(creator));
+            }
+        },
+    };
+    let (Some(issuer), Some(path)) = (issuer, channel) else {
+        return Ok(board);
+    };
+    let new_channel = !channel_exists(conn, board.id, path)?;
+    let mut actions = actions.to_vec();
+    if new_channel {
+        actions.push(Action::CreateChannel);
+    }
+    if !grants::lacking(conn, board.id, issuer, path, &actions, now_ms())?.is_empty() {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(board)
+}
+
+fn channel_exists(conn: &Connection, board_id: i64, path: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM channels WHERE board_id = ?1 AND path = ?2)",
+        params![board_id, path],
+        |row| row.get(0),
+    )
 }
 
 fn find_board(conn: &Connection, name: &str) -> Result<Option<BoardRef>> {
@@ -3144,7 +3214,12 @@ fn lock_data_dir(data_dir: &Path) -> Result<File> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::grants::{IssuerSpec, Who};
     use super::*;
+    use crate::grants::{Grantee, Group, Pattern, Verb, Verbs};
+    use openboard_api::ActorKind;
 
     fn renewable(store: &Store) -> (Credential, Credential, String) {
         let now = now_ms();
@@ -3277,7 +3352,7 @@ mod tests {
             },
         };
         store
-            .post(PostTarget::Board(board.clone()), post)
+            .post(PostTarget::Board(board.clone()), post, None)
             .unwrap()
             .message
     }
@@ -3340,6 +3415,584 @@ mod tests {
         identity::revoke_principal(&store.conn(), "ada@example.com", now_ms()).unwrap();
         assert!(refused(&revoked));
         assert!(refused(&agent));
+    }
+
+    fn end_credential(store: &Store, issuer: &mut IssuerSpec, ended: &str) -> String {
+        let session = {
+            let id = issuer.credential_id.as_deref().unwrap();
+            identity::find_credential(&store.conn(), id)
+                .unwrap()
+                .unwrap()
+        };
+        let derive = |parent: &Credential| {
+            let scope = ["*=read".to_owned()];
+            let derivation = identity::Derivation {
+                board: "general",
+                scope: &scope,
+                ttl_ms: 3_600_000,
+                renew_ms: None,
+                profile: None,
+                machine: None,
+                manifest: None,
+            };
+            store
+                .derive_token(parent, &derivation, None)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let ending = if ended == "parent revoked" {
+            let parent = derive(&session);
+            issuer.credential_id = Some(derive(&parent).id);
+            parent.id
+        } else {
+            session.id
+        };
+        let conn = store.conn();
+        let other =
+            identity::issue_credential(&conn, InviteKind::Person, "prn_ada", now_ms(), 3_600_000)
+                .unwrap()
+                .1;
+        if ended == "expired" {
+            conn.execute(
+                "UPDATE credentials SET expires_ms = ?1 WHERE id = ?2",
+                params![now_ms() - 1, ending],
+            )
+            .unwrap();
+        } else {
+            identity::revoke_credential(&conn, &ending, now_ms()).unwrap();
+        }
+        other.id
+    }
+
+    fn rows(store: &Store) -> Vec<String> {
+        let conn = store.conn();
+        let mut statement = conn
+            .prepare(
+                "SELECT 'grant ' || id || ' ' || ifnull(removed_ms, '') FROM grants
+                 UNION ALL SELECT 'board ' || name || ' ' || head_seq FROM boards
+                 UNION ALL SELECT 'message ' || id || ' ' || revision || ' ' || text FROM messages
+                 UNION ALL SELECT 'task ' || id || ' ' || state || ' ' || epoch FROM tasks
+                 UNION ALL SELECT 'label ' || message_id || ' ' || key || ' ' || value FROM labels
+                 UNION ALL SELECT 'reaction ' || message_id || ' ' || name FROM reactions
+                 UNION ALL SELECT 'channel ' || path || ' ' || intake FROM channels
+                 UNION ALL SELECT 'limit ' || profile || ' ' || scope FROM profile_limits
+                 ORDER BY 1",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn manager(store: &Store) -> (BoardRef, IssuerSpec, String) {
+        let (session, _, _) = renewable(store);
+        let board = store.ensure_board("general").unwrap();
+        let grant = grants::insert(
+            &store.conn(),
+            board.id,
+            &Pattern::Board,
+            &Grantee::Principal("prn_ada".to_owned()),
+            Verbs::all(),
+            None,
+            grants::OPERATOR,
+        )
+        .unwrap();
+        let issuer = IssuerSpec {
+            subject: crate::grants::Subject {
+                id: "prn_ada".to_owned(),
+                kind: ActorKind::Person,
+            },
+            ceilings: Vec::new(),
+            derived: false,
+            credential_id: Some(session.id),
+        };
+        (board, issuer, grant)
+    }
+
+    #[test]
+    fn a_change_to_grants_channels_or_limits_needs_a_live_credential() {
+        for ended in ["revoked", "expired", "parent revoked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (board, mut live, _) = manager(&store);
+            let by = local_writer();
+            let add = |issuer: &IssuerSpec| {
+                store.add_grant(
+                    &board,
+                    &by,
+                    issuer,
+                    Pattern::Board,
+                    &Who::Group(Group::Agents),
+                    Verbs::of(&[Verb::Read]),
+                    None,
+                )
+            };
+            let create = |issuer: &IssuerSpec, path: &str, private: bool| {
+                store.create_channel(&board, &by, issuer, path, private, false)
+            };
+            let limit = |issuer: &IssuerSpec, profile: &str| {
+                store.set_profile_limit(
+                    &board,
+                    "prn_ada",
+                    issuer.credential_id.as_deref(),
+                    profile,
+                    &["*=read".to_owned()],
+                )
+            };
+            let clear = |issuer: &IssuerSpec| {
+                store.clear_profile_limit(
+                    &board,
+                    "prn_ada",
+                    issuer.credential_id.as_deref(),
+                    "worker",
+                )
+            };
+
+            create(&live, "dev", false).unwrap();
+            limit(&live, "worker").unwrap();
+            let removable = add(&live).unwrap().grant.grant.id;
+
+            let stale_id = live.credential_id.clone();
+            let other = end_credential(&store, &mut live, ended);
+            let mut stale = live.clone();
+            if ended != "parent revoked" {
+                stale.credential_id = stale_id;
+            }
+
+            let before = rows(&store);
+            let refusals = [
+                add(&stale).map(drop),
+                store
+                    .remove_grant(&board, &by, &stale, &removable)
+                    .map(drop),
+                create(&stale, "news", false).map(drop),
+                create(&stale, "secret", true).map(drop),
+                store
+                    .set_channel_intake(board.id, Some(&stale), "dev", true)
+                    .map(drop),
+                limit(&stale, "other"),
+                clear(&stale).map(drop),
+            ];
+            for (n, result) in refusals.into_iter().enumerate() {
+                assert!(
+                    matches!(result, Err(StoreError::CredentialNotUsable)),
+                    "{ended}, call {n}: {result:?}"
+                );
+            }
+            assert_eq!(rows(&store), before, "{ended}");
+
+            let mut live = live.clone();
+            live.credential_id = Some(other);
+            add(&live).unwrap();
+            store.remove_grant(&board, &by, &live, &removable).unwrap();
+            create(&live, "news", false).unwrap();
+            create(&live, "secret", true).unwrap();
+            assert!(store
+                .set_channel_intake(board.id, Some(&live), "dev", true)
+                .unwrap());
+            limit(&live, "other").unwrap();
+            assert!(clear(&live).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_board_needs_a_live_credential() {
+        for ended in ["revoked", "expired", "parent revoked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (board, mut issuer, _) = manager(&store);
+            let writer = |credential_id: &Option<String>| Writer {
+                actor: local_writer().actor,
+                principal_id: "prn_ada".to_owned(),
+                credential_id: credential_id.clone(),
+            };
+            let mentions = || MentionInput {
+                candidates: Vec::new(),
+                local: false,
+            };
+            let post = |by: &Writer, target: PostTarget, key: &str| {
+                store.post(
+                    target,
+                    NewPost {
+                        channel: "dev".to_owned(),
+                        thread_id: None,
+                        actor: by.actor.clone(),
+                        principal_id: by.principal_id.clone(),
+                        credential_id: by.credential_id.clone(),
+                        text: "text".to_owned(),
+                        idempotency: Some((key.to_owned(), "same".to_owned())),
+                        mentions: mentions(),
+                    },
+                    None,
+                )
+            };
+            let task = |by: &Writer, target: PostTarget, key: &str| {
+                let new = tasks::NewTask {
+                    brief: tasks::Brief::New {
+                        channel: "dev".to_owned(),
+                        text: "a task".to_owned(),
+                        mentions: mentions(),
+                    },
+                    labels: Default::default(),
+                    needs: Vec::new(),
+                    skills: Default::default(),
+                    assignee: None,
+                    claim: None,
+                    idempotency: Some((key.to_owned(), "same".to_owned())),
+                };
+                store.create_task(target, by, None, new, false)
+            };
+            let batch = |by: &Writer, target: PostTarget| {
+                let entry = tasks::BatchEntry {
+                    key: None,
+                    text: "a task".to_owned(),
+                    labels: Default::default(),
+                    needs: Vec::new(),
+                    skills: Default::default(),
+                    assignee: None,
+                    mentions: mentions(),
+                };
+                store.create_tasks(target, by, None, "dev", vec![entry], None, false)
+            };
+            let existing = || PostTarget::Board(board.clone());
+            let new_board = |name: &str| PostTarget::NewBoard(name.to_owned());
+            let claim_ready = |by: &Writer| {
+                let channel = ChannelSel::Exact("dev".to_owned());
+                store.claim_ready(&board, by, &channel, &[], &[], None, None, &|_| true, false)
+            };
+            let act = |by: &Writer, id: &str| {
+                let cancel = tasks::Act::Cancel("done with it".to_owned());
+                store.task_act(&board, by, id, cancel, &|_| true, false)
+            };
+            let label = |by: &Writer, id: &str| {
+                let request = LabelsRequest {
+                    set: [("k".to_owned(), "v".to_owned())].into(),
+                    ..LabelsRequest::default()
+                };
+                store.label(&board, id, by, &request)
+            };
+
+            let by = writer(&issuer.credential_id);
+            let message = post(&by, existing(), "p").unwrap().message.id;
+            let first = task(&by, existing(), "t").unwrap().message.id;
+            task(&by, existing(), "u").unwrap();
+
+            let before_id = issuer.credential_id.clone();
+            let other = end_credential(&store, &mut issuer, ended);
+            let stale = if ended == "parent revoked" {
+                writer(&issuer.credential_id)
+            } else {
+                writer(&before_id)
+            };
+
+            let before = rows(&store);
+            let refusals = [
+                post(&stale, existing(), "q").map(drop),
+                post(&stale, existing(), "p").map(drop),
+                post(&stale, new_board("fresh"), "q").map(drop),
+                store
+                    .edit(&board, &message, &stale, "changed", None, &mentions())
+                    .map(drop),
+                store.delete(&board, &message, &stale, None).map(drop),
+                label(&stale, &message).map(drop),
+                store
+                    .react(&board, &message, &stale, "ada", "eyes", true)
+                    .map(drop),
+                task(&stale, existing(), "v").map(drop),
+                task(&stale, existing(), "t").map(drop),
+                task(&stale, new_board("other"), "v").map(drop),
+                batch(&stale, existing()).map(drop),
+                batch(&stale, new_board("third")).map(drop),
+                store.claim_task(&board, &stale, &first, None).map(drop),
+                claim_ready(&stale).map(drop),
+                act(&stale, &first).map(drop),
+            ];
+            for (n, result) in refusals.into_iter().enumerate() {
+                assert!(
+                    matches!(result, Err(StoreError::CredentialNotUsable)),
+                    "{ended}, call {n}: {result:?}"
+                );
+            }
+            assert_eq!(rows(&store), before, "{ended}");
+
+            let live = writer(&Some(other));
+            post(&live, new_board("fresh"), "q").unwrap();
+            store
+                .edit(&board, &message, &live, "changed", None, &mentions())
+                .unwrap();
+            label(&live, &message).unwrap();
+            store
+                .react(&board, &message, &live, "ada", "eyes", true)
+                .unwrap();
+            store.delete(&board, &message, &live, None).unwrap();
+            task(&live, new_board("other"), "v").unwrap();
+            batch(&live, new_board("third")).unwrap();
+            store.claim_task(&board, &live, &first, None).unwrap();
+            assert!(claim_ready(&live).unwrap().is_some());
+            act(&live, &first).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_board_or_channel_takes_access_held_at_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (board, issuer, all) = manager(&store);
+        let by = Writer {
+            actor: local_writer().actor,
+            principal_id: "prn_ada".to_owned(),
+            credential_id: issuer.credential_id.clone(),
+        };
+        let current = RefCell::new(issuer.clone());
+        let claim = Cell::new(None);
+        let mentions = || MentionInput {
+            candidates: Vec::new(),
+            local: false,
+        };
+        let post = |target: PostTarget, channel: &str, key: &str| {
+            let new = NewPost {
+                channel: channel.to_owned(),
+                thread_id: None,
+                actor: by.actor.clone(),
+                principal_id: by.principal_id.clone(),
+                credential_id: by.credential_id.clone(),
+                text: "text".to_owned(),
+                idempotency: Some((key.to_owned(), "same".to_owned())),
+                mentions: mentions(),
+            };
+            store
+                .post(target, new, Some(&current.borrow()))
+                .map(|posted| posted.message.id)
+        };
+        let task = |target: PostTarget, channel: &str, key: &str| {
+            let new = tasks::NewTask {
+                brief: tasks::Brief::New {
+                    channel: channel.to_owned(),
+                    text: "a task".to_owned(),
+                    mentions: mentions(),
+                },
+                labels: Default::default(),
+                needs: Vec::new(),
+                skills: Default::default(),
+                assignee: None,
+                claim: claim.get(),
+                idempotency: Some((key.to_owned(), "same".to_owned())),
+            };
+            store
+                .create_task(target, &by, Some(&current.borrow()), new, false)
+                .map(|created| created.message.id)
+        };
+        let batch = |target: PostTarget, channel: &str| {
+            let entry = tasks::BatchEntry {
+                key: None,
+                text: "a task".to_owned(),
+                labels: Default::default(),
+                needs: Vec::new(),
+                skills: Default::default(),
+                assignee: None,
+                mentions: mentions(),
+            };
+            store
+                .create_tasks(
+                    target,
+                    &by,
+                    Some(&current.borrow()),
+                    channel,
+                    vec![entry],
+                    None,
+                    false,
+                )
+                .map(drop)
+        };
+        let existing = || PostTarget::Board(board.clone());
+        let by_name = || PostTarget::NewBoard("general".to_owned());
+        let forbidden = |result: Result<()>| matches!(result, Err(StoreError::Forbidden));
+        let grant = |verbs: &[Verb]| {
+            grants::insert(
+                &store.conn(),
+                board.id,
+                &Pattern::Board,
+                &Grantee::Principal("prn_ada".to_owned()),
+                Verbs::of(verbs),
+                None,
+                grants::OPERATOR,
+            )
+            .unwrap()
+        };
+        let remove = |id: &str| {
+            grants::remove(&store.conn(), board.id, id, grants::OPERATOR).unwrap();
+        };
+
+        let posted = post(by_name(), "dev", "p").unwrap();
+        let made = task(by_name(), "dev", "t").unwrap();
+        batch(by_name(), "dev").unwrap();
+
+        let refused_everywhere = |channel: &str| {
+            let before = rows(&store);
+            let targets: [&dyn Fn() -> PostTarget; 2] = [&existing, &by_name];
+            for target in targets {
+                assert!(forbidden(post(target(), channel, "r").map(drop)));
+                assert!(forbidden(task(target(), channel, "v").map(drop)));
+                assert!(forbidden(batch(target(), channel)));
+            }
+            assert_eq!(rows(&store), before);
+        };
+
+        current.borrow_mut().ceilings = vec![crate::grants::Ceiling {
+            entries: vec![(Pattern::Board, Verbs::of(&[Verb::Read]))],
+        }];
+        refused_everywhere("dev");
+        current.borrow_mut().ceilings = Vec::new();
+
+        grants::insert(
+            &store.conn(),
+            board.id,
+            &Pattern::Board,
+            &Grantee::Principal("prn_bob".to_owned()),
+            Verbs::all(),
+            None,
+            grants::OPERATOR,
+        )
+        .unwrap();
+        let mut other = issuer.clone();
+        other.subject.id = "prn_bob".to_owned();
+        other.credential_id = None;
+        store
+            .create_channel(&board, &local_writer(), &other, "secret", true, false)
+            .unwrap();
+        refused_everywhere("secret");
+
+        let fresh = |name: &str| PostTarget::NewBoard(name.to_owned());
+        let set_access = |access| grants::set_access(&store.conn(), access).unwrap();
+        set_access(Access::Open);
+        post(fresh("second"), "dev", "n").unwrap();
+        set_access(Access::Closed);
+        let before = rows(&store);
+        assert!(forbidden(post(fresh("third"), "dev", "n").map(drop)));
+        assert!(forbidden(task(fresh("third"), "dev", "n").map(drop)));
+        assert!(forbidden(batch(fresh("third"), "dev")));
+        assert_eq!(rows(&store), before);
+
+        remove(&all);
+        let without_create = grant(&[Verb::Read, Verb::Post, Verb::TaskCreate]);
+        post(existing(), "dev", "q").unwrap();
+        task(by_name(), "dev", "u").unwrap();
+        batch(by_name(), "dev").unwrap();
+        assert_eq!(post(existing(), "dev", "p").unwrap(), posted);
+        assert_eq!(task(existing(), "dev", "t").unwrap(), made);
+        refused_everywhere("news");
+
+        claim.set(Some(60_000));
+        let before = rows(&store);
+        assert!(forbidden(task(existing(), "dev", "c").map(drop)));
+        assert!(forbidden(task(by_name(), "dev", "c").map(drop)));
+        assert_eq!(rows(&store), before);
+        let claiming = grant(&[Verb::Read, Verb::TaskClaim]);
+        task(existing(), "dev", "c").unwrap();
+        remove(&claiming);
+        claim.set(None);
+
+        remove(&without_create);
+        grant(&[Verb::Read]);
+        let before = rows(&store);
+        assert!(forbidden(post(by_name(), "dev", "w").map(drop)));
+        assert!(forbidden(task(by_name(), "dev", "x").map(drop)));
+        assert!(forbidden(batch(by_name(), "dev")));
+        assert!(forbidden(post(existing(), "dev", "p").map(drop)));
+        assert!(forbidden(task(existing(), "dev", "t").map(drop)));
+        assert_eq!(rows(&store), before);
+    }
+
+    #[test]
+    fn revoking_a_token_or_an_agent_needs_a_live_credential() {
+        for ended in ["revoked", "expired"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (session, agent, _) = renewable(&store);
+            let agent_id = agent.agent_id.as_deref().unwrap();
+            let state = || -> (Option<i64>, Option<i64>) {
+                store
+                    .conn()
+                    .query_row(
+                        "SELECT c.revoked_ms, a.revoked_ms FROM credentials c
+                           JOIN agents a ON a.id = c.agent_id WHERE c.id = ?1",
+                        [&agent.id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            if ended == "expired" {
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE credentials SET expires_ms = ?1 WHERE id = ?2",
+                        params![now_ms() - 1, session.id],
+                    )
+                    .unwrap();
+            } else {
+                identity::revoke_credential(&store.conn(), &session.id, now_ms()).unwrap();
+            }
+
+            assert!(matches!(
+                store.revoke_token(&session, &agent.id, None),
+                Err(StoreError::CredentialNotUsable)
+            ));
+            assert!(matches!(
+                store.revoke_agent(&session, agent_id, None),
+                Err(StoreError::CredentialNotUsable)
+            ));
+            assert_eq!(state(), (None, None), "{ended}");
+        }
+    }
+
+    #[test]
+    fn creating_a_public_channel_takes_authority_held_at_the_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (board, issuer, grant) = manager(&store);
+        let create =
+            |path: &str| store.create_channel(&board, &local_writer(), &issuer, path, false, false);
+
+        create("dev").unwrap();
+        grants::remove(&store.conn(), board.id, &grant, grants::OPERATOR).unwrap();
+        let before = rows(&store);
+        for path in ["news", "dev"] {
+            assert!(matches!(
+                create(path),
+                Err(StoreError::Grant(grants::GrantFailure::NoAuthority(_)))
+            ));
+        }
+        assert_eq!(rows(&store), before);
+    }
+
+    #[test]
+    fn changing_a_channels_mode_takes_authority_held_at_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (board, issuer, grant) = manager(&store);
+        store
+            .create_channel(&board, &local_writer(), &issuer, "dev", false, false)
+            .unwrap();
+        let set = |issuer: &IssuerSpec, intake: bool| {
+            store.set_channel_intake(board.id, Some(issuer), "dev", intake)
+        };
+        let refused = |result: Result<bool>| {
+            matches!(
+                result,
+                Err(StoreError::Grant(grants::GrantFailure::NoAuthority(_)))
+            )
+        };
+
+        assert!(set(&issuer, true).unwrap());
+        let mut derived = issuer.clone();
+        derived.derived = true;
+        assert!(refused(set(&derived, false)));
+        grants::remove(&store.conn(), board.id, &grant, grants::OPERATOR).unwrap();
+        assert!(refused(set(&issuer, false)));
+        assert_eq!(store.channel_intake(board.id, "dev").unwrap(), Some(true));
     }
 
     #[test]

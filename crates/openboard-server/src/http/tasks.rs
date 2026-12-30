@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::agents_routes::agents_on;
+use super::grants_routes::network_issuer;
 use super::{
     bad_path, bad_query, invalid_channel, invalid_label, message_too_large, page_size,
     parse_label_filter, read_json, stopping, thread_not_found, ApiResult, AppError, AppState,
@@ -254,45 +255,67 @@ fn parse_skills(requires: &[String], prefers: &[String]) -> ApiResult<TaskSkills
 fn unmet_requirements(
     state: &AppState,
     board: &str,
-    wanted: &BTreeSet<&str>,
-) -> Result<Vec<String>, StoreError> {
-    let held: BTreeSet<String> = agents_on(state, board, None)?
+    required: &BTreeSet<BTreeSet<&str>>,
+) -> Result<Vec<Warning>, StoreError> {
+    let agents: Vec<BTreeSet<String>> = agents_on(state, board, None)?
         .iter()
         .filter(|agent| agent.connected)
-        .flat_map(|agent| satisfied_by(&agent.vouched))
+        .map(|agent| satisfied_by(&agent.vouched))
         .collect();
-    Ok(wanted
+    let nobody_has: BTreeSet<&str> = required
         .iter()
-        .filter(|wanted| !held.contains(**wanted))
-        .map(|wanted| (*wanted).to_owned())
-        .collect())
+        .flatten()
+        .copied()
+        .filter(|skill| !agents.iter().any(|agent| agent.contains(*skill)))
+        .collect();
+    let mut warnings = Vec::new();
+    if !nobody_has.is_empty() {
+        warnings.push(skill_wanted(
+            "no agent on this board has",
+            &nobody_has,
+            "approve the skill for an agent, connect one that has it, or claim it as a person",
+        ));
+    }
+    let split = required.iter().filter(|skills| {
+        skills.len() > 1
+            && !agents
+                .iter()
+                .any(|agent| skills.iter().all(|skill| agent.contains(*skill)))
+    });
+    warnings.extend(split.map(|skills| {
+        skill_wanted(
+            "no single agent on this board has all of",
+            skills,
+            "approve the skills for one agent, connect one that has them all, split the task, \
+             or claim it as a person",
+        )
+    }));
+    Ok(warnings)
+}
+
+fn skill_wanted(lack: &str, skills: &BTreeSet<&str>, remedy: &str) -> Warning {
+    let skills: Vec<&str> = skills.iter().copied().collect();
+    Warning {
+        code: codes::SKILL_WANTED.to_owned(),
+        message: format!("{lack}: {}", skills.join(", ")),
+        next: Some(format!("the task was created; {remedy}")),
+    }
 }
 
 fn skill_warnings(state: &AppState, board: &str, tasks: &[&Message]) -> Vec<Warning> {
-    let wanted: BTreeSet<&str> = tasks
+    let required: BTreeSet<BTreeSet<&str>> = tasks
         .iter()
         .filter_map(|message| message.task.as_ref())
-        .flat_map(|task| task.requires.iter().map(String::as_str))
+        .filter(|task| !task.requires.is_empty())
+        .map(|task| task.requires.iter().map(String::as_str).collect())
         .collect();
-    if state.mode == Mode::Local || wanted.is_empty() {
+    if state.mode == Mode::Local || required.is_empty() {
         return Vec::new();
     }
-    match unmet_requirements(state, board, &wanted) {
-        Ok(unmet) if unmet.is_empty() => Vec::new(),
-        Ok(unmet) => vec![Warning {
-            code: codes::SKILL_WANTED.to_owned(),
-            message: format!("no agent on this board has: {}", unmet.join(", ")),
-            next: Some(
-                "the task was created; approve the skill for an agent, connect one that has \
-                 it, or claim it as a person"
-                    .to_owned(),
-            ),
-        }],
-        Err(_) => {
-            eprintln!("openboard-server: could not check a task for wanted skills");
-            Vec::new()
-        }
-    }
+    unmet_requirements(state, board, &required).unwrap_or_else(|_| {
+        eprintln!("openboard-server: could not check a task for wanted skills");
+        Vec::new()
+    })
 }
 
 fn check_labels(labels: &BTreeMap<String, String>) -> ApiResult<()> {
@@ -598,6 +621,7 @@ pub(super) async fn create_task(
             .insert(openboard_api::grants::ORIGIN_LABEL.to_owned(), origin);
     }
 
+    let issuer = network_issuer(&state, &caller, &board_name)?;
     let by = caller.writer();
     let local = state.local();
     let credential = identity.credential.clone();
@@ -620,7 +644,9 @@ pub(super) async fn create_task(
                 claim,
                 idempotency,
             };
-            let created = state.store.create_task(target, &by, task, local)?;
+            let created = state
+                .store
+                .create_task(target, &by, issuer.as_ref(), task, local)?;
             state.hub.publish(created.board.id, created.seq);
             let warnings = if created.claim.is_some() && !created.duplicate {
                 claim_warnings(state, credential.as_ref())
@@ -737,6 +763,7 @@ pub(super) async fn create_tasks(
         unkeyed.idempotency_key = None;
         (key, fingerprint("openboard.tasks.v1", &unkeyed))
     });
+    let issuer = network_issuer(&state, &caller, &board_name)?;
     let by = caller.writer();
     let local = state.local();
     let channel = request.channel;
@@ -745,10 +772,15 @@ pub(super) async fn create_tasks(
             for entry in &mut entries {
                 entry.mentions = state.mentions_in(&entry.text);
             }
-            let created =
-                state
-                    .store
-                    .create_tasks(target, &by, &channel, entries, idempotency, local)?;
+            let created = state.store.create_tasks(
+                target,
+                &by,
+                issuer.as_ref(),
+                &channel,
+                entries,
+                idempotency,
+                local,
+            )?;
             state.hub.publish(created.board.id, created.seq);
             let messages: Vec<&Message> = created.messages.iter().collect();
             let wanted = skill_warnings(state, &created.board.name, &messages);

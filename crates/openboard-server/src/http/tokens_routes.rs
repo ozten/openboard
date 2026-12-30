@@ -14,12 +14,14 @@ use openboard_api::tokens::{
 };
 use openboard_api::{codes, ActorKind};
 
-use super::{bad_path, bearer_token, read_json, ApiResult, AppError, Identity, Shared};
+use super::grants_routes::{network_credential, no_grants_here};
+use super::{bad_path, bearer_token, read_json, ApiResult, AppError, Caller, Identity, Shared};
 use crate::authz::Action;
 use crate::grants::Ceiling;
 use crate::identity::{log_kinds, token_lookup_hash, Credential, Derivation, MAX_TOKEN_DEPTH};
 use crate::names;
 use crate::store::Renewal;
+use crate::Mode;
 
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::invalid(message).next("see `openboard agent token --help`")
@@ -432,6 +434,15 @@ fn not_derived(identity: &Identity) -> ApiResult<()> {
     Ok(())
 }
 
+fn not_agents_only(caller: &Caller) -> ApiResult<()> {
+    if caller.authority.as_ref().is_some_and(|a| a.agents_only) {
+        return Err(AppError::agents_only_login().next(
+            "ask the operator to allow it with `openboard admin people-policy --cli-login full`",
+        ));
+    }
+    Ok(())
+}
+
 fn profile_name(raw: String) -> ApiResult<String> {
     names::validate_profile(&raw)
         .map_err(|reason| AppError::new(codes::INVALID_PROFILE, reason))?;
@@ -478,6 +489,10 @@ pub(super) async fn set_profile(
     let Path((board, profile)) = path.map_err(|_| bad_path())?;
     let profile = profile_name(profile)?;
     let caller = state.caller(&identity, &headers).await?;
+    if state.mode == Mode::Local {
+        return Err(no_grants_here());
+    }
+    not_agents_only(&caller)?;
     let board = state.board(&caller, Ok(Path(board))).await?;
     let request: SetProfileLimit = read_json(&headers, body, "profile limit", || {
         AppError::invalid("the request body is too large for a profile limit")
@@ -485,12 +500,17 @@ pub(super) async fn set_profile(
     })?;
     let scope = parse_scope(&request.can)?;
     let principal_id = caller.principal.id.clone();
+    let credential_id = Some(network_credential(&caller)?);
     let (stored_profile, stored_scope) = (profile.clone(), scope.clone());
     state
         .db(move |state| {
-            state
-                .store
-                .set_profile_limit(&board, &principal_id, &stored_profile, &stored_scope)
+            state.store.set_profile_limit(
+                &board,
+                &principal_id,
+                credential_id.as_deref(),
+                &stored_profile,
+                &stored_scope,
+            )
         })
         .await?;
     Ok(Json(limit(profile, &scope.join(" "))))
@@ -507,13 +527,20 @@ pub(super) async fn clear_profile(
     let Path((board, profile)) = path.map_err(|_| bad_path())?;
     let profile = profile_name(profile)?;
     let caller = state.caller(&identity, &headers).await?;
+    not_agents_only(&caller)?;
     let board = state.board(&caller, Ok(Path(board))).await?;
     let principal_id = caller.principal.id.clone();
+    let credential_id = (state.mode == Mode::Network)
+        .then(|| network_credential(&caller))
+        .transpose()?;
     let cleared = state
         .db(move |state| {
-            state
-                .store
-                .clear_profile_limit(&board, &principal_id, &profile)
+            state.store.clear_profile_limit(
+                &board,
+                &principal_id,
+                credential_id.as_deref(),
+                &profile,
+            )
         })
         .await?;
     if cleared {

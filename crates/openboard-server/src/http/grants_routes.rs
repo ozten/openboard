@@ -18,7 +18,8 @@ use openboard_api::grants::{
 use serde::Deserialize;
 
 use super::{
-    bad_path, bad_query, invalid_channel, read_json, ApiResult, AppError, Caller, Identity, Shared,
+    bad_path, bad_query, invalid_channel, read_json, ApiResult, AppError, AppState, Caller,
+    Identity, Shared,
 };
 use crate::authz::Action;
 use crate::grants::{self, Grant, GrantError, Grantee, Pattern, Verbs};
@@ -53,7 +54,7 @@ pub(super) fn grant_error(error: GrantFailure) -> AppError {
     }
 }
 
-fn no_grants_here() -> AppError {
+pub(super) fn no_grants_here() -> AppError {
     AppError::new(
         codes::INVALID_GRANT,
         "a local board has no grants: everyone on it can do everything",
@@ -79,6 +80,24 @@ pub(super) fn view(stored: &StoredGrant, now: i64) -> GrantView {
     }
 }
 
+pub(super) fn network_credential(caller: &Caller) -> ApiResult<String> {
+    caller
+        .credential_id
+        .clone()
+        .ok_or_else(|| AppError::internal(&"a network caller without a credential"))
+}
+
+pub(super) fn network_issuer(
+    state: &AppState,
+    caller: &Caller,
+    board: &str,
+) -> ApiResult<Option<IssuerSpec>> {
+    match state.mode {
+        Mode::Local => Ok(None),
+        Mode::Network => issuer(caller, board).map(Some),
+    }
+}
+
 /// The caller as the store checks a grant change on `board`.
 fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
     let authority = caller
@@ -86,6 +105,7 @@ fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
         .as_ref()
         .ok_or_else(|| AppError::internal(&"a network caller without authority"))?;
     Ok(IssuerSpec {
+        credential_id: Some(network_credential(caller)?),
         subject: authority.subject.clone(),
         ceilings: authority.ceilings_for(board),
         derived: authority.derived,
@@ -377,6 +397,7 @@ pub(super) async fn create_channel(
             },
             ceilings: Vec::new(),
             derived: false,
+            credential_id: None,
         },
         Mode::Network => issuer(&caller, &board.name)?,
     };
@@ -428,11 +449,12 @@ pub(super) async fn set_channel_mode(
                 "a derived token cannot change a channel's mode",
             ));
         }
-        if !authority
-            .access(&board.name, &request.path)
-            .verbs
-            .contains(grants::Verb::GrantManage)
-        {
+        if !state.allows(
+            &caller,
+            Action::ChangeChannelMode,
+            &board.name,
+            Some(&request.path),
+        ) {
             return Err(AppError::new(
                 codes::NO_AUTHORITY,
                 "changing a channel's mode takes grant.manage there",
@@ -440,9 +462,14 @@ pub(super) async fn set_channel_mode(
             .next("`openboard explain <channel>` shows what you hold"));
         }
     }
+    let issuer = network_issuer(&state, &caller, &board.name)?;
     let (board_id, path, intake) = (board.id, request.path.clone(), request.intake);
     let found = state
-        .db(move |state| state.store.set_channel_intake(board_id, &path, intake))
+        .db(move |state| {
+            state
+                .store
+                .set_channel_intake(board_id, issuer.as_ref(), &path, intake)
+        })
         .await?;
     if !found {
         return Err(

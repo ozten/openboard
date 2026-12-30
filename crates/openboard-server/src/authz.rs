@@ -19,6 +19,7 @@ use openboard_api::{Actor, ActorKind};
 use sha2::{Digest, Sha256};
 
 use crate::chain::hex;
+use crate::grants::{Verb, Verbs};
 
 const ANONYMOUS_ID: &str = "anonymous";
 
@@ -155,6 +156,34 @@ pub enum Action {
     /// the caller did not create (`task.manage`). The creator of a task needs
     /// no permission for these: that is a fixed rule.
     ManageTasks,
+    ChangeChannelMode,
+}
+
+impl Action {
+    /// The verbs an action needs in its channel. Every action on a channel
+    /// needs `read` too: a caller that cannot read a channel is told it does not
+    /// exist, whatever it tries there.
+    pub fn needs(self) -> Option<Verbs> {
+        let verb = match self {
+            Action::Read => Verb::Read,
+            Action::Post | Action::Edit | Action::Delete => Verb::Post,
+            Action::Moderate => Verb::Delete,
+            Action::CreateChannel => Verb::Create,
+            Action::Label => Verb::Label,
+            Action::React => Verb::React,
+            Action::CreateTask => Verb::TaskCreate,
+            Action::ClaimTask => Verb::TaskClaim,
+            Action::ManageTasks => Verb::TaskManage,
+            Action::ChangeChannelMode => Verb::GrantManage,
+            Action::Health
+            | Action::CreateBoard
+            | Action::Enrol
+            | Action::Session
+            | Action::SignIn
+            | Action::Page => return None,
+        };
+        Some(Verbs::of(&[Verb::Read, verb]))
+    }
 }
 
 /// The outcome of an authorization check.
@@ -267,7 +296,7 @@ impl Authorizer {
 mod tests {
     use super::*;
 
-    const ACTIONS: [Action; 17] = [
+    const ACTIONS: [Action; 18] = [
         Action::Health,
         Action::Read,
         Action::Post,
@@ -285,6 +314,7 @@ mod tests {
         Action::CreateTask,
         Action::ClaimTask,
         Action::ManageTasks,
+        Action::ChangeChannelMode,
     ];
 
     #[test]

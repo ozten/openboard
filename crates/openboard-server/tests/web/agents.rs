@@ -561,6 +561,60 @@ async fn an_operator_can_limit_cli_logins_to_managing_agents() {
         .await;
 }
 
+#[tokio::test]
+async fn an_agents_only_cli_login_cannot_change_profile_limits() {
+    const LIMIT: &str = "/v1/boards/general/profiles/worker";
+    let (board, _) = Net::agent_board().await;
+    let ada = board.sign_in(ADA).await;
+    board.allow("*", ADA, "all");
+    let cli = board.cli_login(&ada).await;
+    let request = |method: Method| {
+        board
+            .http
+            .request(method, board.at(LIMIT))
+            .bearer_auth(&cli)
+    };
+    let set = |can: &str| request(Method::PUT).json(&json!({ "can": [can] }));
+    let limits = || async {
+        let response = board
+            .http
+            .get(board.at("/v1/boards/general/profiles"))
+            .bearer_auth(&cli)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<Value>().await.unwrap()
+    };
+    assert_eq!(set("*=read").send().await.unwrap().status(), StatusCode::OK);
+    let before = limits().await;
+
+    operator::set_people_settings(&board.data_dir(), None, Some(true)).unwrap();
+    for refused in [set("*=read,post"), request(Method::DELETE)] {
+        let error = error_of(
+            refused.send().await.unwrap(),
+            StatusCode::FORBIDDEN,
+            codes::FORBIDDEN,
+        )
+        .await;
+        let next = error.error.next.unwrap_or_default();
+        assert!(next.contains("--cli-login full"), "{next}");
+    }
+    assert_eq!(limits().await, before);
+    let from_browser = board
+        .browser(Method::PUT, LIMIT, &ada)
+        .json(&json!({ "can": ["*=read,react"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(from_browser.status(), StatusCode::OK);
+
+    operator::set_people_settings(&board.data_dir(), None, Some(false)).unwrap();
+    assert_eq!(set("*=read").send().await.unwrap().status(), StatusCode::OK);
+    let cleared = request(Method::DELETE).send().await.unwrap();
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+}
+
 impl Net {
     pub(super) async fn agents(&self, browser: &Browser) -> AgentList {
         let response = self

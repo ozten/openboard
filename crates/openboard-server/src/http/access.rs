@@ -147,7 +147,7 @@ impl Authority {
             ),
             // Across a subtree: whether the caller holds the verbs anywhere.
             // Each item found is then judged in its own channel.
-            (action, None) => needed(action).is_some_and(|verbs| {
+            (action, None) => action.needs().is_some_and(|verbs| {
                 verbs.iter().all(|verb| {
                     grants::holds_somewhere(
                         &self.grants_of(board),
@@ -158,7 +158,7 @@ impl Authority {
                     )
                 })
             }),
-            (action, Some(channel)) => match needed(action) {
+            (action, Some(channel)) => match action.needs() {
                 Some(verbs) => self.access(board, channel).verbs.contains_all(verbs),
                 None => false,
             },
@@ -170,31 +170,7 @@ impl Authority {
     /// made from this never tells it more than "forbidden".
     pub(crate) fn missing(&self, action: Action, board: &str, channel: &str) -> Option<Verbs> {
         let held = self.access(board, channel).verbs;
-        let missing = needed(action)?.minus(held);
+        let missing = action.needs()?.minus(held);
         (held.contains(Verb::Read) && !missing.is_empty()).then_some(missing)
     }
-}
-
-/// The verbs an action needs in its channel. Every action on a channel
-/// needs `read` too: a caller that cannot read a channel is told it does not
-/// exist, whatever it tries there.
-fn needed(action: Action) -> Option<Verbs> {
-    let verb = match action {
-        Action::Read => Verb::Read,
-        Action::Post | Action::Edit | Action::Delete => Verb::Post,
-        Action::Moderate => Verb::Delete,
-        Action::CreateChannel => Verb::Create,
-        Action::Label => Verb::Label,
-        Action::React => Verb::React,
-        Action::CreateTask => Verb::TaskCreate,
-        Action::ClaimTask => Verb::TaskClaim,
-        Action::ManageTasks => Verb::TaskManage,
-        Action::Health
-        | Action::CreateBoard
-        | Action::Enrol
-        | Action::Session
-        | Action::SignIn
-        | Action::Page => return None,
-    };
-    Some(Verbs::of(&[Verb::Read, verb]))
 }

@@ -19,13 +19,15 @@ use openboard_api::{ActorKind, Message, Thread, ThreadSummary};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
+use super::grants::IssuerSpec;
 use super::skills::{self, TaskSkills};
 use super::{
-    actor_from_row, append_event, channel_clause, ensure_board, fill_messages, head,
-    insert_message, load_message, message_from_row, random_hex, upsert_actor, BoardRef,
-    LabelFilter, MentionInput, PostTarget, Result, Store, StoreError, Writer,
+    actor_from_row, append_event, channel_clause, fill_messages, head, insert_message,
+    load_message, message_from_row, open_target, random_hex, require_usable, upsert_actor,
+    BoardRef, LabelFilter, MentionInput, PostTarget, Result, Store, StoreError, Writer,
     MAX_LABELS_PER_MESSAGE, MESSAGE_COLUMNS,
 };
+use crate::authz::Action;
 use crate::authz::Principal;
 use crate::identity::parse_actor_kind;
 use crate::names::{handle_key, ChannelSel};
@@ -876,17 +878,29 @@ impl Store {
         &self,
         target: PostTarget,
         by: &Writer,
+        issuer: Option<&IssuerSpec>,
         task: NewTask,
         local: bool,
     ) -> Result<TaskCreated> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let board = match target {
-            PostTarget::Board(board) => board,
-            PostTarget::NewBoard(name) => {
-                ensure_board(&tx, &name, Some((&by.principal_id, &by.actor.handle)))?
-            }
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
+        let starts_in = match &task.brief {
+            Brief::New { channel, .. } => Some(channel.as_str()),
+            Brief::Thread(_) => None,
         };
+        let mut actions = vec![Action::Post, Action::CreateTask];
+        if task.claim.is_some() {
+            actions.push(Action::ClaimTask);
+        }
+        let board = open_target(
+            &tx,
+            target,
+            (&by.principal_id, &by.actor.handle),
+            issuer,
+            starts_in,
+            &actions,
+        )?;
         expire_due(&tx, &board, now_ms())?;
         if let Some(key) = &task.idempotency {
             if let Some(ids) = earlier_keyed(&tx, &board, by, key)? {
@@ -986,10 +1000,12 @@ impl Store {
     }
 
     /// Creates a batch of tasks in one channel, all or none.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_tasks(
         &self,
         target: PostTarget,
         by: &Writer,
+        issuer: Option<&IssuerSpec>,
         channel: &str,
         entries: Vec<BatchEntry>,
         idempotency: Option<(String, String)>,
@@ -997,12 +1013,15 @@ impl Store {
     ) -> Result<TasksCreated> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let board = match target {
-            PostTarget::Board(board) => board,
-            PostTarget::NewBoard(name) => {
-                ensure_board(&tx, &name, Some((&by.principal_id, &by.actor.handle)))?
-            }
-        };
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
+        let board = open_target(
+            &tx,
+            target,
+            (&by.principal_id, &by.actor.handle),
+            issuer,
+            Some(channel),
+            &[Action::Post, Action::CreateTask],
+        )?;
         expire_due(&tx, &board, now_ms())?;
         if let Some(key) = &idempotency {
             if let Some(ids) = earlier_keyed(&tx, &board, by, key)? {
@@ -1153,6 +1172,7 @@ impl Store {
     ) -> Result<ClaimOut> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         expire_due(&tx, board, now_ms())?;
         let task = task_of(&tx, board, id)?;
         if task.state != states::READY {
@@ -1185,6 +1205,7 @@ impl Store {
     ) -> Result<Option<ClaimOut>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         expire_due(&tx, board, now_ms())?;
 
         let mut creator_principals = vec![by.principal_id.clone()];
@@ -1316,6 +1337,7 @@ impl Store {
     ) -> Result<TaskChanged> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let expired = expire_due(&tx, board, now_ms())?;
         let task = task_of(&tx, board, id)?;
         let creator = is_creator(&task, by) || manage(&task.channel);
