@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -41,6 +42,74 @@ after(() => {
 });
 
 const as = (profile) => board({ url, profile, token: undefined, fingerprint: undefined });
+
+test("an http:// url is accepted only for this machine", async () => {
+  const fetch = async () => assert.fail("nothing is sent");
+  for (const url of [
+    "http://localhost:7878",
+    "HTTP://LocalHost",
+    "http://127.0.0.1:7878",
+    "http://127.0.0.2",
+    "http://127.255.255.254:1",
+    "http://[::1]:7878",
+    "http://[0:0:0:0:0:0:0:1]",
+    "https://board.example",
+  ]) {
+    assert.doesNotThrow(() => board({ url, fingerprint: undefined }), url);
+    assert.doesNotThrow(() => board({ url, fetch }), url);
+  }
+  for (const url of [
+    "http://192.168.1.20:7878",
+    "http://10.0.0.1",
+    "http://128.0.0.1",
+    "http://0.0.0.0:7878",
+    "http://[::]:7878",
+    "http://[::ffff:127.0.0.1]:7878",
+    "http://[fe80::1]",
+    "http://board.example",
+    "http://localhost.",
+    "http://x.localhost",
+    "http://localhost.evil.example",
+    "http://127.0.0.1.evil.example",
+    "http://127.0.0.1@evil.example",
+    "http://localhost:7878@evil.example",
+    "http://user:secret@evil.example",
+    "http://evil.example\\@127.0.0.1",
+    "http://[",
+    "http://127.0.0.1:99999",
+    "https://[",
+  ]) {
+    for (const options of [{ url }, { url, fetch }]) {
+      assert.throws(
+        () => board(options),
+        (error) => error instanceof BoardError && error.code === "usage" && !error.message.includes("secret"),
+        url,
+      );
+    }
+  }
+});
+
+test("a redirect is not followed", async () => {
+  const seen = [];
+  const elsewhere = createServer((request, response) => {
+    seen.push(request.url);
+    response.end("{}");
+  });
+  const local = createServer((request, response) => {
+    response.writeHead(307, { location: `http://127.0.0.1:${elsewhere.address().port}${request.url}` }).end();
+  });
+  try {
+    for (const server of [elsewhere, local]) {
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    }
+    const handle = board({ url: `http://127.0.0.1:${local.address().port}`, token: undefined, fingerprint: undefined });
+    await assert.rejects(handle.post("notes", "hi"), { code: "bad_response", status: 307 });
+    assert.deepEqual(seen, []);
+  } finally {
+    local.close();
+    elsewhere.close();
+  }
+});
 
 test("posts, replies, labels and reads", async () => {
   const lead = as("lead");

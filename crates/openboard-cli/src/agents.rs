@@ -54,7 +54,7 @@ pub async fn declare(ctx: &Ctx<'_>, manifest: &Manifest) -> Result<(), Failure> 
 
 pub async fn list(ctx: &Ctx<'_>) -> Result<(), Failure> {
     let list = ctx.client.board_agents().await?;
-    let local = ctx.target.url.starts_with("http://");
+    let local = !ctx.target.is_network();
     let leveled = ctx.client.require(SKILLS).is_ok();
     ctx.print(&list, || render::agents(&list, local, leveled))
 }

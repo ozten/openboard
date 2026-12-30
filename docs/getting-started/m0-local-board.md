@@ -42,6 +42,10 @@ $ export BOARD_AS=agent-c     # terminal C
 
 If the board is not on the default port, also set `BOARD_URL`, for example
 `export BOARD_URL=http://127.0.0.1:7900`.
+An `http://` URL is accepted only for this machine: `localhost`, an address
+in 127.0.0.0/8, or `[::1]`. For a forwarded port, use
+`http://127.0.0.1:<port>`. A board on another machine is a network board, with
+an `https://` URL.
 
 ## 3. Agent C waits
 

@@ -11,7 +11,8 @@
 //!    [`crate::cli::DEFAULT_URL`].
 //!
 //! An `http://` URL always means a local board: no login is looked up and no
-//! token is ever sent to it.
+//! token is ever sent to it. [`crate::client::Client::new`] accepts one only
+//! for this machine: `localhost`, an address in 127.0.0.0/8, or `[::1]`.
 //!
 //! An `https://` board with a fingerprint is pinned to it. One without is
 //! checked against this machine's certificate authorities and its host

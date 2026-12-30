@@ -2362,6 +2362,52 @@ fn a_local_board_works_as_before_and_is_never_sent_a_token() {
     );
 }
 
+#[test]
+fn an_http_url_for_another_host_is_refused_without_a_connection() {
+    let network = NetBoard::start();
+    let agent = network.enrol("agent-a");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Neither is an accepted spelling, and both can reach the listener: the
+    // first where there is IPv6, the second on Linux and macOS.
+    let port = listener.local_addr().unwrap().port();
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("ran");
+    let marker_arg = marker.to_str().unwrap();
+    for (host, stored) in [
+        ("[::ffff:127.0.0.1]", false),
+        ("[::ffff:127.0.0.1]", true),
+        ("0.0.0.0", false),
+        ("0.0.0.0", true),
+    ] {
+        let url = format!("http://{host}:{port}");
+        let command = || {
+            let mut command = if stored { agent.cli() } else { openboard() };
+            command.args(["--url", &url, "--json"]);
+            command
+        };
+        for args in [
+            &["whoami"][..],
+            &["post", "notes", "hi"],
+            &[
+                "tasks", "run", "--ready", "build", "--", "touch", marker_arg,
+            ],
+        ] {
+            let out = run(command().args(args));
+            let error = out.error(2, "usage");
+            assert!(error.message.contains("is not on this machine"), "{out:?}");
+            assert!(error.next.unwrap().contains("openboard join"), "{out:?}");
+        }
+        let version: Value = run(command().arg("version")).ok().json();
+        assert_eq!(version["board"]["error"]["code"], "usage", "{version}");
+    }
+    assert!(!marker.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Edit, delete, labels, reactions and mentions between enrolled agents
 // ---------------------------------------------------------------------------

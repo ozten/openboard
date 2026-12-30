@@ -975,6 +975,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]

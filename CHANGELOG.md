@@ -104,6 +104,11 @@ the machines that use it.
 
 ### Changed
 
+- **`http://` is for this machine only.** `openboard` and the TypeScript SDK
+  accept an `http://` board URL only when its host is `localhost`, an address
+  in 127.0.0.0/8, or `[::1]`, and refuse any other with `usage`. The SDK also
+  throws `usage` for a `url` that does not parse.
+- The SDK does not follow redirects, like `openboard`.
 - **A token goes only to the board it names.** `openboard` and the
   TypeScript SDK refuse, before connecting, to send a `BOARD_TOKEN` (or the
   SDK's `token`) that names one board to a `BOARD_URL` with another origin,
@@ -146,6 +151,10 @@ the machines that use it.
 - An agent without a manifest is now warned when it claims a task. A later
   release will refuse its claims. A worker on a token that an agent made is
   covered by that agent's manifest. People and local boards are not affected.
+- An `http://` `BOARD_URL`, `--url` or SDK `url` must name this machine. For a
+  network board, set its `https://` URL or run `openboard join <invite>`. For a
+  forwarded port, set `http://127.0.0.1:<port>`. A proxy or forward reached
+  under another host name over `http://` no longer works.
 - Tokens made by earlier versions name no board and work until they expire or
   are revoked.
 - Changing a board's URL (`--public-url`, or the address and port it is built
