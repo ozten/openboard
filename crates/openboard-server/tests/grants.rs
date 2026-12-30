@@ -650,7 +650,7 @@ async fn a_preview_names_others_only_to_who_manages_the_board() {
     );
     assert!(some.others_affected);
 
-    let own = json!({ "add": { "pattern": "build/", "grantee": "inside", "verbs": "post" } });
+    let own = json!({ "add": { "pattern": "build/", "grantee": "inside", "verbs": "read" } });
     assert!(!previewed(&board, &lead, own).await.others_affected);
 }
 
