@@ -1,11 +1,11 @@
-import { groupGrants, managesBoard, patternTitle, presetName, verbsText, verdictText, whoText } from "./access-groups.js";
+import { groupGrants, managesBoard, patternTitle, presetName, slashText, verbsText, verdictText, whoText } from "./access-groups.js";
 import * as api from "./api.js";
 import { h, timeElement } from "./dom.js";
 import { bindSendForm, clearError } from "./forms.js";
 
 const NOTHING_TO_MANAGE = ["forbidden", "invalid_grant", "not_found"];
 
-export function createAccessView({ getBoard, getSession, getChannels, getRoster }) {
+export function createAccessView({ getBoard, getSession, getChannels, getRoster, onStale }) {
   const byId = (id) => document.getElementById(id);
   const el = {
     link: byId("access-link"),
@@ -69,7 +69,7 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster 
     }
     failed = false;
     if (JSON.stringify(listed) !== JSON.stringify(grants)) {
-      clearAnswer();
+      el.answer.replaceChildren();
       grants = listed;
       render();
     }
@@ -206,12 +206,9 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster 
       return { board: getBoard(), name, channel };
     },
     send: async ({ board, name, channel }) => {
-      const slash = name.indexOf("/");
-      if (slash > 0) {
-        const owner = name.slice(0, slash);
-        el.answer.replaceChildren(
-          h("p", { text: `${name} is a personal agent. Its access follows its owner, ${owner}.` }),
-        );
+      const instead = slashText(name);
+      if (instead) {
+        el.answer.replaceChildren(h("p", { text: instead }));
         return;
       }
       const check = checked;
@@ -221,6 +218,9 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster 
       } catch (error) {
         if (check !== checked) {
           return;
+        }
+        if (error.code === "no_authority") {
+          onStale();
         }
         throw error;
       }

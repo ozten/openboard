@@ -159,6 +159,9 @@ the machines that use it.
   the file. Before going back to 0.6.0, rename it back to `github-signin.json`.
   Change the settings with `openboard admin signin` from then on. The
   GitHub helper needs no change.
+- Upgrade the CLI of anyone who manages only part of a board. An older
+  `openboard explain --for` run by them can print "no grant applies" when a
+  wider grant decides.
 - The board's sign-in challenge cookie is now `__Host-openboard-signin-<port>`.
   A sign-in that is under way during the upgrade has to be started again. The
   helper's `__Host-openboard-github-flow` cookie keeps its name, so the proxy

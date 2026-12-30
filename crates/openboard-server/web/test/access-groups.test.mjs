@@ -6,6 +6,7 @@ import {
   managesBoard,
   patternTitle,
   presetName,
+  slashText,
   verbList,
   verbsText,
   verdictText,
@@ -39,6 +40,15 @@ test("what someone can do is worded, and all verbs are not listed", () => {
   assert.equal(verdictText("ada", "all", "build"), "ada can do everything in build");
   assert.equal(verdictText("ada", "read,post", "build/api"), "ada can read, post in build/api");
   assert.equal(verdictText("ada", "none", "build/api"), "ada has no access to build/api");
+});
+
+test("a name with a slash is a person's agent only after an email address", () => {
+  assert.equal(slashText("ada@example.com"), null);
+  assert.equal(
+    slashText("ada@example.com/worker"),
+    "ada@example.com/worker is ada@example.com's agent. It can do at most what ada@example.com can, and its token may allow less.",
+  );
+  assert.equal(slashText("reviewer/nightly"), "Type the agent's name without the profile, reviewer.");
 });
 
 test("groups and patterns are worded", () => {

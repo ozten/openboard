@@ -575,7 +575,7 @@ Examples:
 
     /// Show what you, or someone else, may do in a channel, and which grants decide it
     #[command(after_help = "\
-Explaining someone else's access (--for) needs grant.manage at `*`.
+Explaining someone else's access (--for) needs grant.manage in that channel.
 
 Examples:
   openboard explain build/api
@@ -1765,7 +1765,7 @@ pub struct UngrantArgs {
 pub struct ExplainArgs {
     /// A channel path
     pub channel: String,
-    /// Someone else's name or email address (needs grant.manage at `*`)
+    /// Someone else's name or email address (needs grant.manage in that channel)
     #[arg(long = "for", value_name = "WHO")]
     pub for_: Option<String>,
 }

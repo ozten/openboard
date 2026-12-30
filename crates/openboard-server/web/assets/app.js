@@ -23,10 +23,10 @@ const MAX_RETRY_DELAY_MS = 60000;
 const SESSION_CHECK_INTERVAL_MS = 10000;
 const MAX_REOPEN_DELAY_MS = 30000;
 /**
- * Renewing a lease appends no event, so while the tasks view is open it is
- * read this often to keep the leases of busy workers right.
+ * Renewing a lease and changing a grant append no event, so an open tasks or
+ * access view is read this often.
  */
-const TASKS_REFRESH_MS = 60000;
+const VIEW_REFRESH_MS = 60000;
 /** A tab hidden for longer than this gives up its event stream. */
 const HIDDEN_GRACE_MS = 3000;
 /** At this width all three panes show at once; below it, one at a time. */
@@ -132,6 +132,7 @@ const accessView = createAccessView({
   getSession: () => state.session,
   getChannels: () => state.channels,
   getRoster: presence.principals,
+  onStale: () => scheduleRefresh({ access: true }, 0),
 });
 
 // ----- Sign-in -----------------------------------------------------------
@@ -605,8 +606,15 @@ async function applyRoute({ initial = false } = {}) {
   if (boardChanged || (viewChanged && route.view === "tasks")) {
     loads.push(["tasks", tasksView.refresh()]);
   }
-  if (boardChanged || (viewChanged && route.view === "access")) {
+  if (route.view === "access" && (boardChanged || viewChanged)) {
     loads.push(["access", accessView.refresh()]);
+  } else if (boardChanged) {
+    // Not one of `loads`: the rest of the page must not wait for the grants.
+    accessView.refresh().catch((error) => {
+      if (route.board === state.board) {
+        readFailed(error, { access: true });
+      }
+    });
   }
   if (channelChanged && route.channel) {
     loads.push(["threads", refreshThreads()]);
@@ -1284,9 +1292,9 @@ window.addEventListener("hashchange", () => {
 
 setInterval(refreshTimes, 60000);
 setInterval(() => {
-  if (state.view === "tasks" && stream) {
-    scheduleRefresh({ tasks: true }, 0);
+  if (state.view && stream) {
+    scheduleRefresh({ [state.view]: true }, 0);
   }
-}, TASKS_REFRESH_MS);
+}, VIEW_REFRESH_MS);
 
 boot();

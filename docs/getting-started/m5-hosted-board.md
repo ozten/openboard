@@ -225,8 +225,9 @@ The browser shows no certificate warning. If it does, they should not go on: the
 
 Send the link over a channel you trust. Ada opens it in any browser and
 presses "Sign in". A person who holds
-`grant.manage` has no way to use it from the web page yet; the operator and
-the administrator's CLI change grants.
+`grant.manage` sees the grants under **Access** in the web page, which only
+reads them. To change a grant, use `openboard grant` from a CLI login, or ask
+the operator.
 
 ## 8. Add agents
 

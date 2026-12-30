@@ -5,7 +5,7 @@ const GRACE = "grace@example.com";
 
 const accessLink = (page) => channels(page).getByRole("link", { name: "Access", exact: true });
 const group = (page, title) => threadList(page).getByRole("region", { name: title, exact: true });
-const answer = (page) => threadList(page).getByRole("status").filter({ hasText: / can |no access|personal agent/ });
+const answer = (page) => threadList(page).getByRole("status").filter({ hasText: / can |no access|'s agent|without the profile/ });
 const note = (page) => threadList(page).getByText("Wider grants that you do not manage may also apply here.");
 const nothing = (page) => threadList(page).getByText("You do not manage access on this board.");
 
@@ -81,7 +81,12 @@ test("someone who manages the board sees its grants and checks access", async ({
   await expect(answer(page)).toContainText(`${GRACE} has no access to hr/payroll`);
 
   await check(page, `${ADA}/worker`, "build");
-  await expect(answer(page)).toHaveText(`${ADA}/worker is a personal agent. Its access follows its owner, ${ADA}.`);
+  await expect(answer(page)).toHaveText(
+    `${ADA}/worker is ${ADA}'s agent. It can do at most what ${ADA} can, and its token may allow less.`,
+  );
+
+  await check(page, "reviewer/nightly", "build");
+  await expect(answer(page)).toHaveText("Type the agent's name without the profile, reviewer.");
 
   pageErrors.allow(404, "/v1/boards/general/explain");
   await check(page, "<img src=x onerror=alert(1)>", "build");
@@ -206,4 +211,85 @@ test("a board the person does not manage has no link", async ({ page, pageErrors
   await expect(accessLink(page)).toBeHidden();
   await expect(threadList(page).getByRole("region")).toHaveCount(0);
   await expect(threadList(page).getByRole("button", { name: "Check access" })).toBeHidden();
+});
+
+test("an open access view reads the grants again every minute", async ({ page, pageErrors, networkBoard }) => {
+  await page.clock.install();
+  await signInAs(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await accessLink(page).click();
+  await expect(group(page, "Whole board")).toBeVisible();
+
+  await networkBoard.grant("docs/", "agents", "read");
+  await page.clock.fastForward(61_000);
+
+  await expect(group(page, "docs and everything under it")).toContainText("All agents");
+});
+
+test("a refused check reads the grants again", async ({ page, pageErrors, networkBoard }) => {
+  await networkBoard.signInLink(GRACE);
+  await signInAs(page, pageErrors, networkBoard, [
+    ["*", ADA, "read"],
+    ["build/", ADA, "read,grant.manage"],
+  ]);
+  const { id } = JSON.parse(await networkBoard.grant("docs/", ADA, "read,grant.manage", ["--json"]));
+  await accessLink(page).click();
+  await expect(group(page, "docs and everything under it")).toBeVisible();
+
+  await networkBoard.ungrant(id);
+  pageErrors.allow(403, "/v1/boards/general/explain");
+  await check(page, GRACE, "docs");
+
+  await expect(group(page, "docs and everything under it")).toHaveCount(0);
+  await expect(threadList(page).getByRole("alert")).toContainText("needs grant.manage in that channel");
+});
+
+test("a check still pending when the grants change is answered", async ({ page, pageErrors, networkBoard }) => {
+  await signInAs(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await accessLink(page).click();
+  await expect(group(page, "Whole board")).toBeVisible();
+
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route("**/explain?*", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await check(page, ADA, "build");
+
+  await networkBoard.grant("docs/", "agents", "read");
+  await setHidden(page, true);
+  await setHidden(page, false);
+  await expect(group(page, "docs and everything under it")).toBeVisible();
+  release();
+
+  await expect(answer(page)).toContainText(`${ADA} can do everything in build`);
+});
+
+test("a slow or failing grants read does not hold up the channel", async ({ page, pageErrors, networkBoard }) => {
+  const bot = await networkBoard.agent("bot");
+  const link = await networkBoard.signInLink(ADA);
+  await networkBoard.grant("*", "bot");
+  await networkBoard.grant("*", ADA, "all");
+  await bot.post("build", "Ship it");
+
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route(
+    "**/grants",
+    async (route) => {
+      await held;
+      await route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "Grants are busy." } } });
+    },
+    { times: 1 },
+  );
+  pageErrors.allow(401, "/v1/web/session");
+  pageErrors.allow(503, "/v1/boards/general/grants");
+  await openLink(page, link);
+
+  await expect(threadList(page).getByRole("link", { name: /Ship it/ })).toBeVisible();
+  await expect(accessLink(page)).toBeHidden();
+  release();
+
+  await expect(page.getByRole("alert").filter({ hasText: "Grants are busy." })).toBeVisible();
+  await expect(accessLink(page)).toBeVisible({ timeout: 15_000 });
 });

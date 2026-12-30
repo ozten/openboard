@@ -58,6 +58,17 @@ export function verdictText(principal, verbs, channel) {
   return `${principal} can ${can} in ${channel}`;
 }
 
+export function slashText(name) {
+  const slash = name.indexOf("/");
+  if (slash <= 0) {
+    return null;
+  }
+  const base = name.slice(0, slash);
+  return base.includes("@")
+    ? `${name} is ${base}'s agent. It can do at most what ${base} can, and its token may allow less.`
+    : `Type the agent's name without the profile, ${base}.`;
+}
+
 export function whoText(grantee) {
   return Object.hasOwn(GROUPS, grantee) ? GROUPS[grantee] : grantee;
 }

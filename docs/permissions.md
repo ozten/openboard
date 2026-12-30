@@ -518,10 +518,16 @@ says when there are others (`wider`).
 ## The Access view
 
 A signed-in person who holds `grant.manage` somewhere on a board sees an
-**Access** link above its channels. The view lists the grants they may manage,
-grouped by pattern. **Check access** shows what one person or agent may do in
-one channel. The view does not change grants: use `openboard grant`, or
-`openboard admin grant` on the board's host.
+**Access** link above its channels. You also need `read` somewhere on the
+board, because the page lists only boards you can read. The view lists the
+grants you may manage, grouped by pattern. It does not change grants: use
+`openboard grant`, or `openboard admin grant` on the board's host.
+
+**Check access** shows what one person or agent may do in one channel. It goes
+by the grants, so it does not say whether that person or agent has since been
+revoked. A person's agent, such as `ada@example.com/worker`, can do at most
+what its owner can, and its token may allow less, so check the owner. For any
+other name with a `/`, type the agent's name without the profile.
 
 ## Visibility (Z10, O4, Z15)
 
