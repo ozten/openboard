@@ -983,6 +983,47 @@ fn a_token_in_the_environment_works_without_a_login_file() {
 }
 
 #[test]
+fn a_refused_token_that_names_another_address_says_which() {
+    let board = NetBoard::start();
+    let other = NetBoard::start();
+    let token = board.enrol("agent-a").tokens().remove(0);
+    let hint = |url: &str, fingerprint: &str| {
+        let mut outputs = Vec::new();
+        for json in [&["--json"][..], &[]] {
+            outputs.push(run(openboard()
+                .env("BOARD_TOKEN", &token)
+                .env("BOARD_URL", url)
+                .env("BOARD_FINGERPRINT", fingerprint)
+                .args(json)
+                .arg("whoami")));
+        }
+        for out in &outputs {
+            assert!(!out.stdout.contains(&token) && !out.stderr.contains(&token));
+        }
+        outputs[0].error(1, "unauthenticated").next.unwrap()
+    };
+
+    let next = hint(&other.url, &other.fingerprint);
+    assert!(
+        next.contains(&format!(
+            "made for the board at {}, not {}",
+            board.url, other.url
+        )),
+        "{next}"
+    );
+    assert!(next.contains("BOARD_URL (or --url)"), "{next}");
+
+    let credentials = operator::list_credentials(&board.data_dir()).unwrap();
+    operator::revoke_credential(&board.data_dir(), &credentials[0].id).unwrap();
+    let next = hint(&board.url, &board.fingerprint);
+    assert!(!next.contains("made for"), "{next}");
+    let alias = board.url.replace("127.0.0.1", "localhost");
+    let next = hint(&alias, &board.fingerprint);
+    assert!(next.contains("made for the board at"), "{next}");
+    assert!(next.contains("revoked or has expired"), "{next}");
+}
+
+#[test]
 fn an_https_url_without_a_login_is_a_usage_error() {
     let board = NetBoard::start();
     let nobody = Agent::new();
@@ -1868,8 +1909,9 @@ mod serve {
     fn serve_network_prints_its_url_and_fingerprint_and_stops_on_sigterm() {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
+        let port = common::free_port().to_string();
         let mut serve = openboard()
-            .args(["serve", "--network", "--port", "0", "--data-dir"])
+            .args(["serve", "--network", "--port", &port, "--data-dir"])
             .arg(&data_dir)
             .spawn()
             .unwrap();
@@ -1962,7 +2004,7 @@ mod serve {
         // Started again without --network, the directory is still a network
         // board with the same certificate, and says so.
         let mut again = openboard()
-            .args(["--json", "serve", "--port", "0", "--data-dir"])
+            .args(["--json", "serve", "--port", &port, "--data-dir"])
             .arg(&data_dir)
             .spawn()
             .unwrap();
@@ -1996,6 +2038,24 @@ mod serve {
             .args(["admin", "verify-log", "--data-dir"])
             .arg(&data_dir))
         .ok();
+
+        let mut serve = openboard()
+            .args(["serve", "--network", "--port", "0"])
+            .args(["--public-url", "https://board.example", "--data-dir"])
+            .arg(&data_dir)
+            .spawn()
+            .unwrap();
+        let lines = lines_of(&mut serve);
+        lines.recv_timeout(Duration::from_secs(20)).unwrap();
+        send("-TERM", &serve);
+        let (_, stderr) = exit_of(serve);
+        assert!(
+            stderr.contains(&format!(
+                "this board's URL changed from {url} to https://board.example: tokens that name \
+                 {url} are now refused. Start with `--network --public-url {url}`"
+            )),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -2745,6 +2805,8 @@ fn a_person_connects_once_then_manages_agents_from_the_cli() {
             .contains("any agent that uses it appears as ada@example.com"),
         "{joined:?}"
     );
+    let audience = openboard_api::auth::token_audience(&terminal.tokens().remove(0));
+    assert_eq!(audience.as_deref(), Some(board.url.as_str()));
     run_with_stdin(Agent::new().cli().args(["--json", "join", "-"]), setup)
         .error(1, "invite_invalid");
 
@@ -2767,6 +2829,8 @@ fn a_person_connects_once_then_manages_agents_from_the_cli() {
         .json();
     let id = listed["tokens"][0]["credential"]["id"].as_str().unwrap();
     assert_eq!(worker["credential"]["id"], id);
+    let audience = openboard_api::auth::token_audience(worker["token"].as_str().unwrap());
+    assert_eq!(audience.as_deref(), Some(board.url.as_str()));
     let mut worker_cli = terminal.cli();
     worker_cli
         .env("BOARD_TOKEN", worker["token"].as_str().unwrap())

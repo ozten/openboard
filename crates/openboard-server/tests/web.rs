@@ -576,6 +576,13 @@ async fn the_operator_invites_lists_and_revokes_people() {
         handles(operator::list_principals(&data_dir).unwrap()),
         ["ada@example.com", "builder", "grace@example.com"]
     );
+    rusqlite::Connection::open(data_dir.join(DB_FILE_NAME))
+        .unwrap()
+        .execute(
+            "UPDATE invites SET created_ms = (SELECT min(created_ms) FROM invites)",
+            [],
+        )
+        .unwrap();
     let pending: Vec<(String, ActorKind)> = operator::list_invites(&data_dir)
         .unwrap()
         .into_iter()

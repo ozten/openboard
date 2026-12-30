@@ -32,10 +32,12 @@
 //!
 //! # Tokens
 //!
-//! A token is [`TOKEN_PREFIX`] followed by at least 32 random bytes in
-//! lowercase hex. It is sent as `Authorization: Bearer <token>`. The board
-//! stores only a SHA-256 hash of it. A missing, malformed, unknown, expired
-//! or revoked token gets the same `401` with
+//! A token is `obt_<hex>_<url>`: [`TOKEN_PREFIX`], 32 random bytes in
+//! lowercase hex, and the origin of the board's public URL in unpadded
+//! URL-safe base64. Older tokens have no `_<url>` and name no board. It is
+//! sent as `Authorization: Bearer <token>`. The board stores only a SHA-256
+//! hash of it. A missing, malformed, unknown, expired or revoked token, and
+//! one that names another board, get the same `401` with
 //! [`crate::codes::UNAUTHENTICATED`], so a caller cannot tell which.
 //!
 //! # Enrolment
@@ -69,6 +71,8 @@ pub const INVITE_PREFIX: &str = "obi1_";
 /// Prefix of a certificate fingerprint.
 pub const FINGERPRINT_PREFIX: &str = "sha256:";
 
+const MAX_AUDIENCE_LEN: usize = 512;
+
 /// Default lifetime of an unused invite, in seconds.
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 60 * 60;
 /// Default lifetime of a token, in seconds (90 days).
@@ -98,6 +102,22 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+pub fn bind_token(secret_hex: &str, url: &str) -> String {
+    format!("{TOKEN_PREFIX}{secret_hex}_{}", URL_SAFE_NO_PAD.encode(url))
+}
+
+pub fn token_audience(token: &str) -> Option<String> {
+    let (_, encoded) = token.strip_prefix(TOKEN_PREFIX)?.split_once('_')?;
+    if encoded.len() > MAX_AUDIENCE_LEN.div_ceil(3) * 4 {
+        return None;
+    }
+    let url = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+    let usable = url.len() <= MAX_AUDIENCE_LEN
+        && url.starts_with("https://")
+        && url.bytes().all(|b| b.is_ascii_graphic());
+    usable.then_some(url)
 }
 
 /// Everything a new agent needs to enrol, carried in one string.
@@ -249,6 +269,46 @@ mod tests {
         );
         assert_eq!(parse_fingerprint("sha256:abc"), None);
         assert_eq!(parse_fingerprint("md5:abab"), None);
+    }
+
+    #[test]
+    fn a_token_names_its_board() {
+        let secret = "0a".repeat(32);
+        for url in [
+            "https://board.example",
+            "https://[2001:db8::1]:7878",
+            "https://?",
+        ] {
+            let token = bind_token(&secret, url);
+            assert!(token.starts_with(&format!("obt_{secret}_")), "{token}");
+            assert_eq!(token_audience(&token).as_deref(), Some(url));
+        }
+        assert!(bind_token(&secret, "https://?").ends_with('_'));
+    }
+
+    #[test]
+    fn only_a_usable_url_is_a_token_audience() {
+        let secret = "0a".repeat(32);
+        assert_eq!(token_audience(&format!("obt_{secret}")), None);
+        let session = bind_token(&secret, "https://a").replace("obt_", "obs_");
+        assert_eq!(token_audience(&session), None);
+        for encoded in ["", "!!!", "aHR0cHM6Ly9h=", "_w"] {
+            let token = format!("obt_{secret}_{encoded}");
+            assert_eq!(token_audience(&token), None, "{token}");
+        }
+        let long = format!("https://{}", "a".repeat(MAX_AUDIENCE_LEN));
+        for url in [
+            "",
+            "board.example",
+            "http://board.example",
+            "https://a b",
+            "https://a\n",
+            "https://a\u{1b}[2J",
+            "https://bücher.example",
+            &long,
+        ] {
+            assert_eq!(token_audience(&bind_token(&secret, url)), None, "{url:?}");
+        }
     }
 
     #[test]

@@ -809,6 +809,10 @@ impl Store {
         })
     }
 
+    pub(crate) fn recorded_url(&self) -> Result<Option<String>> {
+        Ok(identity::meta_get(&self.conn(), identity::META_URL)?)
+    }
+
     /// Commits what [`Store::plan_mode`] settled and records that a server
     /// started, and where a network board can be reached, so the operator
     /// functions can build invites. This is the one place a directory's mode
@@ -908,16 +912,16 @@ impl Store {
         Ok(removed)
     }
 
-    /// Resolves a token digest; see [`identity::authenticate`].
+    /// Resolves a token or session; see [`identity::authenticate`].
     pub(crate) fn authenticate(
         &self,
-        token_hash: &str,
+        lookup: &identity::Lookup,
         last_used_interval: Duration,
     ) -> Result<AuthOutcome> {
         let interval_ms = i64::try_from(last_used_interval.as_millis()).unwrap_or(i64::MAX);
         Ok(identity::authenticate(
             &self.conn(),
-            token_hash,
+            lookup,
             now_ms(),
             interval_ms,
         )?)
@@ -3088,6 +3092,7 @@ mod tests {
         const TTL_MS: i64 = 60_000;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
+        identity::meta_set(&store.conn(), identity::META_URL, "https://board.example").unwrap();
         let sign_in = || {
             let kind = InviteKind::Person;
             let invite = identity::create_invite(

@@ -680,6 +680,19 @@ async fn bind_inner(
                  invite"
             );
         }
+        if let Some(endpoint) = &endpoint {
+            if let Some(earlier) = store.recorded_url().map_err(storage)? {
+                if identity::canonical_url(&earlier) != identity::canonical_url(endpoint.url) {
+                    eprintln!(
+                        "openboard-server: this board's URL changed from {earlier} to {}: tokens \
+                         that name {earlier} are now refused. Start with `--network --public-url \
+                         {earlier}` to accept them again; otherwise those agents need a new invite \
+                         or token",
+                        endpoint.url
+                    );
+                }
+            }
+        }
         store.record_start(&plan, endpoint).map_err(storage)?;
         store.prune_log(&retention).map_err(storage)?;
         Ok((store, identity, url))

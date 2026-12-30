@@ -57,6 +57,7 @@ impl Server {
         config.port = 0;
         config.network = network;
         config.open = open;
+        config.public_url = Some("https://board.example".to_owned());
         config.limits = Limits {
             requests_per_minute: 100_000,
             joins_per_minute: 100_000,
