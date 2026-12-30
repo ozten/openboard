@@ -95,6 +95,26 @@ function directRequest(url, init, { pin, ca }) {
       reject(signal.reason ?? new DOMException("aborted", "AbortError"));
       return;
     }
+    let socket;
+    let answered = false;
+    let done = false;
+    const settle = (act, value) => {
+      if (!done) {
+        done = true;
+        signal?.removeEventListener("abort", onAbort);
+        act(value);
+      }
+    };
+    const fail = (error) => settle(reject, error);
+    const onAbort = () => {
+      const reason = signal.reason ?? new DOMException("aborted", "AbortError");
+      // Rejected here: before the connection is up, or while the body is
+      // arriving, the request reports something else or nothing yet.
+      fail(reason);
+      // The request has no socket to close until the connection is ready.
+      socket?.destroy();
+      request.destroy(reason);
+    };
     const createConnection = (_options, done) => {
       let settled = false;
       const finish = (error, socket) => {
@@ -105,13 +125,13 @@ function directRequest(url, init, { pin, ca }) {
       };
       if (!secure) {
         // Tries every address of `localhost`, ::1 and 127.0.0.1 alike.
-        const socket = net.connect({ host, port, autoSelectFamily: true });
+        socket = net.connect({ host, port, autoSelectFamily: true });
         socket.once("connect", () => finish(null, socket));
         // With several addresses the error is an AggregateError without a message.
         socket.once("error", (error) => finish(error.errors?.[0] ?? error));
         return;
       }
-      const socket = tls.connect({
+      socket = tls.connect({
         host,
         port,
         servername: net.isIP(host) ? undefined : host,
@@ -152,6 +172,7 @@ function directRequest(url, init, { pin, ca }) {
         createConnection,
       },
       (response) => {
+        answered = true;
         const chunks = [];
         response.on("data", (chunk) => chunks.push(chunk));
         response.on("end", () => {
@@ -161,28 +182,25 @@ function directRequest(url, init, { pin, ca }) {
             flat[name] = Array.isArray(value) ? value.join(", ") : value;
           }
           try {
-            resolve(new Response(body.length ? body : null, { status: response.statusCode, headers: flat }));
+            settle(resolve, new Response(body.length ? body : null, { status: response.statusCode, headers: flat }));
           } catch (error) {
-            reject(error);
+            fail(error);
           }
         });
-        response.on("error", reject);
+        response.on("error", fail);
       },
     );
-    const onAbort = () => {
-      const reason = signal.reason ?? new DOMException("aborted", "AbortError");
-      // Rejected here: before the connection is up, or while the body is
-      // arriving, the request reports something else or nothing yet.
-      reject(reason);
-      request.destroy(reason);
-    };
     signal?.addEventListener("abort", onAbort, { once: true });
-    request.on("close", () => signal?.removeEventListener("abort", onAbort));
-    request.on("error", reject);
+    request.on("error", fail);
+    // An upgrade (101) closes the request with no response and no error.
+    request.on("close", () => {
+      if (!answered) {
+        fail(new Error("the connection closed without an answer"));
+      }
+    });
     if (!secure) {
       request.setTimeout(IDLE_TIMEOUT_MS, () => request.destroy(new Error("the board did not answer in time")));
     }
-    // Given to `end`, the body is sent with its length, not chunked.
     request.end(init.body ?? undefined);
   });
 }

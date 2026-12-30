@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
@@ -14,7 +15,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { BoardError, Tasks, board, createTasksInChunks, seconds } from "../src/index.js";
-import { parseFingerprint } from "../src/transport.js";
+import { boardFetch, parseFingerprint } from "../src/transport.js";
 
 const BIN =
   process.env.OPENBOARD_BIN ?? fileURLToPath(new URL("../../../target/debug/openboard", import.meta.url));
@@ -146,6 +147,58 @@ test("a local board is reached directly, whatever proxy the environment names", 
     assert.equal(code, 0);
   } finally {
     proxy.close();
+  }
+});
+
+async function listening(server) {
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return server.address().port;
+}
+
+test("an upgrade answer rejects", { timeout: 5000 }, async () => {
+  const server = createTcpServer((socket) => {
+    socket.once("data", () => socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n"));
+  });
+  try {
+    const port = await listening(server);
+    await assert.rejects(boardFetch()(`http://127.0.0.1:${port}/`), /closed without an answer/);
+  } finally {
+    server.close();
+  }
+});
+
+test("a failed request leaves no listener on the signal", async () => {
+  const server = createTcpServer();
+  const port = await listening(server);
+  await new Promise((resolve) => server.close(resolve));
+  const { signal } = new AbortController();
+  for (let i = 0; i < 12; i += 1) {
+    await assert.rejects(boardFetch()(`http://127.0.0.1:${port}/`, { signal }), { code: "ECONNREFUSED" });
+  }
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
+test("an abort during the TLS handshake closes the connection", async () => {
+  const abort = new AbortController();
+  let accepted;
+  let ended;
+  const closed = new Promise((resolve) => (ended = resolve));
+  const server = createTcpServer((socket) => {
+    accepted = socket;
+    socket.once("data", () => abort.abort());
+    socket.on("error", () => {});
+    socket.on("close", () => ended("closed"));
+  });
+  let timer;
+  try {
+    const port = await listening(server);
+    await assert.rejects(boardFetch()(`https://127.0.0.1:${port}/`, { signal: abort.signal }), { name: "AbortError" });
+    const late = new Promise((resolve) => (timer = setTimeout(resolve, 2000, "open")));
+    assert.equal(await Promise.race([closed, late]), "closed");
+  } finally {
+    clearTimeout(timer);
+    accepted?.destroy();
+    server.close();
   }
 });
 
