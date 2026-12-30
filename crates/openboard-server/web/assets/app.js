@@ -1,6 +1,7 @@
 // The Openboard web UI: sign-in, the board, channel and thread lists, the
 // address bar, and the one live event stream. The thread pane is thread.js.
 
+import { createAgentsView } from "./agents.js";
 import * as api from "./api.js";
 import { TASK_LABEL, h, keepFocus, kindBadge, refreshTimes, taskBadge, timeElement } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
@@ -46,6 +47,7 @@ const el = {
   meKind: byId("me-kind"),
   meHandle: byId("me-handle"),
   signOut: byId("sign-out"),
+  openAgents: byId("open-agents"),
   connectCli: byId("connect-cli"),
   cliSetup: byId("cli-setup"),
   cliCode: byId("cli-code"),
@@ -93,6 +95,12 @@ const state = {
 const presence = createPresenceView({
   getBoard: () => state.board,
   channelUrl: (channel) => routeUrl({ board: state.board, channel }),
+});
+
+const agentsView = createAgentsView({
+  getSession: () => state.session,
+  getBoard: () => state.board,
+  getChannels: () => state.channels,
 });
 
 const threadView = createThreadView({
@@ -238,6 +246,7 @@ async function signIn() {
 function endSession(lead) {
   state.session = null;
   closeCliSetup();
+  agentsView.close();
   api.forgetSession();
   clearTimeout(hiddenTimer);
   clearTimeout(refreshTimer);
@@ -351,13 +360,16 @@ async function connectCli() {
 /** Shows the board as the session's principal, under `notice` if there is one. */
 async function enterApp(session, notice = null) {
   closeCliSetup();
+  agentsView.close();
   state.session = session;
   state.me = session.actor;
   el.meKind.replaceChildren(kindBadge(session.actor.kind));
   el.meHandle.textContent = session.actor.handle;
   el.meHandle.title = session.actor.handle;
   el.signOut.hidden = session.mode !== "network";
-  el.connectCli.hidden = session.mode !== "network" || session.actor.kind !== "person";
+  const personOnNetwork = session.mode === "network" && session.actor.kind === "person";
+  el.openAgents.hidden = !personOnNetwork;
+  el.connectCli.hidden = !personOnNetwork;
   if (location.pathname !== "/") {
     history.replaceState(null, "", `/${location.search}`);
   }
@@ -1083,6 +1095,7 @@ el.gateContinue.addEventListener("click", () => {
 });
 el.gateRetry.addEventListener("click", boot);
 el.signOut.addEventListener("click", signOut);
+el.openAgents.addEventListener("click", agentsView.open);
 el.connectCli.addEventListener("click", connectCli);
 byId("cli-copy").addEventListener("click", copyCliCode);
 byId("cli-done").addEventListener("click", closeCliSetup);

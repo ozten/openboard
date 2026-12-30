@@ -280,6 +280,11 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
             get(tokens_routes::list).post(tokens_routes::mint),
         )
         .route("/v1/tokens/{token_id}", delete(tokens_routes::revoke))
+        .route(
+            openboard_api::tokens::AGENTS_PATH,
+            get(tokens_routes::list_agents),
+        )
+        .route("/v1/agents/{agent_id}", delete(tokens_routes::revoke_agent))
         .route(pages::INDEX_PATH, get(page))
         .route(pages::JOIN_PATH, get(page))
         .route("/assets/{file}", get(asset))

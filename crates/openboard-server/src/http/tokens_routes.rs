@@ -9,8 +9,8 @@ use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use openboard_api::tokens::{
-    NewToken, TokenInfo, TokenList, TokenMinted, DEFAULT_TOKEN_TTL_SECS, MAX_SCOPE_ENTRIES,
-    MAX_TOKEN_TTL_SECS,
+    Agent, AgentList, NewToken, TokenInfo, TokenList, TokenMinted, DEFAULT_TOKEN_TTL_SECS,
+    MAX_SCOPE_ENTRIES, MAX_TOKEN_TTL_SECS,
 };
 use openboard_api::{codes, ActorKind};
 
@@ -92,6 +92,9 @@ pub(super) async fn mint(
             ));
         }
     }
+    if let Some(machine) = &request.machine {
+        names::validate_machine(machine).map_err(invalid)?;
+    }
     // A person's token is for an agent, and an agent has a name: the
     // profile. A token derived from it keeps that name.
     if parent.kind == ActorKind::Person && parent.profile.is_none() {
@@ -131,6 +134,7 @@ pub(super) async fn mint(
     let client = identity.client;
     let board = request.board.clone();
     let profile = request.profile.clone();
+    let machine = request.machine.clone();
     let stored_scope = scope.clone();
     let minted = state
         .db(move |state| {
@@ -141,6 +145,7 @@ pub(super) async fn mint(
                     scope: &stored_scope,
                     ttl_ms: i64::try_from(ttl_secs * 1000).unwrap_or(i64::MAX),
                     profile: profile.as_deref(),
+                    machine: machine.as_deref(),
                 },
                 client,
             )
@@ -201,6 +206,83 @@ pub(super) async fn revoke(
     let mut credential = credential;
     credential.revoked_ms = Some(crate::time::now_ms());
     Ok(Json(info(&credential, board, &scope)))
+}
+
+// ---------------------------------------------------------------------------
+// A person's agents
+// ---------------------------------------------------------------------------
+
+/// The person's own login behind the request. Agents belong to a person, and
+/// a token derived from the person's login does not manage them.
+fn person_login(identity: &Identity) -> ApiResult<Credential> {
+    let caller = credential_of(identity)?;
+    if caller.kind != ActorKind::Person {
+        return Err(
+            AppError::invalid("only a person has agents that belong to them")
+                .next("list the tokens you derived with `openboard agent tokens`"),
+        );
+    }
+    if caller.derived() {
+        return Err(AppError::new(
+            codes::DERIVED_TOKEN,
+            "an agent cannot list or revoke the agents of the person it belongs to",
+        )
+        .next("use the person's own login"));
+    }
+    Ok(caller)
+}
+
+/// `GET /v1/agents`: the caller's agents, each with its live tokens.
+pub(super) async fn list_agents(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+) -> ApiResult<Json<AgentList>> {
+    state.require_global(&identity.principal, Action::Session)?;
+    let caller = person_login(&identity)?;
+    let found = state.db(move |state| state.store.agents(&caller)).await?;
+    let agents = found
+        .agents
+        .into_iter()
+        .map(|agent| Agent {
+            tokens: found
+                .tokens
+                .iter()
+                .filter(|(token, _, _)| token.agent_id.as_ref() == Some(&agent.id))
+                .map(|(token, board, scope)| info(token, board.clone(), scope))
+                .collect(),
+            handle: identity.principal.agent(&agent.name).handle,
+            created_at: crate::time::rfc3339_from_ms(agent.created_ms),
+            id: agent.id,
+            name: agent.name,
+        })
+        .collect();
+    Ok(Json(AgentList {
+        agents,
+        max_ttl_secs: found.max_ttl_secs,
+        url: found.url,
+        fingerprint: found.fingerprint,
+    }))
+}
+
+/// `DELETE /v1/agents/{id}`: revokes one of the caller's agents and every
+/// token it has. The name can be used again, for a new agent.
+pub(super) async fn revoke_agent(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    id: Result<Path<String>, PathRejection>,
+) -> ApiResult<StatusCode> {
+    state.require_global(&identity.principal, Action::Session)?;
+    let caller = person_login(&identity)?;
+    let Path(id) = id.map_err(|_| bad_path())?;
+    let client = identity.client;
+    let revoked = state
+        .db(move |state| state.store.revoke_agent(&caller, &id, client))
+        .await?;
+    if revoked {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::new(codes::NOT_FOUND, "no such agent of yours"))
+    }
 }
 
 // ---------------------------------------------------------------------------
