@@ -132,12 +132,17 @@ pub async fn explain(ctx: &Ctx<'_>, args: &ExplainArgs) -> Result<(), Failure> {
             human.push_str(
                 "\na local board has no access control: everyone on it can do everything",
             );
-        } else if explained.deciding.is_empty() {
+        } else if explained.deciding.is_empty() && !explained.wider {
             human.push_str("\nno grant applies, so no access");
+        } else if explained.deciding.is_empty() {
+            human.push_str("\ndecided by grants you do not manage");
         } else {
             human.push_str("\ndecided by:");
             for grant in &explained.deciding {
                 human.push_str(&format!("\n  {}", line(grant)));
+            }
+            if explained.wider {
+                human.push_str("\ngrants you do not manage also decide this");
             }
         }
         human

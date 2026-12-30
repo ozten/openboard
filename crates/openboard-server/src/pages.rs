@@ -73,6 +73,16 @@ pub(crate) const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../web/assets/task-groups.js"),
     },
     Asset {
+        name: "access.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../web/assets/access.js"),
+    },
+    Asset {
+        name: "access-groups.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../web/assets/access-groups.js"),
+    },
+    Asset {
         name: "app.css",
         content_type: "text/css; charset=utf-8",
         bytes: include_bytes!("../web/assets/app.css"),

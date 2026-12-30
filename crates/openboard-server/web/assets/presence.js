@@ -282,5 +282,7 @@ export function createPresenceView({ getBoard, channelUrl }) {
     return presenceDot(seatStates.get(actorId), actorId);
   }
 
-  return { start, stop, reset, refresh, dotFor };
+  const principals = () => (roster ? roster.principals : []);
+
+  return { start, stop, reset, refresh, dotFor, principals };
 }

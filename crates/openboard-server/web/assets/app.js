@@ -1,6 +1,7 @@
 // The Openboard web UI: sign-in, the board, channel and thread lists, the
 // address bar, and the one live event stream. The thread pane is thread.js.
 
+import { createAccessView } from "./access.js";
 import { createAgentsView } from "./agents.js";
 import * as api from "./api.js";
 import { TASK_LABEL, h, keepFocus, kindBadge, refreshTimes, snippet, taskBadge, timeElement } from "./dom.js";
@@ -22,15 +23,15 @@ const MAX_RETRY_DELAY_MS = 60000;
 const SESSION_CHECK_INTERVAL_MS = 10000;
 const MAX_REOPEN_DELAY_MS = 30000;
 /**
- * Renewing a lease appends no event, so while the tasks view is open it is
- * read this often to keep the leases of busy workers right.
+ * Renewing a lease and changing a grant append no event, so an open tasks or
+ * access view is read this often.
  */
-const TASKS_REFRESH_MS = 60000;
+const VIEW_REFRESH_MS = 60000;
 /** A tab hidden for longer than this gives up its event stream. */
 const HIDDEN_GRACE_MS = 3000;
 /** At this width all three panes show at once; below it, one at a time. */
 const wideLayout = window.matchMedia("(min-width: 900px)");
-const EVERYTHING = { channels: true, threads: true, thread: true, tasks: true };
+const EVERYTHING = { channels: true, threads: true, thread: true, tasks: true, access: true };
 
 const byId = (id) => document.getElementById(id);
 const el = {
@@ -73,6 +74,8 @@ const el = {
   newThreadCancel: byId("new-thread-cancel"),
   tasksLink: byId("tasks-link"),
   tasksBody: byId("tasks-body"),
+  accessLink: byId("access-link"),
+  accessBody: byId("access-body"),
   threadList: byId("thread-list"),
   threadsEmpty: byId("threads-empty"),
   moreThreads: byId("more-threads"),
@@ -87,7 +90,7 @@ const state = {
   me: null,
   boards: [],
   board: null,
-  /** "tasks" while the middle pane lists the board's tasks, else null. */
+  /** "tasks" or "access" while the middle pane shows that view, else null. */
   view: null,
   channels: [],
   channelsLoaded: false,
@@ -122,6 +125,14 @@ const tasksView = createTasksView({
   getBoard: () => state.board,
   taskUrl: (id) => routeUrl({ board: state.board, view: "tasks", thread: id }),
   isShown: threadView.showing,
+});
+
+const accessView = createAccessView({
+  getBoard: () => state.board,
+  getSession: () => state.session,
+  getChannels: () => state.channels,
+  getRoster: presence.principals,
+  onStale: () => scheduleRefresh({ access: true }, 0),
 });
 
 // ----- Sign-in -----------------------------------------------------------
@@ -282,6 +293,7 @@ function endSession(lead) {
   stale = {};
   threadView.reset();
   tasksView.reset();
+  accessView.reset();
   state.boards = [];
   state.board = null;
   state.view = null;
@@ -486,13 +498,13 @@ async function boot() {
 
 function readRoute() {
   const query = new URLSearchParams(location.search);
-  const view = query.get("view") === "tasks" ? "tasks" : null;
+  const view = ["tasks", "access"].includes(query.get("view")) ? query.get("view") : null;
   return {
     board: query.get("board") || DEFAULT_BOARD,
     view,
-    // The tasks view covers every channel.
+    // The tasks and access views cover every channel, and access has no threads.
     channel: view ? null : query.get("channel") || null,
-    thread: query.get("thread") || null,
+    thread: view === "access" ? null : query.get("thread") || null,
   };
 }
 
@@ -557,6 +569,7 @@ async function applyRoute({ initial = false } = {}) {
     presence.reset();
     agentsView.boardChanged();
     tasksView.reset();
+    accessView.reset();
     el.boardSelect.value = route.board;
     openStream();
   }
@@ -590,8 +603,18 @@ async function applyRoute({ initial = false } = {}) {
   if (boardChanged) {
     loads.push(["channels", refreshChannels()]);
   }
-  if (boardChanged || (viewChanged && route.view)) {
+  if (boardChanged || (viewChanged && route.view === "tasks")) {
     loads.push(["tasks", tasksView.refresh()]);
+  }
+  if (route.view === "access" && (boardChanged || viewChanged)) {
+    loads.push(["access", accessView.refresh()]);
+  } else if (boardChanged) {
+    // Not one of `loads`: the rest of the page must not wait for the grants.
+    accessView.refresh().catch((error) => {
+      if (route.board === state.board) {
+        readFailed(error, { access: true });
+      }
+    });
   }
   if (channelChanged && route.channel) {
     loads.push(["threads", refreshThreads()]);
@@ -685,15 +708,22 @@ function threadLoaded(thread) {
 function updateView() {
   const composing = !el.newThreadForm.hidden;
   el.panes.dataset.view = state.threadId ? "thread" : state.view || state.channel || composing ? "threads" : "channels";
-  document.title = [state.view ? "Tasks" : state.channel, state.board, "Openboard"].filter(Boolean).join(" · ");
+  el.panes.dataset.layout = state.view === "access" ? "wide" : "";
+  const viewTitle = { tasks: "Tasks", access: "Access" }[state.view];
+  document.title = [viewTitle || state.channel, state.board, "Openboard"].filter(Boolean).join(" · ");
   el.backToChannels.href = routeUrl({ board: state.board });
   el.backToThreads.href = routeUrl({ board: state.board, view: state.view, channel: state.channel });
-  el.backToThreads.textContent = state.view ? "Tasks" : "Threads";
-  el.tasksLink.href = routeUrl({ board: state.board, view: "tasks" });
-  if (state.view) {
-    el.tasksLink.setAttribute("aria-current", "true");
-  } else {
-    el.tasksLink.removeAttribute("aria-current");
+  el.backToThreads.textContent = viewTitle || "Threads";
+  for (const [view, link] of [
+    ["tasks", el.tasksLink],
+    ["access", el.accessLink],
+  ]) {
+    link.href = routeUrl({ board: state.board, view });
+    if (state.view === view) {
+      link.setAttribute("aria-current", "true");
+    } else {
+      link.removeAttribute("aria-current");
+    }
   }
 }
 
@@ -801,18 +831,22 @@ async function showOlderThreads() {
   }
 }
 
-/** Fills the middle pane: the channel's threads, or the board's tasks. */
+/** Fills the middle pane: the channel's threads, the board's tasks or its grants. */
 function renderThreads() {
-  const tasks = Boolean(state.view);
+  const tasks = state.view === "tasks";
+  const access = state.view === "access";
   el.tasksBody.hidden = !tasks;
-  el.threadList.hidden = tasks;
-  el.newThread.hidden = tasks;
-  if (tasks) {
-    el.threadsTitle.textContent = "Tasks";
+  el.accessBody.hidden = !access;
+  el.threadList.hidden = tasks || access;
+  el.newThread.hidden = tasks || access;
+  if (tasks || access) {
+    el.threadsTitle.textContent = tasks ? "Tasks" : "Access";
     el.threadList.replaceChildren();
     el.threadsEmpty.hidden = true;
     el.moreThreads.hidden = true;
-    tasksView.render();
+    if (tasks) {
+      tasksView.render();
+    }
     return;
   }
   el.threadsTitle.textContent = state.channel || (el.newThreadForm.hidden ? "Threads" : "New thread");
@@ -982,7 +1016,11 @@ async function tabShown() {
   } catch {
     // The board did not answer. The reads below report that.
   }
-  if (!state.session || document.hidden || !streamPaused) {
+  if (!state.session || document.hidden) {
+    return;
+  }
+  scheduleRefresh({ access: true }, 0);
+  if (!streamPaused) {
     return;
   }
   scheduleRefresh(EVERYTHING, 0);
@@ -1072,7 +1110,7 @@ function boardEvent(data) {
   }
   // Changing a listed brief changes its line in the tasks view.
   const briefChanged =
-    Boolean(state.view) &&
+    state.view === "tasks" &&
     (event.type === "message.edited" || event.type === "message.deleted") &&
     tasksView.lists(event.message_id);
   scheduleRefresh({
@@ -1113,6 +1151,7 @@ async function refreshStale() {
     parts.threads && refreshThreads(),
     parts.thread && threadView.refresh(),
     parts.tasks && tasksView.refresh(),
+    parts.access && accessView.refresh(),
   ]);
   refreshing = false;
   const failed = results.find((result) => result.status === "rejected");
@@ -1254,8 +1293,8 @@ window.addEventListener("hashchange", () => {
 setInterval(refreshTimes, 60000);
 setInterval(() => {
   if (state.view && stream) {
-    scheduleRefresh({ tasks: true }, 0);
+    scheduleRefresh({ [state.view]: true }, 0);
   }
-}, TASKS_REFRESH_MS);
+}, VIEW_REFRESH_MS);
 
 boot();

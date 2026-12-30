@@ -364,9 +364,13 @@ impl Scenario {
             .collect()
     }
 
-    /// Explaining someone else's access takes `grant.manage` at `*`.
-    fn may_explain_others(&self) -> bool {
-        self.scope.is_none() && self.authority().contains(&"*")
+    /// Explaining someone else's access takes `grant.manage` in the channel.
+    fn may_explain_others(&self, channel: &str) -> bool {
+        self.scope.is_none()
+            && self
+                .authority()
+                .iter()
+                .any(|pattern| matches(pattern, channel))
     }
 
     /// The grants the subject's grant listing shows: every grant on the
@@ -1407,7 +1411,7 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
     }
 
     // `explain` agrees with the model wherever it is asked, for oneself and,
-    // with grant.manage at `*`, for someone else.
+    // with grant.manage there, for someone else.
     for channel in CHANNELS {
         let label = format!("explain in {channel}");
         let explained = run
@@ -1430,7 +1434,7 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
                 &format!("/v1/boards/general/explain?channel={channel}&for=bystander"),
             )
             .await;
-        if scenario.may_explain_others() {
+        if scenario.may_explain_others(channel) {
             if run.want(&label, &explained, Expect::Ok) {
                 let got = verbs(explained.value["verbs"].as_str().unwrap());
                 let want = scenario.bystander_access(channel);

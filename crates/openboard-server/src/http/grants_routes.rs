@@ -269,7 +269,7 @@ pub(super) struct ExplainQuery {
 
 /// `GET /v1/boards/{board}/explain?channel=<path>[&for=<handle>]`. Anyone may
 /// explain their own access. Explaining someone else's needs `grant.manage`
-/// at `*` (Z4, Z12).
+/// in the channel, and names only the deciding grants the caller may manage.
 pub(super) async fn explain(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
@@ -289,6 +289,7 @@ pub(super) async fn explain(
             verbs: Verbs::all().to_string(),
             deciding: Vec::new(),
             narrowed: false,
+            wider: false,
         }));
     };
     // A board that does not exist and that the caller could not read has no
@@ -319,29 +320,24 @@ pub(super) async fn explain(
                 principal: caller.actor().handle,
                 verbs: access.verbs.to_string(),
                 narrowed: access.narrowed,
+                wider: false,
             }))
         }
         Some(handle) => {
             let issuer = issuer(&caller, &board_name)?;
-            let allowed = {
-                let ceilings: Vec<&grants::Ceiling> = issuer.ceilings.iter().collect();
-                grants::authority(
-                    &held,
-                    &grants::Issuer {
-                        subject: &issuer.subject,
-                        ceilings: &ceilings,
-                        derived: issuer.derived,
-                    },
-                    &Pattern::Board,
-                    Verbs::NONE,
-                    now,
-                )
-                .is_ok()
+            let ceilings: Vec<&grants::Ceiling> = issuer.ceilings.iter().collect();
+            let asking = grants::Issuer {
+                subject: &issuer.subject,
+                ceilings: &ceilings,
+                derived: issuer.derived,
             };
-            if !allowed {
+            let manages = |pattern: &Pattern| {
+                grants::authority(&held, &asking, pattern, Verbs::NONE, now).is_ok()
+            };
+            if !manages(&Pattern::Channel(query.channel.clone())) {
                 return Err(AppError::new(
                     codes::NO_AUTHORITY,
-                    "explaining someone else's access needs grant.manage at *",
+                    "explaining someone else's access needs grant.manage in that channel",
                 )
                 .next("explain your own access by leaving out `for`"));
             }
@@ -351,8 +347,14 @@ pub(super) async fn explain(
                 .await?
                 .ok_or_else(|| grant_error(GrantFailure::NoSuchPrincipal(handle.clone())))?;
             let access = grants::evaluate(&held, &found.0, &query.channel, now);
+            let mut deciding = decided(&access);
+            let all = deciding.len();
+            deciding.retain(|grant| {
+                parse_pattern(&grant.pattern).is_ok_and(|pattern| manages(&pattern))
+            });
             Ok(Json(Explained {
-                deciding: decided(&access),
+                wider: deciding.len() < all,
+                deciding,
                 channel: query.channel,
                 principal: found.1,
                 verbs: access.verbs.to_string(),

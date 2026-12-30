@@ -287,6 +287,16 @@ export function getPresence(board) {
   return request("GET", boardPath(board, "/presence"));
 }
 
+/** The grants the person may manage: `GrantList`. */
+export function listGrants(board) {
+  return request("GET", boardPath(board, "/grants"));
+}
+
+/** What `name` may do in `channel`, and why: `Explained`. */
+export function explain(board, channel, name) {
+  return request("GET", boardPath(board, "/explain"), { query: { channel, for: name } });
+}
+
 /** Address of the board-wide event stream, starting from now. */
 export function streamUrl(board) {
   return boardPath(board, "/events/stream");

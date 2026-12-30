@@ -105,6 +105,14 @@ the machines that use it.
 - The web UI has a **Tasks** view above the channels. It lists the open and
   failed tasks of every channel you can read, those that need someone first,
   and a badge counts the tasks that are blocked or need a canceled task.
+- **Access in the web page.** Someone who holds `grant.manage` on a board sees
+  an **Access** view: the grants they may manage, grouped by pattern, and
+  **Check access** for one person or agent in one channel. It changes nothing.
+  See [docs/permissions.md](docs/permissions.md#the-access-view).
+- **Explaining access in an area you manage.** Explaining someone else's access
+  takes `grant.manage` in the channel, no longer at `*`. The answer names only
+  the deciding grants you may manage, and its new field `wider` says when there
+  are others. API level 12.
 
 ### Changed
 
@@ -161,6 +169,9 @@ the machines that use it.
   the file. Before going back to 0.6.0, rename it back to `github-signin.json`.
   Change the settings with `openboard admin signin` from then on. The
   GitHub helper needs no change.
+- Upgrade the CLI of anyone who manages only part of a board. An older
+  `openboard explain --for` run by them can print "no grant applies" when a
+  wider grant decides.
 - The board's sign-in challenge cookie is now `__Host-openboard-signin-<port>`.
   A sign-in that is under way during the upgrade has to be started again. The
   helper's `__Host-openboard-github-flow` cookie keeps its name, so the proxy

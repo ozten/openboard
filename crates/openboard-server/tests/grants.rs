@@ -377,6 +377,80 @@ async fn explain_names_the_deciding_grant_and_guards_others_access() {
 }
 
 #[tokio::test]
+async fn a_manager_of_an_area_explains_access_there_and_only_there() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    let lead = board.enrol("lead").await;
+    board.enrol("worker").await;
+    board.enrol("other").await;
+    board.grant("*", "admin", "all");
+    let narrow = board.grant("build/", "lead", "read,post,grant.manage");
+    let wide = board.grant("*", "worker", "read");
+    let inside = board.grant("build/api", "other", "post");
+
+    let explain = |channel: &str, who: &str| {
+        board.get(
+            &lead,
+            &format!("/v1/boards/general/explain?channel={channel}&for={who}"),
+        )
+    };
+
+    let about: Explained = explain("build/api", "worker")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(about.verbs, "read");
+    assert!(about.deciding.is_empty());
+    assert!(about.wider);
+    let about: Explained = explain("build/api", "other")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(about.deciding[0].id, inside);
+    assert!(!about.wider);
+
+    for who in ["worker", "nobody-by-this-name"] {
+        let refused = explain("docs", who).send().await.unwrap();
+        error_of(refused, StatusCode::FORBIDDEN, codes::NO_AUTHORITY).await;
+    }
+    let unknown = explain("build", "nobody-by-this-name")
+        .send()
+        .await
+        .unwrap();
+    error_of(unknown, StatusCode::NOT_FOUND, codes::NOT_FOUND).await;
+
+    let own: Explained = board
+        .get(&lead, "/v1/boards/general/explain?channel=build/api")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(own.deciding[0].id, narrow);
+    assert!(!own.wider);
+    let all: Explained = board
+        .get(
+            &admin,
+            "/v1/boards/general/explain?channel=build/api&for=worker",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all.deciding[0].id, wide);
+    assert!(!all.wider);
+}
+
+#[tokio::test]
 async fn task_manage_lets_an_admin_change_tasks_it_did_not_create() {
     let board = Board::closed().await;
     let admin = board.enrol("admin").await;

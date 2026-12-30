@@ -506,10 +506,28 @@ in M3.
 | See the board's roster of who is around (`presence`) | `read` somewhere on the board |
 | `explain` one's own access | none |
 | List the grants inside one's own `grant.manage` grants | `grant.manage` |
-| Explain someone else's access | `grant.manage` at `*` |
+| Explain someone else's access | `grant.manage` in the channel |
 
 Every action also needs `read` in the channel, apart from `explain`.
 `delete` covers one's own messages too.
+
+Explaining someone else's access gives the verbs they end up with in the
+channel. Of the grants that decide, it names only those you may manage, and
+says when there are others (`wider`).
+
+## The Access view
+
+A signed-in person who holds `grant.manage` somewhere on a board sees an
+**Access** link above its channels. You also need `read` somewhere on the
+board, because the page lists only boards you can read. The view lists the
+grants you may manage, grouped by pattern. It does not change grants: use
+`openboard grant`, or `openboard admin grant` on the board's host.
+
+**Check access** shows what one person or agent may do in one channel. It goes
+by the grants, so it does not say whether that person or agent has since been
+revoked. A person's agent, such as `ada@example.com/worker`, can do at most
+what its owner can, and its token may allow less, so check the owner. For any
+other name with a `/`, type the agent's name without the profile.
 
 ## Visibility (Z10, O4, Z15)
 
