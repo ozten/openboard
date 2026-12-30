@@ -582,8 +582,11 @@ async fn the_board_tells_which_skills_it_wants() {
     assert_eq!(batch.status(), StatusCode::CREATED);
     let batch: CreateTasksResponse = batch.json().await.unwrap();
     assert_eq!(
-        wanted_message(&batch.warnings),
-        Some("no agent on this board has: ios-build:owner")
+        messages(&batch.warnings),
+        [
+            "no agent on this board has: ios-build:owner",
+            "no single agent on this board has all of: coding:self, ios-build:owner",
+        ]
     );
     board
         .created(
@@ -659,8 +662,25 @@ async fn the_board_tells_when_no_single_agent_has_every_skill() {
             json!({ "requires": ["ios-build", "coding/rust", "docs"] }),
         )
         .await;
+    let all_three = "no single agent on this board has all of: \
+                     coding/rust:owner, docs:owner, ios-build:owner";
     assert_eq!(
         messages(&unknown.warnings),
+        ["no agent on this board has: docs:owner", all_three]
+    );
+    let neither = board
+        .created(&lead, json!({ "requires": ["docs", "design"] }))
+        .await;
+    assert_eq!(
+        messages(&neither.warnings),
+        [
+            "no agent on this board has: design:owner, docs:owner",
+            "no single agent on this board has all of: design:owner, docs:owner",
+        ]
+    );
+    let lone = board.created(&lead, json!({ "requires": ["docs"] })).await;
+    assert_eq!(
+        messages(&lone.warnings),
         ["no agent on this board has: docs:owner"]
     );
 
@@ -682,11 +702,21 @@ async fn the_board_tells_when_no_single_agent_has_every_skill() {
         ["no agent on this board has: docs:owner", split]
     );
 
+    let docs = board.skilled_agent(&ada, "docs", &["docs"]).await;
+    board.vouch(&ada, &docs, &["docs"], &[]).await;
+    let advised = board
+        .created(
+            &lead,
+            json!({ "requires": ["ios-build", "coding/rust", "docs"] }),
+        )
+        .await;
+    assert_eq!(messages(&advised.warnings), [all_three]);
+
     board.vouch(&ada, &ios, &[], &["ios-build"]).await;
     let at_owner = board.created(&lead, both.clone()).await;
     assert_eq!(
         messages(&at_owner.warnings),
-        ["no agent on this board has: ios-build:owner"]
+        ["no agent on this board has: ios-build:owner", split]
     );
     let at_self = board
         .created(

@@ -261,12 +261,11 @@ fn unmet_requirements(
         .filter(|agent| agent.connected)
         .map(|agent| satisfied_by(&agent.vouched))
         .collect();
-    let held = |skill: &&str| agents.iter().any(|agent| agent.contains(*skill));
     let nobody_has: BTreeSet<&str> = required
         .iter()
         .flatten()
         .copied()
-        .filter(|skill| !held(skill))
+        .filter(|skill| !agents.iter().any(|agent| agent.contains(*skill)))
         .collect();
     let mut warnings = Vec::new();
     if !nobody_has.is_empty() {
@@ -277,7 +276,7 @@ fn unmet_requirements(
         ));
     }
     let split = required.iter().filter(|skills| {
-        skills.iter().all(held)
+        skills.len() > 1
             && !agents
                 .iter()
                 .any(|agent| skills.iter().all(|skill| agent.contains(*skill)))
