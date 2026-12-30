@@ -121,11 +121,8 @@ pub(crate) fn validate_label_value(value: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Longest machine label, in bytes.
 const MAX_MACHINE_LEN: usize = 64;
 
-/// The label of the machine a token is for is 1 to 64 bytes with no control
-/// characters and no space at either end.
 pub(crate) fn validate_machine(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
         || name.len() > MAX_MACHINE_LEN

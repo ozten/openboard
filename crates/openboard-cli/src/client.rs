@@ -423,7 +423,6 @@ impl Client {
         })
     }
 
-    /// The board the token names and the one in use, when they differ.
     fn other_audience(&self) -> Option<(String, String)> {
         let audience = token_audience(self.token.as_ref()?.expose())?;
         let audience = Url::parse(&audience).ok()?.origin();
@@ -466,8 +465,6 @@ impl Client {
                     ""
                 };
                 match self.other_audience() {
-                    // It may still be this board under another of its addresses,
-                    // so the other reasons stay possible.
                     Some((audience, base)) => format!(
                         "this login is not accepted: its token was made for the board at \
                      {audience}, not {base}; if that is the board you meant, set BOARD_URL (or \

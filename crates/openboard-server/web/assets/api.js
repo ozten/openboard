@@ -226,14 +226,10 @@ export function forgetSession() {
   shownActorId = null;
 }
 
-// ----- The person's agents ---------------------------------------------
-
-/** The person's agents and what connecting one takes: `AgentList`. */
 export function listAgents() {
   return request("GET", "/v1/agents");
 }
 
-/** Mints a token for an agent: `NewToken` in, `TokenMinted` out. */
 export function mintToken(token) {
   return request("POST", "/v1/tokens", { body: token });
 }
@@ -242,7 +238,6 @@ export function revokeToken(id) {
   return request("DELETE", `/v1/tokens/${encodeURIComponent(id)}`);
 }
 
-/** Revokes an agent and every token it has. */
 export function revokeAgent(id) {
   return request("DELETE", `/v1/agents/${encodeURIComponent(id)}`);
 }

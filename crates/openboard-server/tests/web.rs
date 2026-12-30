@@ -164,7 +164,6 @@ impl Net {
         Self::start_on(TempDir::new().unwrap(), network, tweak).await
     }
 
-    /// A network board on a data directory that may hold one already.
     async fn start_in(dir: TempDir) -> Self {
         Self::start_on(dir, true, |config| config.open = false).await
     }
@@ -579,7 +578,6 @@ async fn the_operator_invites_lists_and_revokes_people() {
         handles(operator::list_principals(&data_dir).unwrap()),
         ["ada@example.com", "builder", "grace@example.com"]
     );
-    // In the order they were made, also when the clock did not move between.
     rusqlite::Connection::open(data_dir.join(DB_FILE_NAME))
         .unwrap()
         .execute(

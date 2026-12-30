@@ -16,10 +16,6 @@
 //! what is hashed: a token cannot be presented as a session cookie or the
 //! other way round, and neither kind of code can be spent at the other's
 //! endpoint.
-//!
-//! A bearer token also names the board that minted it (see
-//! [`openboard_api::auth`]), which [`authenticate`] holds against the URL
-//! the board is served under now.
 
 use std::net::IpAddr;
 
@@ -127,21 +123,14 @@ fn secret_lookup_hash(presented: &str, prefix: &str) -> Option<String> {
     well_formed.then(|| sha256_hex(presented))
 }
 
-/// The form two spellings of one board URL share: its origin, with the host
-/// in lowercase ASCII and without the default port. `None` for anything that
-/// is not an `https://` URL.
 pub(crate) fn canonical_url(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     (url.scheme() == "https").then(|| url.origin().ascii_serialization())
 }
 
-/// What a presented secret is looked up by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lookup {
-    /// The digest of the whole presented text.
     pub hash: String,
-    /// The board a token names, as [`canonical_url`] writes it. `None` for a
-    /// session and for a token that names no board.
     pub audience: Option<String>,
 }
 
@@ -164,8 +153,6 @@ pub(crate) fn token_lookup_hash(presented: &str) -> Option<Lookup> {
     })
 }
 
-/// A new bearer token, naming this board. There is no token without the
-/// board's URL.
 fn new_token(conn: &Connection) -> Result<String, String> {
     let recorded = meta_get(conn, META_URL)
         .map_err(|error| error.to_string())?
@@ -173,7 +160,6 @@ fn new_token(conn: &Connection) -> Result<String, String> {
     let secret = random_hex(SECRET_BYTES)?;
     canonical_url(&recorded)
         .map(|url| bind_token(&secret, &url))
-        // Never one that this board would then refuse as malformed.
         .filter(|token| token_lookup_hash(token).is_some())
         .ok_or_else(|| format!("the board's URL, {recorded}, cannot be named in a token"))
 }
@@ -432,9 +418,7 @@ pub(crate) struct Credential {
     pub parent_id: Option<String>,
     /// The profile a derived token is bound to.
     pub profile: Option<String>,
-    /// The person's agent this is a token of.
     pub agent_id: Option<String>,
-    /// The label of the machine it is for.
     pub machine: Option<String>,
     pub renewable_until_ms: Option<i64>,
     pub renew_ttl_ms: Option<i64>,
@@ -508,14 +492,12 @@ const CREDENTIAL_COLUMNS_V9: &str = "c.id, c.principal_id, p.handle, p.kind, c.c
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
                                      c.profile, c.agent_id, c.machine, NULL, NULL";
 
-/// The same columns from a database older than schema 9, which the offline
-/// operator tools read without migrating: it has no agent records.
 const CREDENTIAL_COLUMNS_V8: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, c.parent_id, \
                                      c.profile, NULL, NULL, NULL, NULL";
 
-/// The same from a database older than schema 5: no credential is derived
-/// there.
+/// The same columns from a database older than schema 5, which the offline
+/// operator tools read without migrating: no credential is derived there.
 const CREDENTIAL_COLUMNS_V4: &str = "c.id, c.principal_id, p.handle, p.kind, c.created_ms, \
                                      c.expires_ms, c.revoked_ms, c.last_used_ms, NULL, NULL, \
                                      NULL, NULL, NULL, NULL";
@@ -609,8 +591,6 @@ pub(crate) enum AuthOutcome {
     Unknown,
     Expired(Credential),
     Revoked(Credential),
-    /// The token names a board that is not this one. With its credential
-    /// when this board's database has it.
     OtherBoard(Option<Credential>),
     Replaced(Credential, i64),
     Previous(Credential, String),
@@ -634,8 +614,6 @@ pub(crate) fn authenticate(
             credential_from_row,
         )
         .optional()?;
-    // Before anything else about the credential. A board with no recorded
-    // URL is not the one any token names.
     if let Some(audience) = &lookup.audience {
         let own = meta_get(conn, META_URL)?.and_then(|url| canonical_url(&url));
         if own.as_ref() != Some(audience) {
@@ -959,18 +937,15 @@ pub(crate) struct Derivation<'a> {
     pub ttl_ms: i64,
     pub renew_ms: Option<i64>,
     pub profile: Option<&'a str>,
-    /// The label of the machine it is for. The parent's when `None`.
     pub machine: Option<&'a str>,
 }
 
-/// One row of `agents`.
 pub(crate) struct AgentRow {
     pub id: String,
     pub name: String,
     pub created_ms: i64,
 }
 
-/// The agents of the person `owner_id` that are not revoked, by name.
 pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<AgentRow>> {
     conn.prepare(
         "SELECT id, name, created_ms FROM agents
@@ -986,8 +961,6 @@ pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<
     .collect()
 }
 
-/// The ID of the person's agent called `name`, recorded now if the person
-/// has none.
 fn ensure_agent(
     conn: &Connection,
     owner_id: &str,
@@ -1015,9 +988,6 @@ fn ensure_agent(
     Ok(id)
 }
 
-/// Revokes one agent of `caller`'s principal and every live token it has,
-/// each logged. False when there is no such agent. The caller runs this
-/// inside a write transaction.
 pub(crate) fn revoke_agent(
     conn: &Connection,
     caller: &Credential,
@@ -1088,7 +1058,6 @@ pub(crate) fn derive(
     // for handing to an agent.
     let token = new_token(conn)?;
     let profile = derivation.profile.or(parent.profile.as_deref());
-    // What an agent mints is a token of the same agent.
     let agent_id = match profile {
         Some(name) if owned => Some(ensure_agent(conn, &parent.principal_id, name, now_ms)?),
         _ => parent.agent_id.clone(),
@@ -1598,7 +1567,6 @@ mod tests {
         lookup(&format!("{TOKEN_PREFIX}{}", "0a".repeat(64)), None);
         let bound = bind_token(&hex, "https://board.example");
         lookup(&bound, Some("https://board.example"));
-        // Another spelling is the same board, and a different token.
         lookup(
             &bind_token(&hex, "https://Board.Example:443/"),
             Some("https://board.example"),
@@ -1641,7 +1609,6 @@ mod tests {
             session_lookup_hash(&session),
             token_lookup_hash(&token).map(|lookup| lookup.hash)
         );
-        // A session names no board.
         let named = bind_token(&"0a".repeat(32), "https://board.example");
         assert_eq!(session_lookup_hash(&named), None);
         assert_eq!(

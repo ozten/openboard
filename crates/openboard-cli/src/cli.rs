@@ -1445,10 +1445,10 @@ pub struct AgentTokenArgs {
     pub ttl: Option<Duration>,
     /// Let openboard renew the token while the agent runs, for this long,
     /// such as --renew=7d [default: 30d]. Without it the token ends when it
-    /// expires. Longer than --ttl, which is then at least 10m. Only openboard renews: it keeps the new
-    /// secret in its configuration directory, so do not use this for a
-    /// container that loses that directory, or for another tool that sends
-    /// BOARD_TOKEN itself
+    /// expires. Longer than --ttl, which is then at least 10m. Only openboard
+    /// renews: it keeps the new secret in its configuration directory, so do
+    /// not use this for a container that loses that directory, or for another
+    /// tool that sends BOARD_TOKEN itself
     #[arg(
         long,
         value_name = "DURATION",
