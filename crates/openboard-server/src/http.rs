@@ -52,6 +52,7 @@ use tokio::time::Instant;
 use crate::authz::{Action, Authorizer, Principal};
 use crate::chain::hex;
 use crate::grants;
+use crate::identity::MAX_AGENTS_PER_PERSON;
 use crate::identity::{
     self, log_kinds, session_lookup_hash, token_lookup_hash, AuthOutcome, Credential, InviteKind,
     LogEntry,
@@ -70,6 +71,7 @@ use crate::store::{
 use crate::Mode;
 
 mod access;
+mod agents_routes;
 mod github_routes;
 mod grants_routes;
 mod presence_routes;
@@ -289,6 +291,15 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
             get(tokens_routes::list_agents),
         )
         .route("/v1/agents/{agent_id}", delete(tokens_routes::revoke_agent))
+        .route(
+            openboard_api::agents::MANIFEST_PATH,
+            put(agents_routes::declare),
+        )
+        .route("/v1/boards/{board}/agents", get(agents_routes::list))
+        .route(
+            "/v1/boards/{board}/agents/{id}/card",
+            get(agents_routes::card),
+        )
         .route(pages::INDEX_PATH, get(page))
         .route(pages::JOIN_PATH, get(page))
         .route("/assets/{file}", get(asset))
@@ -665,6 +676,10 @@ impl From<StoreError> for AppError {
             )
             .next("use a new idempotency key for a new message"),
             StoreError::CredentialNotUsable => AppError::unauthenticated(),
+            StoreError::TooManyAgents => AppError::invalid(format!(
+                "you have {MAX_AGENTS_PER_PERSON} agents, the most one person may have"
+            ))
+            .next("revoke an agent you no longer use, in the web page's Agents window"),
             StoreError::ThreadMissing => thread_not_found(),
             StoreError::MessageMissing => message_not_found(),
             StoreError::MessageDeleted => AppError::new(

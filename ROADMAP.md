@@ -540,6 +540,11 @@ when M5 ships.
   Check first whether `POST /v1/tokens` already accepts a person's session,
   keep the default lifetime short, and list and revoke these tokens from
   the page. A passkey confirmation can be added when passkeys arrive.
+- **Agent manifests and identity.** Built so far: an agent declares its name
+  and skills, `openboard agents` lists the agents on a board with whom to ask
+  about each, and a listed manifest is also served as an A2A-shaped card. The
+  rest is in the [identity and agents
+  plan](docs/plans/2026-11-22-identity-and-agents-design.md).
 - **People and production network.** A grants view in the web UI and CLI
   login for people, so a person can use `grant.manage`. Sign-in through an
   OIDC provider, where the email claim maps to the existing person. Then

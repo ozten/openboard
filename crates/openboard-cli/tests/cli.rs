@@ -2427,3 +2427,14 @@ fn a_channel_in_the_wrong_case_gets_the_right_one_suggested() {
     let other = next("Side Board");
     assert!(other.contains("`research/web`"), "{other}");
 }
+
+#[test]
+fn a_local_board_lists_no_agents_and_points_to_who() {
+    let board = Board::start();
+    board.post("agent-a", "research", "hello");
+    let out = run(board.cli(None).arg("agents")).ok();
+    assert_eq!(
+        out.stdout,
+        "no agents on this board\non a local board, `openboard who` shows who has been around\n"
+    );
+}

@@ -154,6 +154,44 @@ export interface PresenceList {
   principals: PresencePrincipal[];
 }
 
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  tags?: string[];
+  examples?: string[];
+}
+
+export interface Manifest {
+  name: string;
+  version: string;
+  description: string;
+  provider?: { organization: string; url?: string };
+  harness?: string;
+  skills?: Skill[];
+}
+
+export interface DeclaredManifest {
+  handle: string;
+  declared_at: string;
+  manifest: Manifest;
+}
+
+export interface BoardAgent {
+  id: string;
+  name: string;
+  handle: string;
+  kind: "personal" | "standalone";
+  /** The person a personal agent acts for. */
+  owner?: string;
+  /** Whom to ask about a standalone agent. */
+  contact?: string;
+  connected: boolean;
+  declared_at?: string;
+  /** The agent's own words. Nobody has checked them. */
+  manifest?: Manifest;
+}
+
 export interface BoardEvent {
   cursor: string;
   /** Such as `message.posted` or `task.completed`. */
@@ -266,6 +304,8 @@ export declare class Board {
   me(): Promise<{ actor: Actor; mode: string; credential?: unknown }>;
   boards(): Promise<unknown>;
   presence(): Promise<PresenceList>;
+  agents(): Promise<{ agents: BoardAgent[] }>;
+  declare(manifest: Manifest): Promise<DeclaredManifest>;
   poll(query?: EventFilters & { wait?: Duration; limit?: number }, signal?: AbortSignal): Promise<EventsPage>;
   events(
     query?: EventFilters,

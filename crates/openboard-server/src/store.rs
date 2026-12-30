@@ -32,6 +32,7 @@ use crate::tls::{CERT_FILE_NAME, KEY_FILE_NAME};
 use crate::Mode;
 
 pub mod grants;
+pub(crate) mod manifests;
 mod presence;
 mod tasks;
 
@@ -46,7 +47,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 11;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -119,6 +120,23 @@ CREATE TABLE replaced_secrets (
     replaced_ms   INTEGER NOT NULL
 );
 CREATE INDEX replaced_secrets_by_credential ON replaced_secrets(credential_id);
+";
+
+const MIGRATE_V10_TO_V11: &str = "
+ALTER TABLE principals ADD COLUMN contact TEXT;
+CREATE TABLE agent_manifests (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id      TEXT REFERENCES agents(id),
+    principal_id  TEXT REFERENCES principals(id),
+    manifest      TEXT NOT NULL,
+    declared_ms   INTEGER NOT NULL,
+    credential_id TEXT NOT NULL REFERENCES credentials(id),
+    CHECK ((agent_id IS NULL) <> (principal_id IS NULL))
+);
+CREATE INDEX agent_manifests_by_agent ON agent_manifests(agent_id, id)
+    WHERE agent_id IS NOT NULL;
+CREATE INDEX agent_manifests_by_principal ON agent_manifests(principal_id, id)
+    WHERE principal_id IS NOT NULL;
 ";
 
 const REPLACED_SECRET_GRACE_MS: i64 = 60_000;
@@ -422,6 +440,7 @@ pub(crate) enum StoreError {
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
     CredentialNotUsable,
+    TooManyAgents,
     /// Another server holds the lock on the data directory.
     DataDirInUse,
     Sqlite(rusqlite::Error),
@@ -443,6 +462,7 @@ impl fmt::Display for StoreError {
             StoreError::Task(error) => write!(f, "task: {error:?}"),
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
             StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
+            StoreError::TooManyAgents => f.write_str("too many agents"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
@@ -738,6 +758,9 @@ impl Store {
         }
         if version < 10 {
             tx.execute_batch(MIGRATE_V9_TO_V10)?;
+        }
+        if version < 11 {
+            tx.execute_batch(MIGRATE_V10_TO_V11)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1179,8 +1202,17 @@ impl Store {
         if !identity::credential_usable(&tx, &parent.id, now)? {
             return Err(StoreError::CredentialNotUsable);
         }
-        let minted = identity::derive(&tx, parent, derivation, now).map_err(StoreError::Other)?;
+        let minted = identity::derive(&tx, parent, derivation, now)?;
         if let Some((_, credential)) = &minted {
+            if let (Some(manifest), Some(agent_id)) = (derivation.manifest, &credential.agent_id) {
+                manifests::declare(
+                    &tx,
+                    &manifests::Of::Agent(agent_id),
+                    manifest,
+                    &parent.id,
+                    now,
+                )?;
+            }
             let mut detail = format!(
                 "from {} on {}: {}",
                 parent.id,
@@ -3186,6 +3218,7 @@ mod tests {
             renew_ms: Some(86_400_000),
             profile: Some("worker"),
             machine: None,
+            manifest: None,
         };
         let (token, agent) = store
             .derive_token(&session, &derivation, None)
@@ -3339,6 +3372,7 @@ mod tests {
                 renew_ms: None,
                 profile: Some("worker"),
                 machine: None,
+                manifest: None,
             };
             store.derive_token(parent, &derivation, None)
         };

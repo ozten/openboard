@@ -87,7 +87,7 @@ impl Net {
         response.json().await.unwrap()
     }
 
-    async fn get_with(&self, token: &str, path: &str) -> Response {
+    pub(super) async fn get_with(&self, token: &str, path: &str) -> Response {
         self.http
             .get(self.at(path))
             .bearer_auth(token)
@@ -108,7 +108,7 @@ impl Net {
         self.sql("UPDATE replaced_secrets SET replaced_ms = replaced_ms - 61000");
     }
 
-    fn count(&self, sql: &str) -> i64 {
+    pub(super) fn count(&self, sql: &str) -> i64 {
         rusqlite::Connection::open(self.data_dir().join(DB_FILE_NAME))
             .unwrap()
             .query_row(sql, [], |row| row.get(0))
@@ -593,6 +593,8 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
              ALTER TABLE credentials DROP COLUMN renewable_until_ms;
              ALTER TABLE credentials DROP COLUMN renew_ttl_ms;
              ALTER TABLE credentials DROP COLUMN previous_hash;
+             DROP TABLE agent_manifests;
+             ALTER TABLE principals DROP COLUMN contact;
              PRAGMA user_version = 9;",
         )
         .unwrap();
@@ -608,7 +610,7 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
         board.count("SELECT count(*) FROM credentials WHERE renewable_until_ms IS NOT NULL"),
         0
     );
-    assert_eq!(board.count("PRAGMA user_version"), 10);
+    assert_eq!(board.count("PRAGMA user_version"), 11);
     let ada = board.sign_in(ADA).await;
     assert!(board.agent_ids(&ada).await.contains(&id(&agent).to_owned()));
     let new = board.renewable(&ada).await;

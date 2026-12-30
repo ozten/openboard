@@ -30,7 +30,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 
-use crate::compat::{self, Requirement, Seen, ServerInfo, GRANTS, PRESENCE, TASKS};
+use crate::compat::{self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, TASKS};
 use crate::error::{codes, Failure};
 use crate::logins::Secret;
 use crate::render;
@@ -796,6 +796,27 @@ impl Client {
         ))
         .await
         .map_err(|failure| self.needs(PRESENCE, self.board_missing(failure)))
+    }
+
+    pub async fn declare_manifest(
+        &self,
+        manifest: &openboard_api::agents::Manifest,
+    ) -> Result<openboard_api::agents::DeclaredManifest, Failure> {
+        let url = self.root(&["manifest"]);
+        let http = self.request(Method::PUT, url, Some(REQUEST_TIMEOUT));
+        self.json(Self::with_json(http, manifest)?)
+            .await
+            .map_err(|failure| self.needs(MANIFESTS, failure))
+    }
+
+    pub async fn board_agents(&self) -> Result<openboard_api::agents::BoardAgents, Failure> {
+        self.json(self.request(
+            Method::GET,
+            self.endpoint(&["agents"]),
+            Some(REQUEST_TIMEOUT),
+        ))
+        .await
+        .map_err(|failure| self.needs(MANIFESTS, self.board_missing(failure)))
     }
 
     pub async fn threads(&self, query: &ThreadsQuery) -> Result<ThreadList, Failure> {

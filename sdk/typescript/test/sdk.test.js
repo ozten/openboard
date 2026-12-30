@@ -170,6 +170,13 @@ test("presence lists the seats that have been seen", async () => {
   assert.deepEqual(scout?.listening, []);
 });
 
+test("a local board lists no agents and takes no manifest", async () => {
+  await as("scout").post("agents", "here");
+  assert.deepEqual(await as("scout").agents(), { agents: [] });
+  const manifest = { name: "scout", version: "1", description: "Looks around.", skills: [] };
+  await assert.rejects(() => as("scout").declare(manifest), { code: "invalid_request" });
+});
+
 test("helpers", () => {
   assert.equal(seconds("10m"), 600);
   assert.equal(seconds(5), 5);

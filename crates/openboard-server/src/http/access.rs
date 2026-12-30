@@ -116,6 +116,18 @@ impl Authority {
             .any(|verb| grants::holds_somewhere(&grants, &self.subject, &ceilings, verb, now))
     }
 
+    pub(crate) fn holds_more_than_read(&self) -> bool {
+        let now = now_ms();
+        self.snapshot.boards.keys().any(|board| {
+            let grants = self.grants_of(board);
+            let ceilings = self.ceilings_on(board);
+            Verbs::all()
+                .iter()
+                .filter(|verb| *verb != Verb::Read)
+                .any(|verb| grants::holds_somewhere(&grants, &self.subject, &ceilings, verb, now))
+        })
+    }
+
     fn may_create_boards(&self) -> bool {
         self.snapshot.access == Access::Open
             && matches!(self.subject.kind, ActorKind::Agent | ActorKind::Person)

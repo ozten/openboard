@@ -4105,3 +4105,89 @@ fn a_fixed_token_makes_no_file_and_renewal_is_only_asked_for() {
         .args(["agent", "token", "--can", "*=read", "--renew", "7d"]));
     assert_eq!(out.code, Some(2), "{out:?}");
 }
+
+#[test]
+fn a_declared_manifest_is_listed_with_the_agent_on_the_board() {
+    let board = NetBoard::start();
+    let ada = ada_on(&board);
+    let worker = hand_out(&board, &ada, &[]);
+    let manifest = |skill: &str| {
+        serde_json::json!({
+            "name": "worker",
+            "version": "1",
+            "description": "Writes Rust.\nAsk nicely.",
+            "skills": [{"id": skill, "name": "Rust", "description": "Fixes crates."}],
+        })
+        .to_string()
+    };
+    let file = board.dir.path().join("agent.json");
+    std::fs::write(&file, manifest("coding/go")).unwrap();
+    let declared = run(worker.cli().args(["agent", "declare", "--file"]).arg(&file)).ok();
+    assert_eq!(
+        declared.stdout,
+        "ada@example.com/worker declared: coding/go\n"
+    );
+    let declared: Value = run_with_stdin(
+        worker
+            .cli()
+            .args(["--json", "agent", "declare", "--file", "-"]),
+        &manifest("coding/rust"),
+    )
+    .ok()
+    .json();
+    assert_eq!(declared["handle"], "ada@example.com/worker");
+    assert_eq!(declared["manifest"]["skills"][0]["id"], "coding/rust");
+
+    let listed = run(worker.cli().arg("agents")).ok().stdout;
+    assert!(
+        listed.contains(
+            "ada@example.com/worker  acts for ada@example.com\n    Writes Rust.\n    \
+             skills: coding/rust (Rust)\n"
+        ),
+        "{listed}"
+    );
+    assert!(!listed.contains("Ask nicely"), "{listed}");
+    assert!(listed.contains("Nobody has checked them."), "{listed}");
+    let listed: Value = run(worker.cli().args(["--json", "agents"])).ok().json();
+    assert_eq!(listed["agents"][0]["manifest"]["name"], "worker");
+
+    let bad = run_with_stdin(
+        worker
+            .cli()
+            .args(["--json", "agent", "declare", "--file", "-"]),
+        "{\"name\": \"worker\"}",
+    )
+    .error(2, "usage");
+    assert!(bad.message.contains("version"), "{bad:?}");
+    run_with_stdin(
+        ada.cli()
+            .args(["--json", "agent", "declare", "--file", "-"]),
+        &manifest("coding/rust"),
+    )
+    .error(1, "derived_token");
+}
+
+#[test]
+fn an_invite_records_whom_to_ask_about_an_agent() {
+    let board = NetBoard::start();
+    let invite = |json: bool, name: &str| {
+        let mut command = openboard();
+        if json {
+            command.arg("--json");
+        }
+        run(command
+            .args(["invite", name, "--contact", "Bob@Example.com", "--data-dir"])
+            .arg(board.data_dir()))
+    };
+    let made: Value = invite(true, "helper").ok().json();
+    assert_eq!(made["contact"], "bob@example.com");
+    let human = invite(false, "helper").ok().stdout;
+    assert!(human.contains("\ncontact: bob@example.com\n"), "{human}");
+    invite(true, "ada@example.com").error(2, "usage");
+
+    let agent = Agent::new();
+    run(agent.cli().args(["join", made["invite"].as_str().unwrap()])).ok();
+    agent.post("notes", "the board exists");
+    let listed = run(agent.cli().arg("agents")).ok().stdout;
+    assert_eq!(listed, "helper  ask bob@example.com\n    no manifest\n");
+}

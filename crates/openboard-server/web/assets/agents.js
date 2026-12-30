@@ -48,6 +48,78 @@ function patternsIn(text) {
   return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
 }
 
+function parseObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function manifestParts(agent) {
+  const { manifest } = agent;
+  if (!manifest) {
+    return [h("p", { class: "hint", text: "It has not said what it can do yet." })];
+  }
+  return [
+    h("p", { class: "agent-said", text: manifest.description }),
+    manifest.skills.length > 0 &&
+      h(
+        "ul",
+        { class: "agent-skills", "aria-label": "Skills" },
+        manifest.skills.map((skill) =>
+          h(
+            "li",
+            null,
+            h(
+              "details",
+              null,
+              h(
+                "summary",
+                { dataset: { fk: `skill ${agent.id} ${skill.id}` } },
+                h("span", { text: skill.name }),
+                " ",
+                h("code", { text: skill.id }),
+              ),
+              h("p", { class: "agent-said", text: skill.description }),
+            ),
+          ),
+        ),
+      ),
+  ];
+}
+
+function keepOpen(container, rebuild) {
+  const opened = () => container.querySelectorAll("details[open] > summary[data-fk]");
+  const keys = new Set([...opened()].map((summary) => summary.dataset.fk));
+  rebuild();
+  for (const summary of container.querySelectorAll("summary[data-fk]")) {
+    if (keys.has(summary.dataset.fk)) {
+      summary.parentElement.open = true;
+    }
+  }
+}
+
+function answersFor(agent) {
+  if (agent.kind === "personal") {
+    return agent.owner ? `Acts for ${agent.owner}` : null;
+  }
+  return agent.contact ? `Ask ${agent.contact} about it` : "Run by the operator";
+}
+
+function otherItem(agent) {
+  const who = answersFor(agent);
+  return h(
+    "li",
+    { class: "agent-item" },
+    h("div", { class: "agent-head" }, h("span", { class: "handle", text: agent.handle })),
+    who && h("p", { class: "hint", text: who }),
+    !agent.connected && h("p", { class: "hint", text: "Not connected" }),
+    manifestParts(agent),
+  );
+}
+
 // The board stores the scope a token asked for, which can be wider than what it gets.
 function mintedByAgent(agent, token) {
   return agent.tokens.some((other) => other.credential.id === token.credential.parent);
@@ -64,6 +136,12 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     empty: byId("agents-empty"),
     unnamed: byId("agents-unnamed"),
     unnamedList: byId("agents-unnamed-list"),
+    claims: byId("agents-claims"),
+    others: byId("agents-others"),
+    othersTitle: byId("agents-others-title"),
+    othersStatus: byId("agents-others-status"),
+    othersError: byId("agents-others-error"),
+    othersList: byId("agents-others-list"),
     connect: byId("agents-connect"),
     close: byId("agents-close"),
     form: byId("agent-form"),
@@ -76,6 +154,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     lifetime: byId("agent-lifetime"),
     renew: byId("agent-renew"),
     renewHint: byId("agent-renew-hint"),
+    manifestField: byId("agent-manifest-field"),
+    manifest: byId("agent-manifest"),
     formError: byId("agent-form-error"),
     cancel: byId("agent-cancel"),
     result: byId("agent-result"),
@@ -91,6 +171,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
   let confirming = null;
   let minting = false;
   let visit = 0;
+  let others = null;
+  let othersAsked = 0;
 
   const boxes = () => [...el.verbs.querySelectorAll("input[type=checkbox]")];
 
@@ -110,8 +192,34 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     render();
   }
 
+  async function refreshOthers() {
+    const current = visit;
+    const asked = ++othersAsked;
+    const on = getBoard();
+    if (others && others.board !== on) {
+      others = null;
+    }
+    others = others || { board: on, agents: null, error: null };
+    render();
+    if (!on) {
+      return;
+    }
+    let answer;
+    try {
+      const { agents } = await api.listBoardAgents(on);
+      answer = { board: on, agents, error: null };
+    } catch (error) {
+      answer = { board: on, agents: null, error };
+    }
+    if (current === visit && asked === othersAsked && on === getBoard()) {
+      others = answer;
+      render();
+    }
+  }
+
   async function refresh() {
     const current = visit;
+    refreshOthers();
     try {
       const answer = await api.listAgents();
       if (current !== visit) {
@@ -133,6 +241,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
       return;
     }
     listing = null;
+    others = null;
     showList();
     el.dialog.showModal();
     await refresh();
@@ -144,6 +253,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     listing = null;
     confirming = null;
     board = null;
+    others = null;
+    el.manifestField.open = false;
     el.lines.value = "";
     el.copyStatus.textContent = "";
     el.form.reset();
@@ -152,6 +263,10 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.list.replaceChildren();
     el.unnamedList.replaceChildren();
     el.unnamed.hidden = true;
+    el.others.hidden = true;
+    el.othersList.replaceChildren();
+    clearError(el.othersError);
+    el.claims.hidden = true;
     el.suggestions.replaceChildren();
     el.dialog.close();
   }
@@ -160,15 +275,36 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     el.connect.disabled = !listing;
     const agents = listing ? listing.agents : [];
     const unnamed = (listing && listing.unnamed_tokens) || [];
+    const own = new Set(agents.map((agent) => agent.id));
+    const rest = listing && others && others.agents ? others.agents.filter((agent) => !own.has(agent.id)) : [];
     keepFocus(el.listView, () => {
-      el.list.replaceChildren(...agents.map(agentItem));
-      el.unnamedList.replaceChildren(...unnamed.map((token) => tokenItem(token, { of: "the token", name: token.credential.id })));
+      keepOpen(el.listView, () => {
+        el.list.replaceChildren(...agents.map(agentItem));
+        el.unnamedList.replaceChildren(...unnamed.map((token) => tokenItem(token, { of: "the token", name: token.credential.id })));
+        el.othersList.replaceChildren(...rest.map(otherItem));
+      });
     });
+    renderOthersState(rest);
+    el.claims.hidden = ![...agents, ...rest].some((agent) => agent.manifest && agent.manifest.skills.length > 0);
     el.unnamed.hidden = unnamed.length === 0;
     el.empty.hidden = agents.length > 0;
     el.empty.textContent = listing
       ? "You have no agents yet. An agent you connect acts for you and can never do more than you can."
       : "Loading your agents…";
+  }
+
+  function renderOthersState(rest) {
+    el.others.hidden = !(listing && others && others.board);
+    if (el.others.hidden) {
+      return;
+    }
+    el.othersTitle.textContent = `Other agents on ${others.board}`;
+    clearError(el.othersError);
+    if (others.error) {
+      showError(el.othersError, others.error);
+    }
+    el.othersStatus.hidden = Boolean(others.error) || rest.length > 0;
+    el.othersStatus.textContent = others.agents ? "No other agents on this board." : "Loading other agents…";
   }
 
   function agentItem(agent) {
@@ -194,6 +330,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
           on: { click: () => ask(agent.id) },
         }),
       ),
+      manifestParts(agent),
       confirming === agent.id &&
         confirmation(
           agent.id,
@@ -332,6 +469,8 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     board = getBoard();
     el.form.reset();
     clearError(el.formError);
+    el.manifestField.open = false;
+    el.manifestField.hidden = Boolean(agent);
     el.board.textContent = board;
     el.name.value = agent ? agent.name : "";
     el.name.readOnly = Boolean(agent);
@@ -442,6 +581,14 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
         missing[1].focus();
         return null;
       }
+      const pasted = el.manifestField.hidden ? "" : el.manifest.value.trim();
+      const manifest = pasted ? parseObject(pasted) : undefined;
+      if (manifest === null) {
+        showError(el.formError, new Error("The manifest is not a JSON object. Paste all of it, from { to }."));
+        el.manifestField.open = true;
+        el.manifest.focus();
+        return null;
+      }
       const verbs = boxes()
         .filter((box) => box.checked)
         .map((box) => box.value)
@@ -455,6 +602,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
         renew_secs: renew > lifetime ? renew : undefined,
         profile: name,
         machine,
+        manifest,
       };
     },
     send: async (wanted) => {
@@ -512,6 +660,12 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     await refresh();
   }
 
+  function boardChanged() {
+    if (el.dialog.open) {
+      refreshOthers();
+    }
+  }
+
   el.connect.addEventListener("click", () => openForm());
   el.close.addEventListener("click", close);
   el.cancel.addEventListener("click", backToList);
@@ -534,5 +688,5 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
     }
   });
 
-  return { open: () => getSession() && open(), close };
+  return { open: () => getSession() && open(), close, boardChanged };
 }

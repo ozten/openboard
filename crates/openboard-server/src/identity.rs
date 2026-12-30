@@ -29,6 +29,7 @@ use url::Url;
 use crate::authz::Principal;
 use crate::chain::hex;
 use crate::names::handle_key;
+use crate::store::StoreError;
 use crate::time::{now_rfc3339, rfc3339_from_ms};
 
 /// Random bytes in a token and in an enrolment code.
@@ -546,6 +547,7 @@ fn credential_from_row(row: &Row<'_>) -> rusqlite::Result<Credential> {
 
 /// The deepest a chain of derived tokens goes.
 pub(crate) const MAX_TOKEN_DEPTH: i64 = 8;
+pub(crate) const MAX_AGENTS_PER_PERSON: i64 = 100;
 
 /// A credential and every credential its life and scope depend on, nearest
 /// first. It ends at a person's agent: that belongs to the person, not to
@@ -938,24 +940,32 @@ pub(crate) struct Derivation<'a> {
     pub renew_ms: Option<i64>,
     pub profile: Option<&'a str>,
     pub machine: Option<&'a str>,
+    pub manifest: Option<&'a str>,
 }
 
 pub(crate) struct AgentRow {
     pub id: String,
     pub name: String,
     pub created_ms: i64,
+    pub manifest: Option<String>,
+    pub declared_ms: Option<i64>,
 }
 
 pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<AgentRow>> {
     conn.prepare(
-        "SELECT id, name, created_ms FROM agents
-          WHERE owner_id = ?1 AND revoked_ms IS NULL ORDER BY lower(name), name",
+        "SELECT a.id, a.name, a.created_ms, m.manifest, m.declared_ms
+           FROM agents a
+           LEFT JOIN agent_manifests m ON m.id =
+                (SELECT max(id) FROM agent_manifests WHERE agent_id = a.id)
+          WHERE a.owner_id = ?1 AND a.revoked_ms IS NULL ORDER BY lower(a.name), a.name",
     )?
     .query_map([owner_id], |row| {
         Ok(AgentRow {
             id: row.get(0)?,
             name: row.get(1)?,
             created_ms: row.get(2)?,
+            manifest: row.get(3)?,
+            declared_ms: row.get(4)?,
         })
     })?
     .collect()
@@ -966,25 +976,30 @@ fn ensure_agent(
     owner_id: &str,
     name: &str,
     now_ms: i64,
-) -> Result<String, String> {
-    let sql = |error: rusqlite::Error| error.to_string();
+) -> Result<String, StoreError> {
     let known = conn
         .query_row(
             "SELECT id FROM agents WHERE owner_id = ?1 AND name = ?2 AND revoked_ms IS NULL",
             [owner_id, name],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(sql)?;
+        .optional()?;
     if let Some(id) = known {
         return Ok(id);
     }
-    let id = format!("agt_{}", random_hex(8)?);
+    let live: i64 = conn.query_row(
+        "SELECT count(*) FROM agents WHERE owner_id = ?1 AND revoked_ms IS NULL",
+        [owner_id],
+        |row| row.get(0),
+    )?;
+    if live >= MAX_AGENTS_PER_PERSON {
+        return Err(StoreError::TooManyAgents);
+    }
+    let id = format!("agt_{}", random_hex(8).map_err(StoreError::Other)?);
     conn.execute(
         "INSERT INTO agents (id, owner_id, name, created_ms) VALUES (?1, ?2, ?3, ?4)",
         params![id, owner_id, name, now_ms],
-    )
-    .map_err(sql)?;
+    )?;
     Ok(id)
 }
 
@@ -1003,6 +1018,10 @@ pub(crate) fn revoke_agent(
     if changed == 0 {
         return Ok(false);
     }
+    conn.execute(
+        "DELETE FROM agent_manifests WHERE agent_id = ?1",
+        [agent_id],
+    )?;
     let tokens: Vec<String> = conn
         .prepare(
             "UPDATE credentials SET revoked_ms = ?1
@@ -1037,9 +1056,8 @@ pub(crate) fn derive(
     parent: &Credential,
     derivation: &Derivation<'_>,
     now_ms: i64,
-) -> Result<Option<(String, Credential)>, String> {
-    let sql = |error: rusqlite::Error| error.to_string();
-    let depth = chain(conn, &parent.id).map_err(sql)?.len() as i64;
+) -> Result<Option<(String, Credential)>, StoreError> {
+    let depth = chain(conn, &parent.id)?.len() as i64;
     if depth >= MAX_TOKEN_DEPTH {
         return Ok(None);
     }
@@ -1056,13 +1074,13 @@ pub(crate) fn derive(
         .map(|renew| now_ms.saturating_add(renew));
     // Always a bearer token, even from a person's browser session: it is
     // for handing to an agent.
-    let token = new_token(conn)?;
+    let token = new_token(conn).map_err(StoreError::Other)?;
     let profile = derivation.profile.or(parent.profile.as_deref());
     let agent_id = match profile {
         Some(name) if owned => Some(ensure_agent(conn, &parent.principal_id, name, now_ms)?),
         _ => parent.agent_id.clone(),
     };
-    let credential_id = format!("crd_{}", random_hex(8)?);
+    let credential_id = format!("crd_{}", random_hex(8).map_err(StoreError::Other)?);
     conn.execute(
         "INSERT INTO credentials (id, principal_id, token_hash, created_ms, expires_ms,
                                   parent_id, board, scope, profile, owned, agent_id, machine,
@@ -1084,11 +1102,9 @@ pub(crate) fn derive(
             renewable_until,
             renewable_until.map(|_| derivation.ttl_ms),
         ],
-    )
-    .map_err(sql)?;
-    let credential = find_credential(conn, &credential_id)
-        .map_err(sql)?
-        .ok_or_else(|| "the new credential vanished".to_owned())?;
+    )?;
+    let credential = find_credential(conn, &credential_id)?
+        .ok_or_else(|| StoreError::Other("the new credential vanished".to_owned()))?;
     Ok(Some((token, credential)))
 }
 
