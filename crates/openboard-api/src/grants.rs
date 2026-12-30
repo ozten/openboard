@@ -8,9 +8,26 @@ pub fn grants_path(board: &str) -> String {
     format!("/v1/boards/{board}/grants")
 }
 
-/// `DELETE` removes one grant.
+/// `PUT` changes one grant, `DELETE` removes it. Both take [`KEEP_MANAGED`]
+/// and [`KEEP_MANAGED_UNTIL`].
 pub fn grant_path(board: &str, id: &str) -> String {
     format!("/v1/boards/{board}/grants/{id}")
+}
+
+/// The query parameter that, set to `true`, makes a change or removal of a
+/// grant conditional: it is refused with
+/// [`codes::LEAVES_UNMANAGED`](crate::codes::LEAVES_UNMANAGED) when it would
+/// set [`GrantPreview::leaves_unmanaged`].
+pub const KEEP_MANAGED: &str = "keep_managed";
+
+/// Like [`KEEP_MANAGED`], but refuses only when the board would be unmanaged
+/// before the given moment, written as [`GrantPreview::unmanaged_from`] is.
+/// With both, [`KEEP_MANAGED`] applies.
+pub const KEEP_MANAGED_UNTIL: &str = "keep_managed_until";
+
+/// `POST` tells what a change of grants would do, without making it.
+pub fn grant_preview_path(board: &str) -> String {
+    format!("/v1/boards/{board}/grants/preview")
 }
 
 /// `GET ?channel=<path>[&for=<handle>]`.
@@ -92,9 +109,104 @@ pub struct NewGrant {
     pub expires_in_secs: Option<u64>,
 }
 
-/// What adding or removing a grant did.
+/// The body of `PUT /v1/boards/{board}/grants/{id}`. The pattern and grantee
+/// stay. What is absent stays too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeGrant {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbs: Option<String>,
+    /// The new end, from now. Not with `no_expiry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+    /// Lift the end.
+    #[serde(default)]
+    pub no_expiry: bool,
+}
+
+/// The body of `POST /v1/boards/{board}/grants/preview`: `{"add": {...}}`,
+/// `{"change": {"id": ..., ...}}` or `{"remove": {"id": ...}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewGrant {
+    Add(NewGrant),
+    Change {
+        id: String,
+        #[serde(flatten)]
+        change: ChangeGrant,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+/// What a change does to someone's access in one place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantEffect {
+    /// A handle, or `people`, `agents` or `services` for a member of that
+    /// group with no grant of its own.
+    pub who: String,
+    /// `*`, `build/` or `build/api`.
+    pub pattern: String,
+    pub before: String,
+    pub after: String,
+    /// Somewhere narrower inside `pattern` the access afterwards is not
+    /// `after`.
+    #[serde(default)]
+    pub varies: bool,
+    /// Set on a later entry: the moment (RFC 3339) from which `before`, the
+    /// access without the change, and `after`, the access with it, are no
+    /// longer what they were just before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Set on an entry about now whose `before` and `after` are the same: the
+    /// first moment (RFC 3339) they will differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// What a change of grants would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantPreview {
+    /// At the grant's pattern, the access of each one the grant is for,
+    /// then, where it differs, of the caller and of each other principal with
+    /// a grant at, above or inside that pattern whose grants of that kind the
+    /// caller all manages, at most 50 of them. After each
+    /// one's entry about now come, in order, at most 5 entries with `at`: the
+    /// later moments at which the two change while they differ, start to or
+    /// stop, leaving out what `ending` says.
+    pub effects: Vec<GrantEffect>,
+    /// The `who` of those with more such moments than `effects` lists.
+    #[serde(default)]
+    pub more_later: Vec<String>,
+    /// What changes when the added or changed grant ends, listed the same
+    /// way, from just before that moment to it. Empty without an end.
+    #[serde(default)]
+    pub ending: Vec<GrantEffect>,
+    /// The flags compare the grants before and after the change at the same
+    /// moment, now and each time a grant ends. The caller would gain `read`
+    /// somewhere it had none.
+    pub opens_reading: bool,
+    /// The caller would lose `read` somewhere.
+    #[serde(default)]
+    pub loses_read: bool,
+    /// The caller could no longer manage grants at the grant's pattern.
+    pub loses_manage: bool,
+    /// Nobody would manage the whole board, at once or from
+    /// `unmanaged_from`. Grants to a principal that can no longer act or sign
+    /// in, and to a group without one that can, do not count.
+    pub leaves_unmanaged: bool,
+    /// The moment (RFC 3339) from which nobody would, when that is later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmanaged_from: Option<String>,
+    /// Principals that are not listed are affected too.
+    #[serde(default)]
+    pub others_affected: bool,
+}
+
+/// What adding, changing or removing a grant did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantChanged {
+    /// The grant added or removed, or for a change the one that replaced it.
     pub grant: Grant,
     /// The caller's grant that authorized the change.
     pub authorized_by: String,

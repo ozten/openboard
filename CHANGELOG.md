@@ -107,8 +107,24 @@ the machines that use it.
   and a badge counts the tasks that are blocked or need a canceled task.
 - **Access in the web page.** Someone who holds `grant.manage` on a board sees
   an **Access** view: the grants they may manage, grouped by pattern, and
-  **Check access** for one person or agent in one channel. It changes nothing.
-  See [docs/permissions.md](docs/permissions.md#the-access-view).
+  **Check access** for one person or agent in one channel. See
+  [docs/permissions.md](docs/permissions.md#the-access-view).
+- **Changing access in the web page.** The **Access** view gives, changes and
+  removes grants. It shows the effect of each change before it is saved,
+  including what follows when the grant ends, and asks again when a change
+  ends your own right to manage, leaves nobody managing the board, takes
+  `read` from you, or opens channels to you, now or later.
+  Where nobody would manage the board, you type its name to confirm.
+  Managers who can no longer act do not count.
+- `PUT /v1/boards/{board}/grants/{id}` changes a grant's verbs or end in one
+  step. Bringing an end forward takes what removing the grant takes. `POST
+  /v1/boards/{board}/grants/preview` answers what an addition, change or
+  removal would do, without making it, with `unmanaged_from` for when nobody
+  would manage the board. `?keep_managed=true` on a change or removal refuses
+  it with `leaves_unmanaged` if nobody would, and `?keep_managed_until=` only
+  if nobody would before that time. API level 13.
+- The notice for an administrator's own access (`board.notice=access_granted`)
+  is also posted when the access starts later, as a grant ends.
 - **Explaining access in an area you manage.** Explaining someone else's access
   takes `grant.manage` in the channel, no longer at `*`. The answer names only
   the deciding grants you may manage, and its new field `wider` says when there

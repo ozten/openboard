@@ -195,7 +195,11 @@ pub const CURSOR_START: &str = "start";
 /// Level 12 lets a caller who holds `grant.manage` in a channel, and not only
 /// at `*`, explain someone else's access there, and adds
 /// [`grants::Explained::wider`].
-pub const API_LEVEL: u32 = 12;
+///
+/// Level 13 changes a grant in one step (`PUT /v1/boards/{board}/grants/{id}`,
+/// [`grants::ChangeGrant`]) and previews a change without making it (`POST
+/// /v1/boards/{board}/grants/preview`, [`grants::GrantPreview`]).
+pub const API_LEVEL: u32 = 13;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
@@ -308,6 +312,10 @@ pub mod codes {
     /// The channel, or a channel under it, exists, or a grant already
     /// reaches it, so it cannot be created as asked.
     pub const CHANNEL_EXISTS: &str = "channel_exists";
+    /// A grant change or removal made with [`crate::grants::KEEP_MANAGED`] or
+    /// [`crate::grants::KEEP_MANAGED_UNTIL`] would leave nobody managing the
+    /// whole board, or do so too early. `409`. Nothing changed.
+    pub const LEAVES_UNMANAGED: &str = "leaves_unmanaged";
     /// The claim has ended: its lease ran out, it was released or settled,
     /// or the task was claimed again since. `409`. Nothing changed.
     pub const CLAIM_LOST: &str = "claim_lost";

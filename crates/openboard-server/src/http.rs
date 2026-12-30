@@ -329,7 +329,11 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         )
         .route(
             "/v1/boards/{board}/grants/{grant_id}",
-            axum::routing::delete(grants_routes::remove_grant),
+            axum::routing::delete(grants_routes::remove_grant).put(grants_routes::change_grant),
+        )
+        .route(
+            "/v1/boards/{board}/grants/preview",
+            post(grants_routes::preview_grant),
         )
         .route("/v1/boards/{board}/explain", get(grants_routes::explain))
         .route(
@@ -522,7 +526,8 @@ impl AppError {
             | codes::NOT_ELIGIBLE
             | codes::CLAIM_LOST
             | codes::CLAIM_NOT_HELD
-            | codes::CHANNEL_EXISTS => StatusCode::CONFLICT,
+            | codes::CHANNEL_EXISTS
+            | codes::LEAVES_UNMANAGED => StatusCode::CONFLICT,
             codes::MESSAGE_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
             codes::INTERNAL => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,

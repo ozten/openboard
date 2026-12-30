@@ -3216,7 +3216,7 @@ fn lock_data_dir(data_dir: &Path) -> Result<File> {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use super::grants::{IssuerSpec, Who};
+    use super::grants::{GrantRequest, IssuerSpec, Who};
     use super::*;
     use crate::grants::{Grantee, Group, Pattern, Verb, Verbs};
     use openboard_api::ActorKind;
@@ -3519,16 +3519,19 @@ mod tests {
             let store = Store::open(dir.path()).unwrap();
             let (board, mut live, _) = manager(&store);
             let by = local_writer();
-            let add = |issuer: &IssuerSpec| {
-                store.add_grant(
-                    &board,
-                    &by,
-                    issuer,
-                    Pattern::Board,
-                    &Who::Group(Group::Agents),
-                    Verbs::of(&[Verb::Read]),
-                    None,
-                )
+            let addition = GrantRequest::Add {
+                pattern: Pattern::Board,
+                who: Who::Group(Group::Agents),
+                verbs: Verbs::of(&[Verb::Read]),
+                expires_at: None,
+            };
+            let add =
+                |issuer: &IssuerSpec| store.change_grants(&board, &by, issuer, &addition, None);
+            let removal = |id: &str| GrantRequest::Remove { id: id.to_owned() };
+            let change = |id: &str| GrantRequest::Change {
+                id: id.to_owned(),
+                verbs: None,
+                expires_at: None,
             };
             let create = |issuer: &IssuerSpec, path: &str, private: bool| {
                 store.create_channel(&board, &by, issuer, path, private, false)
@@ -3566,7 +3569,13 @@ mod tests {
             let refusals = [
                 add(&stale).map(drop),
                 store
-                    .remove_grant(&board, &by, &stale, &removable)
+                    .change_grants(&board, &by, &stale, &change(&removable), None)
+                    .map(drop),
+                store
+                    .change_grants(&board, &by, &stale, &removal(&removable), None)
+                    .map(drop),
+                store
+                    .preview_grants(&board, &by, &stale, &addition)
                     .map(drop),
                 create(&stale, "news", false).map(drop),
                 create(&stale, "secret", true).map(drop),
@@ -3587,7 +3596,15 @@ mod tests {
             let mut live = live.clone();
             live.credential_id = Some(other);
             add(&live).unwrap();
-            store.remove_grant(&board, &by, &live, &removable).unwrap();
+            store
+                .preview_grants(&board, &by, &live, &removal(&removable))
+                .unwrap();
+            let changed = store
+                .change_grants(&board, &by, &live, &change(&removable), None)
+                .unwrap();
+            store
+                .change_grants(&board, &by, &live, &removal(&changed.grant.grant.id), None)
+                .unwrap();
             create(&live, "news", false).unwrap();
             create(&live, "secret", true).unwrap();
             assert!(store

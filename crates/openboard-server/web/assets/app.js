@@ -133,6 +133,8 @@ const accessView = createAccessView({
   getChannels: () => state.channels,
   getRoster: presence.principals,
   onStale: () => scheduleRefresh({ access: true }, 0),
+  // What the person can see may have changed with it.
+  onSaved: () => scheduleRefresh({ channels: true }, 0),
 });
 
 // ----- Sign-in -----------------------------------------------------------
@@ -574,6 +576,9 @@ async function applyRoute({ initial = false } = {}) {
     openStream();
   }
   const viewChanged = route.view !== state.view;
+  if (viewChanged && state.view === "access") {
+    accessView.leave();
+  }
   state.view = route.view;
   if (route.view) {
     // The form belongs to the thread list. What was typed stays in it.

@@ -226,7 +226,51 @@
         </div>
         <div id="access-body" class="access" hidden>
           <p id="access-status" class="empty" role="status" hidden></p>
+          <p id="access-saved" class="access-saved" role="status"></p>
           <div id="access-content" hidden>
+            <button id="access-give" type="button" class="primary">Give access</button>
+            <form id="access-edit" class="access-edit" aria-labelledby="access-edit-title" autocomplete="off" hidden>
+              <h3 id="access-edit-title" tabindex="-1">Give access</h3>
+              <p id="access-edit-fixed" class="access-fixed" hidden></p>
+              <div id="access-edit-who-field">
+                <label for="access-edit-who">Who</label>
+                <input id="access-edit-who" type="text" list="access-edit-names" autocapitalize="none"
+                  spellcheck="false">
+                <datalist id="access-edit-names"></datalist>
+              </div>
+              <fieldset id="access-edit-where" class="access-where">
+                <legend>Where</legend>
+                <label><input type="radio" name="access-edit-where" value="board"> Whole board</label>
+                <label><input type="radio" name="access-edit-where" value="subtree" checked> A channel and everything under it</label>
+                <label><input type="radio" name="access-edit-where" value="channel"> One channel only</label>
+              </fieldset>
+              <div id="access-edit-channel-field">
+                <label for="access-edit-channel">Channel</label>
+                <input id="access-edit-channel" type="text" list="access-channels" autocapitalize="none"
+                  spellcheck="false">
+              </div>
+              <div>
+                <label for="access-edit-can">Can</label>
+                <select id="access-edit-can"></select>
+              </div>
+              <fieldset id="access-edit-verbs" class="agent-verbs" hidden>
+                <legend>Permissions</legend>
+              </fieldset>
+              <div>
+                <label for="access-edit-until">Until</label>
+                <select id="access-edit-until"></select>
+              </div>
+              <p id="access-edit-notice" class="access-warning" role="status"></p>
+              <button id="access-edit-existing" type="button" hidden>Change that grant</button>
+              <div id="access-edit-effect" class="access-answer" role="status"></div>
+              <div id="access-edit-error" class="error" role="alert" hidden></div>
+              <div id="access-edit-unsure" class="error" role="alert" hidden></div>
+              <div id="access-edit-actions" class="inline-row end">
+                <button id="access-edit-cancel" type="button">Cancel</button>
+                <button id="access-edit-save" type="submit" class="primary" disabled>Save</button>
+              </div>
+              <div id="access-edit-confirm" class="confirm" role="group" aria-label="Confirm" hidden></div>
+            </form>
             <form id="access-check" class="access-check" aria-labelledby="access-check-title">
               <h3 id="access-check-title">Check access</h3>
               <div class="access-fields">

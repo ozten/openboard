@@ -1192,6 +1192,27 @@ pub(crate) fn has_usable_credential(
     )
 }
 
+/// Every principal that can still act or sign in again: one with a usable
+/// top-level credential, a pending invite, or a sign-in identity at a
+/// configured provider that is not disabled.
+pub(crate) fn principals_able_to_act(
+    conn: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<(String, ActorKind)>> {
+    conn.prepare(
+        "SELECT id, kind FROM principals WHERE id IN (
+             SELECT principal_id FROM credentials
+              WHERE parent_id IS NULL AND revoked_ms IS NULL
+                AND (expires_ms > ?1 OR renewable_until_ms > ?1)
+             UNION SELECT principal_id FROM invites
+              WHERE used_ms IS NULL AND revoked_ms IS NULL AND expires_ms > ?1
+             UNION SELECT person_id FROM person_identities
+              WHERE disabled = 0 AND issuer IN (SELECT issuer FROM signin_providers))",
+    )?
+    .query_map([now_ms], |row| Ok((row.get(0)?, kind_from_row(row, 1)?)))?
+    .collect()
+}
+
 /// Ends the operator's approvals of a principal's skills once it has no
 /// usable top-level credential. Every revocation of such a credential must
 /// call this.

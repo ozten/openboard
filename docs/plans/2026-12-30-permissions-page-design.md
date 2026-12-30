@@ -57,10 +57,15 @@ away the `post` that Grace had from the whole board.
 | Manage | `all` |
 | No access | `none` |
 
-The page asks for a second confirmation in two cases:
+The page asks for a second confirmation in four cases:
 
-- The change removes your own right to manage, or leaves nobody managing the
-  whole board. The operator can restore it on the server.
+- The change removes your own right to manage, while others still manage. The
+  confirmation is a plain one.
+- The change leaves nobody managing the whole board. The person types the
+  board's name to confirm. The operator can restore a manager on the server.
+  Setting or shortening an end date that does this, at that date, is the same
+  case.
+- The change takes away your own right to read somewhere.
 - The change lets you read a channel you could not read before. The board then
   posts its usual notice in that channel (Z9).
 
@@ -81,7 +86,8 @@ takes `grant.manage` at `*`. With this plan, someone who manages `build/` can
 also ask what another principal may do in a channel inside `build/`. They get
 the resulting verbs. They do not get the details of wider grants that they do
 not manage. Without this, a manager of `build/` could not see the effect of
-their own change.
+their own change. This was accepted: the answer gives results only,
+and nothing outside the area is named.
 
 **Ending a grant sooner is a delayed removal.** A change that brings a grant's
 end forward must pass the same check as a removal. Otherwise a manager of
@@ -122,7 +128,7 @@ approval of new agents, and managers approving the skills of standalone agents.
 
 | Choice | Reason |
 | --- | --- |
-| A manager of one area can check other people's access there | Section 3. |
+| A manager of one area can check other people's access there | Accepted: results only, and nothing outside the area is named. See section 3. |
 | A full view with its own address, not a dialog like **Agents** | The list is wide, a manager can bookmark it or send the link, and it matches the Tasks view. |
-| Warn about removing the last manager, but allow it | The operator can always restore one, and a block would get in the way of a planned handover. |
+| Warn about removing the last manager, but allow it | A grant with an end date can expire and leave nobody, so a block could not be a guarantee. |
 | Server settings stay with the operator | Sign-in providers, token limits, backups and removing a person affect every board on the server. |

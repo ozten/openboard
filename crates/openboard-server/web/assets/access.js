@@ -1,11 +1,12 @@
+import { createGrantEditor, grantKey } from "./access-edit.js";
 import { groupGrants, managesBoard, patternTitle, presetName, slashText, verbsText, verdictText, whoText } from "./access-groups.js";
 import * as api from "./api.js";
-import { h, timeElement } from "./dom.js";
+import { h, keepFocus, timeElement } from "./dom.js";
 import { bindSendForm, clearError } from "./forms.js";
 
 const NOTHING_TO_MANAGE = ["forbidden", "invalid_grant", "not_found"];
 
-export function createAccessView({ getBoard, getSession, getChannels, getRoster, onStale }) {
+export function createAccessView({ getBoard, getSession, getChannels, getRoster, onStale, onSaved }) {
   const byId = (id) => document.getElementById(id);
   const el = {
     link: byId("access-link"),
@@ -26,6 +27,21 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
   let agents = [];
   let latest = 0;
   let checked = 0;
+  const editor = createGrantEditor({
+    getBoard,
+    getGrants: () => grants || [],
+    getNames: names,
+    reload: () =>
+      refresh().then(
+        () => true,
+        () => {
+          onStale();
+          return false;
+        },
+      ),
+    redraw: () => render(),
+    onSaved,
+  });
 
   function clearAnswer() {
     checked += 1;
@@ -42,6 +58,12 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     el.names.replaceChildren();
     el.channels.replaceChildren();
     clearAnswer();
+    editor.reset();
+    render();
+  }
+
+  function leave() {
+    editor.reset();
     render();
   }
 
@@ -68,9 +90,13 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
       return;
     }
     failed = false;
-    if (JSON.stringify(listed) !== JSON.stringify(grants)) {
+    const changed = JSON.stringify(listed) !== JSON.stringify(grants);
+    if (changed) {
       el.answer.replaceChildren();
       grants = listed;
+    }
+    editor.listRead(changed);
+    if (changed) {
       render();
     }
     if (listed.length > 0) {
@@ -91,13 +117,17 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     }
   }
 
-  function suggest() {
-    const names = new Set([
+  function names() {
+    const known = new Set([
       ...(grants || []).map((grant) => grant.grantee).filter((grantee) => whoText(grantee) === grantee),
       ...getRoster().map((principal) => principal.handle),
       ...agents,
     ]);
-    fill(el.names, [...names].filter((name) => !name.includes("/")).sort());
+    return [...known].filter((name) => !name.includes("/")).sort();
+  }
+
+  function suggest() {
+    fill(el.names, names());
     fill(
       el.channels,
       getChannels().map((channel) => channel.path),
@@ -123,7 +153,9 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     el.status.textContent = status;
     el.status.hidden = status === "";
     el.note.hidden = !manages || managesBoard(grants, getSession().actor);
-    el.list.replaceChildren(...(manages ? groupGrants(grants).map(groupSection) : []));
+    keepFocus(el.list, () => {
+      el.list.replaceChildren(...(manages ? groupGrants(grants).map(groupSection) : []));
+    });
     if (manages) {
       suggest();
     }
@@ -166,7 +198,24 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
         `Added by ${grant.created_by === "operator" ? "the operator" : grant.created_by} `,
         timeElement(grant.created_at, "relative"),
       ),
+      h(
+        "span",
+        { class: "access-actions" },
+        !grant.expired && actionButton("Change", grant, () => editor.openForm(grant)),
+        actionButton("Remove", grant, () => editor.openRemoval(grant)),
+      ),
+      editor.removalParts(grant),
     );
+  }
+
+  function actionButton(action, grant, click) {
+    return h("button", {
+      type: "button",
+      text: action,
+      "aria-label": `${action} access for ${whoText(grant.grantee)}, ${patternTitle(grant.pattern)}`,
+      dataset: { fk: grantKey(action.toLowerCase(), grant) },
+      on: { click },
+    });
   }
 
   function answerParts({ principal, channel, verbs, deciding, wider }) {
@@ -231,5 +280,5 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
   });
   el.form.addEventListener("focusin", suggest);
 
-  return { refresh, render, reset };
+  return { refresh, render, reset, leave };
 }

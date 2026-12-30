@@ -4,6 +4,8 @@
 //! Pure: no database and no clock. `docs/permissions.md` is the
 //! specification, and the tests below are its examples.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fmt;
 
 use openboard_api::ActorKind;
@@ -299,7 +301,7 @@ impl Group {
         }
     }
 
-    fn has(self, kind: ActorKind) -> bool {
+    pub(crate) fn has(self, kind: ActorKind) -> bool {
         matches!(
             (self, kind),
             (Group::Agents, ActorKind::Agent)
@@ -665,6 +667,36 @@ pub fn check_remove<'a>(
     authority(grants, issuer, &target.pattern, uncovered, now)
 }
 
+/// Checks that `issuer` may give the grant `id` the verbs `verbs` and the end
+/// `expires_at`. Returns the grant that authorizes it.
+///
+/// The changed grant must pass [`check_add`]. Bringing an active grant's end
+/// forward is a delayed removal, so it must pass [`check_remove`] too.
+pub fn check_change<'a>(
+    grants: &'a [Grant],
+    issuer: &Issuer<'_>,
+    id: &str,
+    verbs: Verbs,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<&'a Grant, GrantError> {
+    let target = grants
+        .iter()
+        .find(|grant| grant.id == id)
+        .ok_or(GrantError::NoSuchGrant)?;
+    let changed = Grant {
+        verbs,
+        expires_at,
+        ..target.clone()
+    };
+    let by = check_add(grants, issuer, &changed, now)?;
+    let sooner = expires_at.is_some_and(|end| target.expires_at.is_none_or(|old| end < old));
+    if sooner && target.is_active(now) {
+        check_remove(grants, issuer, id, now)?;
+    }
+    Ok(by)
+}
+
 /// The grants that make `path` a private channel owned by `creator`, or
 /// why it cannot be one. The caller checks that no channel at or under
 /// `path` exists, and writes these with the channel in one transaction.
@@ -710,33 +742,312 @@ pub fn private_channel(
     ])
 }
 
-/// The patterns at which adding `grant` gives `subject` `read` where it had
-/// none: one per region of the board, each named by its pattern. An
-/// administrator's grant to themselves announces itself there (Z9).
-pub fn opens_reading(grants: &[Grant], subject: &Subject, grant: &Grant, now: i64) -> Vec<Pattern> {
-    let mut after = grants.to_vec();
-    after.push(grant.clone());
-    let mut regions = vec![grant.pattern.clone()];
-    for other in grants {
-        if other.is_active(now)
-            && grant.pattern.contains(&other.pattern)
-            && !regions.contains(&other.pattern)
-        {
-            regions.push(other.pattern.clone());
+/// `now` and each later moment at which one of `grants` ends. No access that
+/// they decide changes between two of them.
+fn moments<'a>(grants: impl Iterator<Item = &'a Grant>, now: i64) -> Vec<i64> {
+    let mut moments: Vec<i64> = grants
+        .filter_map(|grant| grant.expires_at)
+        .filter(|end| *end > now)
+        .collect();
+    moments.push(now);
+    moments.sort_unstable();
+    moments.dedup();
+    moments
+}
+
+/// Whose access a grant to `grantee` is about: the principal itself, a member
+/// of the group with no grant of its own, or for everyone one of each kind.
+pub fn subjects_of(grantee: &Grantee, principal: Option<&Subject>) -> Vec<Subject> {
+    let anyone = |kind| Subject {
+        id: "\0".to_owned(),
+        kind,
+    };
+    match grantee {
+        Grantee::Principal(_) => principal.cloned().into_iter().collect(),
+        Grantee::Group(Group::People) => vec![anyone(ActorKind::Person)],
+        Grantee::Group(Group::Agents) => vec![anyone(ActorKind::Agent)],
+        Grantee::Group(Group::Services) => vec![anyone(ActorKind::Service)],
+        Grantee::Everyone => [ActorKind::Person, ActorKind::Agent, ActorKind::Service]
+            .map(anyone)
+            .to_vec(),
+    }
+}
+
+/// What a change does to one subject's access at the changed pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Effect {
+    pub before: Verbs,
+    pub after: Verbs,
+    /// Somewhere narrower inside the pattern the access afterwards is not
+    /// `after`.
+    pub varies: bool,
+}
+
+/// The grants before and after a change of grants at one pattern, indexed to
+/// judge many subjects.
+///
+/// Only grants at the pattern differ between the two, and every other grant
+/// that matches the pattern as a whole is at it or above it. So a subject's
+/// access changes somewhere exactly when it changes at the pattern itself:
+/// inside a narrower grant of its own or its group, it is the same before and
+/// after.
+#[derive(Debug)]
+pub struct Comparison {
+    probe: String,
+    before: Side,
+    after: Side,
+}
+
+impl Comparison {
+    pub fn new(before: &[Grant], after: &[Grant], pattern: &Pattern) -> Self {
+        Comparison {
+            probe: probe(pattern),
+            before: Side::new(before, pattern),
+            after: Side::new(after, pattern),
         }
     }
-    regions
-        .into_iter()
-        .filter(|region| {
-            let probe = probe(region);
-            !evaluate(grants, subject, &probe, now)
-                .verbs
-                .contains(Verb::Read)
-                && evaluate(&after, subject, &probe, now)
-                    .verbs
-                    .contains(Verb::Read)
+
+    pub fn judge<'a>(&'a self, subject: &'a Subject, now: i64) -> Judged<'a> {
+        let before = self.before.holding(subject);
+        let after = self.after.holding(subject);
+        let moments = moments(before.iter().chain(&after), now);
+        Judged {
+            comparison: self,
+            subject,
+            before,
+            after,
+            moments,
+        }
+    }
+}
+
+/// The grants of one side of a change that can decide access at the changed
+/// pattern or inside it.
+#[derive(Debug)]
+struct Side {
+    /// Those that match the whole pattern, by grantee.
+    at: HashMap<Grantee, Vec<Grant>>,
+    /// Those at narrower patterns, by grantee and pattern.
+    inside: HashMap<Grantee, HashMap<Pattern, Vec<Grant>>>,
+}
+
+impl Side {
+    fn new(grants: &[Grant], pattern: &Pattern) -> Self {
+        let mut places: HashMap<(&Grantee, &Pattern), Vec<&Grant>> = HashMap::new();
+        for grant in grants {
+            if grant.pattern.contains(pattern) || pattern.contains(&grant.pattern) {
+                places
+                    .entry((&grant.grantee, &grant.pattern))
+                    .or_default()
+                    .push(grant);
+            }
+        }
+        let mut side = Side {
+            at: HashMap::new(),
+            inside: HashMap::new(),
+        };
+        for ((grantee, place), mut here) in places {
+            // Of the grants one grantee has at one pattern, one that adds no
+            // verb to those that last longer never matters.
+            here.sort_by_key(|grant| Reverse(grant.expires_at.unwrap_or(i64::MAX)));
+            let mut held = None;
+            here.retain(|grant| {
+                let adds = held.is_none_or(|verbs: Verbs| !verbs.contains_all(grant.verbs));
+                held = Some(held.unwrap_or(Verbs::NONE).union(grant.verbs));
+                adds
+            });
+            let kept = here.into_iter().cloned();
+            if place.contains(pattern) {
+                side.at.entry(grantee.clone()).or_default().extend(kept);
+            } else {
+                side.inside
+                    .entry(grantee.clone())
+                    .or_default()
+                    .insert(place.clone(), kept.collect());
+            }
+        }
+        side
+    }
+
+    /// The grants to `subject` that match the whole pattern.
+    fn holding(&self, subject: &Subject) -> Vec<Grant> {
+        grantees_of(subject)
+            .iter()
+            .filter_map(|grantee| self.at.get(grantee))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether at a narrower pattern `subject` holds other verbs than
+    /// `verbs` at the moment `at`.
+    fn differs_inside(&self, subject: &Subject, at: i64, verbs: Verbs) -> bool {
+        let closest = grantees_of(subject);
+        let active = |grantee, place: &Pattern| {
+            self.inside
+                .get(grantee)
+                .and_then(|places| places.get(place))
+                .into_iter()
+                .flatten()
+                .filter(|grant| grant.is_active(at))
+                .map(|grant| grant.verbs)
+                .reduce(Verbs::union)
+        };
+        closest.iter().enumerate().any(|(n, grantee)| {
+            self.inside.get(grantee).is_some_and(|places| {
+                places.keys().any(|place| {
+                    active(grantee, place).is_some_and(|held| held != verbs)
+                        && closest[..n]
+                            .iter()
+                            .all(|closer| active(closer, place).is_none())
+                })
+            })
         })
+    }
+}
+
+/// The grantees that reach `subject`, closest first.
+fn grantees_of(subject: &Subject) -> Vec<Grantee> {
+    let group = [Group::Agents, Group::People, Group::Services]
+        .into_iter()
+        .find(|group| group.has(subject.kind));
+    std::iter::once(Grantee::Principal(subject.id.clone()))
+        .chain(group.map(Grantee::Group))
+        .chain([Grantee::Everyone])
         .collect()
+}
+
+/// One subject under a [`Comparison`].
+#[derive(Debug)]
+pub struct Judged<'a> {
+    comparison: &'a Comparison,
+    subject: &'a Subject,
+    before: Vec<Grant>,
+    after: Vec<Grant>,
+    /// Now and each later moment at which its access can change.
+    moments: Vec<i64>,
+}
+
+impl Judged<'_> {
+    fn verbs(&self, grants: &[Grant], at: i64) -> Verbs {
+        evaluate(grants, self.subject, &self.comparison.probe, at).verbs
+    }
+
+    fn effect(&self, before: Verbs, after: Verbs, at: i64) -> Effect {
+        Effect {
+            before,
+            after,
+            varies: self
+                .comparison
+                .after
+                .differs_inside(self.subject, at, after),
+        }
+    }
+
+    /// Whether `holds` of the verbs before and after the change, compared at
+    /// the same moment, now or once a grant ends.
+    pub fn ever(&self, holds: impl Fn(Verbs, Verbs) -> bool) -> bool {
+        self.moments
+            .iter()
+            .any(|&at| holds(self.verbs(&self.before, at), self.verbs(&self.after, at)))
+    }
+
+    /// Whether the change gives `read` where there would be none, now or
+    /// once a grant ends. An administrator's change that does so for
+    /// themselves announces itself (Z9).
+    pub fn opens_reading(&self) -> bool {
+        self.ever(|was, is| !was.contains(Verb::Read) && is.contains(Verb::Read))
+    }
+
+    /// Whether the change alters the subject's access, now or later.
+    pub fn affected(&self) -> bool {
+        self.ever(|was, is| was != is)
+    }
+
+    /// The effect of the change at this moment.
+    pub fn now(&self) -> Effect {
+        let now = self.moments[0];
+        self.effect(
+            self.verbs(&self.before, now),
+            self.verbs(&self.after, now),
+            now,
+        )
+    }
+
+    /// Each later moment at which the access without the change or with it
+    /// stops being what it was just before, and the two from then on. A
+    /// moment with no difference on either side of it is left out.
+    pub fn later(&self) -> impl Iterator<Item = (i64, Effect)> + '_ {
+        let pair = |at| (self.verbs(&self.before, at), self.verbs(&self.after, at));
+        let mut last = pair(self.moments[0]);
+        self.moments[1..].iter().filter_map(move |&at| {
+            let (was, is) = pair(at);
+            let (had, has) = std::mem::replace(&mut last, (was, is));
+            let told = (was, is) != (had, has) && (was != is || had != has);
+            told.then(|| (at, self.effect(was, is, at)))
+        })
+    }
+
+    /// What happens to the subject under the grants after the change when the
+    /// one that ends at `end` does. Nothing once it has ended.
+    pub fn ending(&self, end: i64) -> Option<Effect> {
+        (end > self.moments[0]).then(|| {
+            self.effect(
+                self.verbs(&self.after, end - 1),
+                self.verbs(&self.after, end),
+                end,
+            )
+        })
+    }
+}
+
+/// Whether `issuer` could manage grants at `pattern` under `before` and cannot
+/// under `after`, at the same moment, now or once a grant ends.
+pub fn loses_manage(
+    before: &[Grant],
+    after: &[Grant],
+    issuer: &Issuer<'_>,
+    pattern: &Pattern,
+    now: i64,
+) -> bool {
+    let manages = |grants, at| authority(grants, issuer, pattern, Verbs::NONE, at).is_ok();
+    let reaching = before
+        .iter()
+        .chain(after)
+        .filter(|grant| grant.pattern.contains(pattern));
+    moments(
+        reaching.filter(|grant| grant.grantee.applies_to(issuer.subject)),
+        now,
+    )
+    .into_iter()
+    .any(|at| manages(before, at) && !manages(after, at))
+}
+
+/// The moment from which a change at `pattern` leaves nobody managing the
+/// whole board, when somebody otherwise would: `now` if at once. Only grants
+/// to a grantee that `counts` manage anything here.
+pub fn unmanaged_from(
+    before: &[Grant],
+    after: &[Grant],
+    pattern: &Pattern,
+    now: i64,
+    counts: impl Fn(&Grantee) -> bool,
+) -> Option<i64> {
+    let managed_until = |grants: &[Grant]| {
+        grants
+            .iter()
+            .filter(|grant| {
+                grant.pattern == Pattern::Board
+                    && grant.grantee != Grantee::Everyone
+                    && grant.verbs.contains(Verb::GrantManage)
+                    && counts(&grant.grantee)
+            })
+            .map(|grant| grant.expires_at.unwrap_or(i64::MAX))
+            .max()
+            .unwrap_or(i64::MIN)
+    };
+    let from = managed_until(after).max(now);
+    (*pattern == Pattern::Board && managed_until(before) > from).then_some(from)
 }
 
 /// A channel name standing for a channel in `pattern`'s region that no
@@ -790,7 +1101,8 @@ impl fmt::Display for GrantError {
             }
             GrantError::OutlivesAuthority { limit } => write!(
                 f,
-                "the grant that authorizes this expires; the new grant must expire by then ({limit})"
+                "the grant that authorizes this expires; the new grant must expire by then ({})",
+                crate::time::rfc3339_from_ms(*limit)
             ),
             GrantError::NoSuchGrant => f.write_str("no such grant"),
             GrantError::AlreadyReached => f.write_str(
@@ -1103,10 +1415,15 @@ mod tests {
         assert_eq!(access(&grants, &admin, "hr/payroll"), "none");
         let me = table("hr/ admin read").remove(0);
         assert!(check_add(&grants, &issuer(&admin), &me, 0).is_ok());
-        assert_eq!(opens_reading(&grants, &admin, &me, 0), [pattern("hr/")]);
+        let opens = |new: Grant| {
+            let after = [grants.clone(), vec![new]].concat();
+            Comparison::new(&grants, &after, &pattern("hr/"))
+                .judge(&admin, 0)
+                .opens_reading()
+        };
+        assert!(opens(me));
         // A grant to someone else opens nothing for the admin.
-        let them = table("hr/ hr-bot-2 read").remove(0);
-        assert!(opens_reading(&grants, &admin, &them, 0).is_empty());
+        assert!(!opens(table("hr/ hr-bot-2 read").remove(0)));
     }
 
     #[test]
@@ -1289,6 +1606,287 @@ mod tests {
             ",
         );
         assert!(check_remove(&apart, &issuer(&lead), "g1", 0).is_ok());
+    }
+
+    #[test]
+    fn changing_takes_what_adding_the_result_takes() {
+        let grants = table(
+            "
+            build/   lead     read,post,grant.manage
+            build/   w        read
+            ",
+        );
+        let lead = agent("lead");
+        let change = |id, to: &str| {
+            check_change(&grants, &issuer(&lead), id, verbs(to), None, 0).map(|by| by.id.clone())
+        };
+        assert_eq!(change("g1", "read,post"), Ok("g0".to_owned()));
+        assert_eq!(
+            change("g1", "read,delete"),
+            Err(GrantError::NoAuthority {
+                pattern: pattern("build/"),
+                missing: verbs("delete"),
+            })
+        );
+        assert_eq!(change("nope", "read"), Err(GrantError::NoSuchGrant));
+        let closed = table("hr/ everyone none\n * lead all");
+        assert_eq!(
+            check_change(&closed, &issuer(&lead), "g0", verbs("read"), None, 0),
+            Err(GrantError::EveryoneOnlyNone)
+        );
+    }
+
+    #[test]
+    fn bringing_an_end_forward_takes_what_removing_takes() {
+        let grants = table(
+            "
+            *        agents   read,post,delete
+            build/   agents   read             100
+            build/   lead     read,grant.manage
+            ",
+        );
+        let lead = agent("lead");
+        let change = |end, now| {
+            check_change(&grants, &issuer(&lead), "g1", verbs("read"), end, now).map(|_| ())
+        };
+        assert!(matches!(
+            change(Some(50), 0),
+            Err(GrantError::NoAuthority { .. })
+        ));
+        assert_eq!(change(Some(100), 0), Ok(()));
+        assert_eq!(change(Some(200), 0), Ok(()));
+        assert_eq!(change(None, 0), Ok(()));
+        // An expired grant is not removed by ending it sooner.
+        assert_eq!(change(Some(50), 100), Ok(()));
+    }
+
+    #[test]
+    fn a_manager_cannot_extend_the_authority_it_changes() {
+        let grants = table("build/ lead read,grant.manage 1000");
+        let lead = agent("lead");
+        let change = |end| {
+            check_change(
+                &grants,
+                &issuer(&lead),
+                "g0",
+                verbs("read,grant.manage"),
+                end,
+                0,
+            )
+            .map(|_| ())
+        };
+        for end in [None, Some(1001)] {
+            assert_eq!(
+                change(end),
+                Err(GrantError::OutlivesAuthority { limit: 1000 })
+            );
+        }
+        assert_eq!(change(Some(1000)), Ok(()));
+        assert_eq!(change(Some(500)), Ok(()));
+    }
+
+    fn shown(effect: &Effect) -> String {
+        format!("{} > {}", effect.before, effect.after)
+    }
+
+    #[test]
+    fn the_effect_is_the_access_at_the_changed_pattern() {
+        let before = table(
+            "
+            *            a   read,post
+            build/api    b   read
+            build/web/   agents   react
+            ",
+        );
+        let after = [before.clone(), table("build/ a read")].concat();
+        let a = agent("a");
+        let found = Comparison::new(&before, &after, &pattern("build/"))
+            .judge(&a, 0)
+            .now();
+        assert_eq!(shown(&found), "read,post > read");
+        // The group's grant at build/web/ is closer to the channels there.
+        assert!(found.varies);
+    }
+
+    #[test]
+    fn a_group_is_shown_as_a_member_with_no_grant_of_its_own() {
+        let before = table("hr/ everyone none\n hr/ agents read");
+        let after = table("hr/ everyone none");
+        let changed = Comparison::new(&before, &after, &pattern("hr/"));
+        let of = |who| -> Vec<String> {
+            subjects_of(&grantee(who), None)
+                .iter()
+                .map(|subject| shown(&changed.judge(subject, 0).now()))
+                .collect()
+        };
+        assert_eq!(of("agents"), ["read > none"]);
+        assert_eq!(
+            of("everyone"),
+            ["none > none", "read > none", "none > none"]
+        );
+    }
+
+    fn leaves_unmanaged(before: &[Grant], after: &[Grant], pattern: &Pattern, now: i64) -> bool {
+        unmanaged_from(before, after, pattern, now, |_| true).is_some()
+    }
+
+    #[test]
+    fn losing_authority_is_noticed_now_or_when_the_grant_ends() {
+        let grants = table("* boss all\n build/ lead read,grant.manage");
+        let boss = person("boss");
+        let without = &grants[1..];
+        let loses = |after: &[Grant]| {
+            (
+                loses_manage(&grants, after, &issuer(&boss), &Pattern::Board, 0),
+                leaves_unmanaged(&grants, after, &Pattern::Board, 0),
+            )
+        };
+        assert_eq!(loses(without), (true, true));
+        assert_eq!(loses(&grants), (false, false));
+        let mut ending = grants.clone();
+        ending[0].expires_at = Some(100);
+        assert_eq!(loses(&ending), (true, true));
+        let other = [ending.clone(), table("* other grant.manage")].concat();
+        assert!(!leaves_unmanaged(&other, &other, &Pattern::Board, 0));
+        assert!(!leaves_unmanaged(&grants, without, &pattern("build/"), 0));
+        // Another manager only until a later moment.
+        let brief = table("* boss all\n * other all 60");
+        assert!(leaves_unmanaged(&brief, &brief[1..], &Pattern::Board, 0));
+    }
+
+    #[test]
+    fn an_end_leaves_the_board_unmanaged_only_when_it_comes_sooner() {
+        let leaves = |before: &str, after: &str| {
+            leaves_unmanaged(&table(before), &table(after), &Pattern::Board, 10)
+        };
+        // An end where there was none, then brought forward.
+        assert!(leaves("* boss all", "* boss all 100"));
+        assert!(leaves("* boss all 100", "* boss all 50"));
+        // Every manager ends already, and the change only puts that off.
+        assert!(!leaves("* boss all 50", "* boss all 100"));
+        assert!(!leaves("* boss all 50", "* boss all"));
+        // Another manager lasts longer, or less long, than the new end.
+        assert!(!leaves(
+            "* boss all 100\n * other all 200",
+            "* boss all 50\n * other all 200"
+        ));
+        assert!(leaves(
+            "* boss all\n * other all 60",
+            "* boss all 100\n * other all 60"
+        ));
+        // A manager that has already ended does not count.
+        assert!(leaves(
+            "* boss all\n * other all 5",
+            "* boss all 100\n * other all 5"
+        ));
+    }
+
+    #[test]
+    fn a_board_is_unmanaged_from_the_end_of_its_last_manager() {
+        let from = |before: &str, after: &str| {
+            unmanaged_from(&table(before), &table(after), &Pattern::Board, 1, |_| true)
+        };
+        // Ada manages for good and Grace until a day, before each change.
+        for (grace, after, expected) in [
+            (30, "* ada all 7\n * grace all 30", 30),
+            (1, "* ada all 30\n * grace all 1", 30),
+            (10, "* ada read\n * grace all 10", 10),
+            (10, "* grace all 10", 10),
+        ] {
+            let before = format!("* ada all\n * grace all {grace}");
+            assert_eq!(from(&before, after), Some(expected), "{after}");
+        }
+        assert_eq!(
+            from(
+                "* ada all\n * ada read 2\n * grace all 10",
+                "* ada post,grant.manage 30\n * ada read 2\n * grace all 10"
+            ),
+            Some(30)
+        );
+        // At once when nobody else is left, or the others have ended.
+        assert_eq!(from("* ada all", "* ada read"), Some(1));
+        assert_eq!(from("* ada all\n * grace all 1", "* grace all 1"), Some(1));
+        assert_eq!(from("* ada all", "* ada all"), None);
+    }
+
+    #[test]
+    fn a_manager_that_does_not_count_keeps_no_board_managed() {
+        let before = table("* ada all\n * gone all\n * services all");
+        let after = &before[1..];
+        let from = |counts: &dyn Fn(&Grantee) -> bool| {
+            unmanaged_from(&before, after, &Pattern::Board, 1, counts)
+        };
+        assert_eq!(from(&|_| true), None);
+        assert_eq!(from(&|who| *who == grantee("ada")), Some(1));
+    }
+
+    #[test]
+    fn reading_that_starts_or_stops_later_counts() {
+        let boss = person("boss");
+        let before = table("* boss all\n hr/ boss none");
+        let mut after = before.clone();
+        after[1].expires_at = Some(50);
+        let hr = pattern("hr/");
+        let loses = |was: Verbs, is: Verbs| was.contains(Verb::Read) && !is.contains(Verb::Read);
+        let there = Comparison::new(&before, &after, &hr);
+        assert!(there.judge(&boss, 0).opens_reading());
+        assert!(!there.judge(&boss, 0).ever(loses));
+        assert!(Comparison::new(&after, &before, &hr)
+            .judge(&boss, 0)
+            .ever(loses));
+        assert!(there.judge(&boss, 0).affected());
+        assert!(!there.judge(&person("p"), 0).affected());
+        let later = there.judge(&boss, 0).later().next().unwrap();
+        assert_eq!((later.0, shown(&later.1)), (50, "none > all".to_owned()));
+        // A closing grant removed under one that ends.
+        let before = table("* boss all\n ops/ everyone none\n ops/ boss none 50");
+        let after = [before[0].clone(), before[2].clone()];
+        assert!(Comparison::new(&before, &after, &pattern("ops/"))
+            .judge(&boss, 0)
+            .opens_reading());
+    }
+
+    #[test]
+    fn an_ending_grant_says_what_follows_it() {
+        let after = table("* a read,post\n build/ a read 50\n build/api a read");
+        let a = agent("a");
+        let changed = Comparison::new(&after, &after, &pattern("build/"));
+        let found = changed.judge(&a, 0).ending(50).unwrap();
+        assert_eq!(shown(&found), "read > read,post");
+        assert!(found.varies);
+        assert!(changed.judge(&a, 50).ending(50).is_none());
+    }
+
+    #[test]
+    fn an_effect_says_when_a_narrower_grant_differs() {
+        let varies = |grants: &str| {
+            let before = table(grants);
+            let after = [before.clone(), table("* a read")].concat();
+            let a = agent("a");
+            Comparison::new(&before, &after, &Pattern::Board)
+                .judge(&a, 0)
+                .now()
+                .varies
+        };
+        assert!(varies("build/api a post"));
+        assert!(varies("build/api agents post"));
+        assert!(!varies("build/api a read"));
+        assert!(!varies("build/api p post"));
+        // The group's grant there is behind the subject's own.
+        assert!(!varies("build/api a read\n build/api agents post"));
+    }
+
+    #[test]
+    fn grants_that_add_nothing_to_longer_ones_change_no_outcome() {
+        let before = table("* a read 90\n * a read 40\n * a post 60\n * a none 70");
+        let after = [before.clone(), table("* a react")].concat();
+        let a = agent("a");
+        let changed = Comparison::new(&before, &after, &Pattern::Board);
+        for now in [0, 39, 40, 59, 60, 89, 90] {
+            let effect = changed.judge(&a, now).now();
+            assert_eq!(effect.before, evaluate(&before, &a, "x", now).verbs);
+            assert_eq!(effect.after, evaluate(&after, &a, "x", now).verbs);
+        }
     }
 
     #[test]
@@ -1628,6 +2226,115 @@ mod tests {
                         }
                     }
                 }
+            }
+
+            #[test]
+            fn an_authorized_change_gives_only_what_its_issuer_holds(
+                grants in any_grants(),
+                issuer_subject in any_subject(),
+                target in 0usize..10,
+                new_verbs in any_verbs(),
+                end in prop::option::of(1i64..30),
+                channel in path(),
+                now in 0i64..25,
+            ) {
+                let Some(target) = grants.get(target) else { return Ok(()); };
+                let issuer = Issuer { subject: &issuer_subject, ceilings: &[], derived: false };
+                if let Ok(by) = check_change(&grants, &issuer, &target.id, new_verbs, end, now) {
+                    let mut after = grants.clone();
+                    let changed = after.iter_mut().find(|g| g.id == target.id).unwrap();
+                    changed.verbs = new_verbs;
+                    changed.expires_at = end;
+                    for id in IDS {
+                        for kind in [ActorKind::Agent, ActorKind::Person, ActorKind::Service] {
+                            let s = Subject { id: id.into(), kind };
+                            let before = evaluate(&grants, &s, &channel, now).verbs;
+                            let later = evaluate(&after, &s, &channel, now).verbs;
+                            let removal = check_remove(&grants, &issuer, &target.id, now);
+                            let held = removal.map_or(by.verbs, |r| r.verbs.union(by.verbs));
+                            prop_assert!(held.union(before).contains_all(later));
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn comparing_at_the_pattern_tells_every_channel(
+                grants in any_grants(),
+                removed in prop::option::of(0usize..10),
+                (grantee, verbs, end) in (any_grantee(), any_verbs(), prop::option::of(1i64..30)),
+                added in any::<bool>(),
+                subject in any_subject(),
+                pattern in any_pattern(),
+                channel in path(),
+                now in 0i64..25,
+            ) {
+                let mut before = grants.clone();
+                let mut after = grants;
+                // A change removes or adds grants at one pattern only.
+                if let Some(n) = removed.filter(|n| *n < after.len()) {
+                    before[n].pattern = pattern.clone();
+                    after.remove(n);
+                }
+                if added && grantee != Grantee::Everyone {
+                    after.push(Grant {
+                        id: "new".into(),
+                        pattern: pattern.clone(),
+                        grantee,
+                        verbs,
+                        expires_at: end,
+                    });
+                }
+                let comparison = Comparison::new(&before, &after, &pattern);
+                let judged = comparison.judge(&subject, now);
+                let here = probe(&pattern);
+                let at_pattern = |grants: &[Grant], at| evaluate(grants, &subject, &here, at).verbs;
+                let effect = judged.now();
+                prop_assert_eq!(effect.before, at_pattern(&before, now));
+                prop_assert_eq!(effect.after, at_pattern(&after, now));
+                let inside = before
+                    .iter()
+                    .chain(&after)
+                    .map(|grant| &grant.pattern)
+                    .filter(|place| pattern.contains(place) && **place != pattern);
+                prop_assert_eq!(
+                    effect.varies,
+                    inside.clone().any(|place| {
+                        evaluate(&after, &subject, &probe(place), now).verbs != effect.after
+                    })
+                );
+                let channels: Vec<String> = inside
+                    .map(probe)
+                    .chain([channel, here.clone()])
+                    .filter(|channel| pattern.matches(channel))
+                    .collect();
+                let mut differs = false;
+                for at in now..35 {
+                    for channel in &channels {
+                        let was = evaluate(&before, &subject, channel, at).verbs;
+                        let is = evaluate(&after, &subject, channel, at).verbs;
+                        if was != is {
+                            differs = true;
+                            prop_assert_eq!(was, at_pattern(&before, at));
+                            prop_assert_eq!(is, at_pattern(&after, at));
+                        }
+                    }
+                }
+                prop_assert_eq!(judged.affected(), differs);
+                let mut last = (effect.before, effect.after);
+                let mut turns = Vec::new();
+                for at in now + 1..35 {
+                    let pair = (at_pattern(&before, at), at_pattern(&after, at));
+                    if pair != last && (pair.0 != pair.1 || last.0 != last.1) {
+                        turns.push((at, pair));
+                    }
+                    last = pair;
+                }
+                let told: Vec<_> = judged
+                    .later()
+                    .map(|(at, effect)| (at, (effect.before, effect.after)))
+                    .collect();
+                prop_assert_eq!(told, turns);
             }
 
             #[test]

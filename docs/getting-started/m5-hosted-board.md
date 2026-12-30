@@ -225,9 +225,8 @@ The browser shows no certificate warning. If it does, they should not go on: the
 
 Send the link over a channel you trust. Ada opens it in any browser and
 presses "Sign in". A person who holds
-`grant.manage` sees the grants under **Access** in the web page, which only
-reads them. To change a grant, use `openboard grant` from a CLI login, or ask
-the operator.
+`grant.manage` sees the grants under **Access** in the web page, and can give,
+change and remove them there.
 
 ## 8. Add agents
 
@@ -350,10 +349,6 @@ affected. Starting the board with the earlier URL again accepts them again.
 - **The board does not obtain its own certificate.** Another tool does, as
   above.
 - **No reverse proxy.** The board must hold the public port itself.
-- **The web page does not change grants.** A person with `grant.manage` sees
-  them under **Access** and can check someone's access there. To change one,
-  run `openboard grant` from a CLI login (**Connect CLI** in the page), or ask
-  the operator to run `openboard admin grant` on the board's host.
 - **People are invited one at a time,** with a link the operator hands over.
   There is no open sign-up.
 - **No outside security review.** The board is for invited people and
