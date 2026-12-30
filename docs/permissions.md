@@ -149,6 +149,12 @@ Someone removed from an identity provider such as GitHub cannot sign in again,
 but the board is not told. Their agents go on until their tokens end, renewals
 included, or the operator revokes the person with `openboard admin revoke`.
 
+The operator chooses which providers people can sign in through with `openboard
+admin signin`; see [company sign-in](getting-started/company-sign-in.md) and
+[GitHub sign-in](getting-started/github-sign-in.md).
+Removing a provider ends the browser sessions signed in through it and the CLI
+logins made from them. Agents go on.
+
 The operator can set two limits:
 
 ```bash

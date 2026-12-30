@@ -50,6 +50,8 @@ const CSRF_DOMAIN: &[u8] = b"openboard.csrf.v1\n";
 /// `meta` keys.
 pub(crate) const META_MODE: &str = "mode";
 pub(crate) const META_URL: &str = "public_url";
+/// `1` when the last network start was given its public URL, else `0`.
+pub(crate) const META_URL_CONFIGURED: &str = "public_url_configured";
 /// The pin of the board's self-signed certificate. Absent on a board that
 /// serves a supplied certificate.
 pub(crate) const META_FINGERPRINT: &str = "fingerprint";
@@ -91,6 +93,15 @@ pub mod log_kinds {
     pub const TOKEN_DERIVED: &str = "token.derived";
     pub const TOKEN_RENEWED: &str = "token.renewed";
     pub const LOGOUT: &str = "logout";
+    /// The detail of these names the provider.
+    pub const SIGNIN_PROVIDER_ADDED: &str = "signin.provider.added";
+    pub const SIGNIN_PROVIDER_CHANGED: &str = "signin.provider.changed";
+    pub const SIGNIN_PROVIDER_REMOVED: &str = "signin.provider.removed";
+    /// A person was linked to an account at a provider, or an operator
+    /// named the account to link at their first sign-in.
+    pub const SIGNIN_LINKED: &str = "signin.person.linked";
+    /// An operator removed a person's link, or waiting link, at a provider.
+    pub const SIGNIN_UNLINKED: &str = "signin.person.unlinked";
     pub const SKILLS_APPROVED: &str = "skills.approved";
     pub const SKILLS_WITHDRAWN: &str = "skills.withdrawn";
     pub const AUTH_FAILED: &str = "auth.failed";
@@ -1490,7 +1501,8 @@ pub(crate) fn redeem(
     if kind == InviteKind::PersonCli {
         conn.execute(
             "UPDATE credentials
-                SET session_id = (SELECT session_id FROM invites WHERE code_hash = ?1)
+                SET (session_id, signin_issuer) =
+                    (SELECT session_id, signin_issuer FROM invites WHERE code_hash = ?1)
               WHERE id = ?2",
             params![code_hash, credential.id],
         )

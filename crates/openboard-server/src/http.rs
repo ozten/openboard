@@ -53,10 +53,7 @@ use crate::authz::{Action, Authorizer, Principal};
 use crate::chain::hex;
 use crate::grants;
 use crate::identity::MAX_AGENTS_PER_PERSON;
-use crate::identity::{
-    self, log_kinds, session_lookup_hash, token_lookup_hash, AuthOutcome, Credential, InviteKind,
-    LogEntry,
-};
+use crate::identity::{self, log_kinds, session_lookup_hash, Credential, InviteKind, LogEntry};
 use crate::limits::{address_key, Hit, Limits, LogRetention, RateTable, WaiterGuard, Waiters};
 use crate::markdown;
 use crate::names::{self, ChannelSel};
@@ -72,9 +69,10 @@ use crate::Mode;
 
 mod access;
 mod agents_routes;
-mod github_routes;
+mod authenticate;
 mod grants_routes;
 mod presence_routes;
+mod signin_routes;
 mod skills_routes;
 mod tasks;
 mod tokens_routes;
@@ -129,7 +127,8 @@ impl Hub {
 }
 
 pub(crate) struct AppState {
-    github_signin: Option<crate::github_signin::GithubSignIn>,
+    /// The origin helpers sign assertions for.
+    signin_audience: Option<String>,
     store: Store,
     authz: Authorizer,
     hub: Hub,
@@ -141,7 +140,7 @@ pub(crate) struct AppState {
     retention: LogRetention,
     /// Failed enrolment and sign-in attempts per client address.
     joins: RateTable<IpAddr>,
-    github_starts: RateTable<IpAddr>,
+    signin_starts: RateTable<IpAddr>,
     /// Failed authentications per client address.
     auth_failures: RateTable<IpAddr>,
     /// Failure entries written to the security log, over all clients.
@@ -163,7 +162,7 @@ type Shared = Arc<AppState>;
 
 /// What [`router`] is built from.
 pub(crate) struct Parts {
-    pub github_signin: Option<crate::github_signin::GithubSignIn>,
+    pub signin_audience: Option<String>,
     pub store: Store,
     pub authz: Authorizer,
     pub mode: Mode,
@@ -242,7 +241,7 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
     let max_message_chars = parts.max_message_chars;
     let hsts = parts.hsts;
     let state = Arc::new(AppState {
-        github_signin: parts.github_signin,
+        signin_audience: parts.signin_audience,
         store: parts.store,
         authz: parts.authz,
         hub: Hub::default(),
@@ -252,7 +251,7 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         retention: parts.retention,
         requests: RateTable::new(),
         joins: RateTable::new(),
-        github_starts: RateTable::new(),
+        signin_starts: RateTable::new(),
         auth_failures: RateTable::new(),
         failure_log: RateTable::new(),
         failure_log_by_address: RateTable::new(),
@@ -271,10 +270,10 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         .route(LOGIN_PATH, post(web_login))
         .route("/v1/web/cli-invite", post(cli_invite))
         .route(
-            GITHUB_PATH,
-            get(github_routes::enabled).post(github_routes::start),
+            SIGNIN_PATH,
+            get(signin_routes::list).post(signin_routes::start),
         )
-        .route(GITHUB_REDEEM_PATH, post(github_routes::redeem))
+        .route(SIGNIN_REDEEM_PATH, post(signin_routes::redeem))
         .route(SESSION_PATH, get(web_session))
         .route("/v1/whoami", get(whoami))
         .route("/v1/logout", post(logout))
@@ -387,8 +386,8 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
 const HEALTH_PATH: &str = "/v1/health";
 const JOIN_PATH: &str = "/v1/join";
 const LOGIN_PATH: &str = "/v1/web/login";
-const GITHUB_PATH: &str = "/v1/web/github";
-const GITHUB_REDEEM_PATH: &str = "/v1/web/github/redeem";
+const SIGNIN_PATH: &str = "/v1/web/signin";
+const SIGNIN_REDEEM_PATH: &str = "/v1/web/signin/redeem";
 /// Describes the caller's session. It needs a credential like any route.
 const SESSION_PATH: &str = "/v1/web/session";
 
@@ -400,10 +399,10 @@ fn needs_no_token(method: &Method, path: &str) -> bool {
     if path == HEALTH_PATH || path == JOIN_PATH {
         return true;
     }
-    if path == LOGIN_PATH || path == GITHUB_REDEEM_PATH {
+    if path == LOGIN_PATH || path == SIGNIN_REDEEM_PATH {
         return method == Method::POST;
     }
-    if path == GITHUB_PATH {
+    if path == SIGNIN_PATH {
         return method == Method::GET || method == Method::POST;
     }
     if method != Method::GET {
@@ -831,14 +830,19 @@ async fn gate(State(state): State<Shared>, mut request: Request, next: Next) -> 
                 }
             } else {
                 // The page asks this route who is signed in before it
-                // knows whether anyone is. See `authenticate`.
+                // knows whether anyone is. See `authenticate::SessionCookie`.
                 let probe = request.method() == Method::GET && request.uri().path() == SESSION_PATH;
                 let renewing = request.method() == Method::POST
                     && request.uri().path() == openboard_api::tokens::RENEW_PATH;
-                match state
-                    .authenticate(request.headers(), client, probe, renewing, &mut note)
-                    .await
-                {
+                let presented = authenticate::request(
+                    &state,
+                    request.headers(),
+                    client,
+                    probe,
+                    renewing,
+                    &mut note,
+                );
+                match presented.await {
                     Ok((credential, csrf)) => Identity {
                         principal: credential.principal(),
                         credential: Some(credential),
@@ -1028,169 +1032,6 @@ fn session_cookie<'h>(headers: &'h HeaderMap, own: &str) -> Option<&'h str> {
 }
 
 impl AppState {
-    /// Resolves the bearer token, or without an `Authorization` header the
-    /// session cookie, to its credential, and counts the request against
-    /// that credential's rate limit. Returns the credential and, for a
-    /// session, its anti-CSRF token. Every failure is the same `401`,
-    /// except that a client address with too many failures is told to slow
-    /// down.
-    ///
-    /// A request with an `Authorization` header is authenticated by that
-    /// header alone, whatever it holds: the cookie is not looked at, not
-    /// even when the header is unusable.
-    ///
-    /// `probe` is true for `GET /v1/web/session` and for nothing else. The
-    /// web UI asks that route who is signed in every time the page loads,
-    /// and when nobody is, the request carries no credential at all: no
-    /// `Authorization` header and no session cookie of this board. Such a
-    /// request gets the same `401` as any other, but it is not counted as a
-    /// failed authentication and not logged; otherwise people behind one
-    /// address would use up each other's budget by opening the sign-in
-    /// page. It looks nothing up and its answer never varies, not even with
-    /// the state of that budget, so it cannot be used to learn anything. A
-    /// credential that is presented and is wrong is counted on this route
-    /// as on every other.
-    async fn authenticate(
-        self: &Arc<Self>,
-        headers: &HeaderMap,
-        client: Option<IpAddr>,
-        probe: bool,
-        renewing: bool,
-        note: &mut Option<RenewNote>,
-    ) -> ApiResult<(Credential, Option<String>)> {
-        // Text that cannot be a token or a session is refused without a
-        // lookup. A credential is found by its digest, never by comparing
-        // secrets. The two have different shapes, so a token in the cookie
-        // or a session in the header is malformed.
-        let by_header = headers.contains_key(header::AUTHORIZATION);
-        let own_cookie = own_cookie_name(headers);
-        let (presented, lookup) = if by_header {
-            let token = bearer_token(headers);
-            (token, token.and_then(token_lookup_hash))
-        } else {
-            let session = own_cookie
-                .as_deref()
-                .and_then(|own| session_cookie(headers, own));
-            let lookup = session
-                .and_then(session_lookup_hash)
-                .map(|hash| identity::Lookup {
-                    hash,
-                    audience: None,
-                });
-            (session, lookup)
-        };
-        if probe && !by_header && presented.is_none() {
-            return Err(AppError::unauthenticated());
-        }
-        let hash = lookup.as_ref().map(|lookup| lookup.hash.clone());
-        let outcome = match lookup {
-            None => None,
-            Some(lookup) => Some(
-                self.db(move |state| {
-                    state
-                        .store
-                        .authenticate(&lookup, state.limits.last_used_interval, renewing)
-                })
-                .await?,
-            ),
-        };
-        let outcome = match outcome {
-            Some(AuthOutcome::Valid(credential) | AuthOutcome::Expired(credential))
-                if by_header && credential.renewable_at(crate::time::now_ms()) =>
-            {
-                let expired = crate::time::now_ms() >= credential.expires_ms;
-                *note = hash.map(RenewNote::IfDue);
-                Some(if expired && !renewing {
-                    AuthOutcome::Expired(credential)
-                } else {
-                    AuthOutcome::Valid(credential)
-                })
-            }
-            Some(AuthOutcome::Previous(credential, current)) if by_header => Some(if renewing {
-                *note = Some(RenewNote::Repeating(current));
-                AuthOutcome::Valid(credential)
-            } else {
-                *note = Some(RenewNote::Due);
-                AuthOutcome::RefusedOnly(credential)
-            }),
-            other => other,
-        };
-        let (reason, known) = match outcome {
-            // Stays ahead of the failure limiter, or a limited address replays unpunished.
-            Some(AuthOutcome::Replaced(credential, replaced_ms)) => {
-                let id = credential.id.clone();
-                self.db(move |state| state.store.replaced_secret_used(&id, replaced_ms, client))
-                    .await?;
-                ("replaced token", Some(credential))
-            }
-            Some(AuthOutcome::RefusedOnly(credential) | AuthOutcome::Previous(credential, _)) => {
-                ("replaced token", Some(credential))
-            }
-            Some(AuthOutcome::Valid(credential)) => {
-                return match self
-                    .requests
-                    .hit(credential.id.clone(), self.limits.requests_per_minute)
-                {
-                    Hit::Allowed => {
-                        let csrf = match presented {
-                            Some(session) if !by_header => Some(identity::csrf_token(session)),
-                            _ => None,
-                        };
-                        Ok((credential, csrf))
-                    }
-                    Hit::Limited { retry_after, first } => {
-                        if first {
-                            self.log(
-                                log_kinds::RATE_LIMITED,
-                                Some(&credential),
-                                client,
-                                Some("requests"),
-                            )
-                            .await;
-                        }
-                        Err(AppError::rate_limited(retry_after))
-                    }
-                };
-            }
-            Some(AuthOutcome::Expired(credential)) if by_header => {
-                ("expired token", Some(credential))
-            }
-            Some(AuthOutcome::Revoked(credential)) if by_header => {
-                ("revoked token", Some(credential))
-            }
-            Some(AuthOutcome::Expired(credential)) => ("expired session", Some(credential)),
-            Some(AuthOutcome::Revoked(credential)) => ("revoked session", Some(credential)),
-            Some(AuthOutcome::OtherBoard(credential)) => ("token for another board", credential),
-            Some(AuthOutcome::Unknown) if by_header => ("unknown token", None),
-            Some(AuthOutcome::Unknown) => ("unknown session", None),
-            None if presented.is_some() && by_header => ("malformed token", None),
-            None if presented.is_some() => ("malformed session", None),
-            None => ("no token", None),
-        };
-        match self
-            .auth_failures
-            .hit(client_key(client), self.limits.auth_failures_per_minute)
-        {
-            Hit::Allowed => {
-                self.log_failure(log_kinds::AUTH_FAILED, known.as_ref(), client, reason)
-                    .await;
-                Err(AppError::unauthenticated())
-            }
-            Hit::Limited { retry_after, first } => {
-                if first {
-                    self.log_capped(
-                        log_kinds::RATE_LIMITED,
-                        None,
-                        client,
-                        "failed authentication",
-                    )
-                    .await;
-                }
-                Err(AppError::rate_limited(retry_after))
-            }
-        }
-    }
-
     async fn say_if_due(
         self: &Arc<Self>,
         note: Option<RenewNote>,
@@ -3275,6 +3116,9 @@ mod tests {
             (Method::GET, "/v1/health"),
             (Method::POST, "/v1/join"),
             (Method::POST, "/v1/web/login"),
+            (Method::GET, "/v1/web/signin"),
+            (Method::POST, "/v1/web/signin"),
+            (Method::POST, "/v1/web/signin/redeem"),
             (Method::GET, "/"),
             (Method::GET, "/join"),
             (Method::GET, "/assets/app.js"),
@@ -3303,6 +3147,13 @@ mod tests {
             (Method::PUT, "/v1/web/login"),
             (Method::POST, "/v1/web/login/"),
             (Method::GET, "/v1/join/"),
+            (Method::PUT, "/v1/web/signin"),
+            (Method::DELETE, "/v1/web/signin"),
+            (Method::GET, "/v1/web/signin/"),
+            (Method::GET, "/v1/web/signin/redeem"),
+            (Method::POST, "/v1/web/signin/redeem/"),
+            (Method::GET, "/v1/web/signin/corp"),
+            (Method::POST, "/v1/web/signin/corp"),
         ] {
             assert!(!needs_no_token(&method, path), "{method} {path}");
         }

@@ -61,6 +61,14 @@ use crate::Mode;
 
 pub use crate::identity::{log_kinds, PeopleSettings};
 
+mod signin;
+
+pub use signin::{
+    add_signin_provider, link_signin, list_signin_providers, remove_signin_provider,
+    set_signin_provider, unlink_signin, NewSignInProvider, SignInLink, SignInProviderChange,
+    SignInProviderInfo, SignInRemoved, SignInUnlinked,
+};
+
 /// Why an operator function failed.
 #[derive(Debug)]
 pub enum OperatorError {
@@ -93,6 +101,14 @@ pub enum OperatorError {
     BackupNotWritten(PathBuf, String),
     InvalidContact(&'static str),
     ContactNeedsMigration,
+    /// A sign-in provider or link that is not accepted. Holds the reason.
+    SignIn(String),
+    /// No sign-in provider has this name.
+    NoSuchSignInProvider(String),
+    /// A sign-in provider already has this name.
+    SignInProviderExists(String),
+    /// The database is older than sign-in providers.
+    SignInNeedsStart,
     /// The database is older than skill records: start the server on it once.
     SkillsNeedMigration,
     /// The name is a person's. People approve their own agents' skills.
@@ -122,6 +138,16 @@ impl fmt::Display for OperatorError {
                 "this data directory cannot record a contact yet: start this version of the \
                  server on it once first",
             ),
+            OperatorError::SignIn(reason) => f.write_str(reason),
+            OperatorError::NoSuchSignInProvider(name) => {
+                write!(f, "no sign-in provider is named {name}")
+            }
+            OperatorError::SignInProviderExists(name) => {
+                write!(f, "a sign-in provider named {name} exists already")
+            }
+            OperatorError::SignInNeedsStart => {
+                f.write_str("start the board once with this version first")
+            }
             OperatorError::SkillsNeedMigration => f.write_str(
                 "this data directory has no skill records yet: start this version of the \
                  server on it once first",
@@ -550,6 +576,9 @@ fn new_invite(
     let records_contacts = version >= FIRST_CONTACT_SCHEMA;
     if contact.is_some() && !records_contacts {
         return Err(OperatorError::ContactNeedsMigration);
+    }
+    if kind == InviteKind::Person {
+        signin::refuse_waiting_address(&tx, name)?;
     }
     let created = identity::create_invite(
         &tx,

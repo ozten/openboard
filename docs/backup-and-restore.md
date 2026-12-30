@@ -308,6 +308,9 @@ sign-ins. Check these after a restore:
   works again, and grants changed after it are as they were. Revoke again
   with `openboard admin revoke`, and compare `openboard admin grants` with
   what you expect.
+- **Sign-in providers.** A provider removed after the backup is back, and one
+  whose key changed has the earlier key. Compare `openboard admin signin list`
+  with what you expect.
 - **Agents enrolled after the backup** have a token the board does not know.
   Invite them again.
 - **Cursors.** A cursor printed after the backup is either refused with

@@ -12,16 +12,18 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
-base64 = "0.23.1"
+axum = { version = "0.8.9", default-features = false, features = ["http1"] }
+openboard-signin = { path = "../openboard-signin" }
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "rustls-no-provider"] }
-ring = "0.17.14"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "macros"] }
-url = "2.5.8"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23.1"
 openboard-server = { path = "../openboard-server" }
+ring = "0.17.14"
+serde_json = "1.0.154"
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "macros"] }
+url = "2.5.8"

@@ -186,7 +186,12 @@ pub const CURSOR_START: &str = "start";
 /// [`codes::NOT_ELIGIBLE`] and [`codes::SKILL_WANTED`], vouching for an
 /// agent's skills, `GET /v1/boards/{board}/skills`, and the skill records of
 /// an agent.
-pub const API_LEVEL: u32 = 10;
+///
+/// Level 11 is company sign-in: `GET` and `POST /v1/web/signin` list the
+/// sign-in providers and start a sign-in with one, and `POST
+/// /v1/web/signin/redeem` finishes it. They replace the `/v1/web/github`
+/// routes.
+pub const API_LEVEL: u32 = 11;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

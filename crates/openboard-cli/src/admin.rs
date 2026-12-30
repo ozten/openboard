@@ -10,14 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use openboard_api::auth::{CredentialInfo, DEFAULT_TOKEN_TTL_SECS};
 use openboard_api::ActorKind;
 use openboard_server::operator::{
-    self, Backup, BackupKind, InviteOptions, Invited, OperatorError, PersonInvite, PrincipalInfo,
-    UpgradeAction, UpgradeCheck,
+    self, Backup, BackupKind, InviteOptions, Invited, NewSignInProvider, OperatorError,
+    PersonInvite, PrincipalInfo, SignInProviderChange, SignInProviderInfo, UpgradeAction,
+    UpgradeCheck,
 };
 use openboard_server::Mode;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::cli::{AdminCommand, Global, InviteArgs};
+use crate::cli::{AdminCommand, Global, InviteArgs, SigninCommand};
 use crate::error::{codes, Failure};
 use crate::{cli, render, shell_quote, write_stdout};
 use openboard_api::agents::SkillLevel;
@@ -95,6 +96,20 @@ fn failure_of(error: OperatorError, data_dir: &Path) -> Failure {
                  with `openboard admin people --data-dir {dir}`; to revoke one credential, pass \
                  its ID, which starts with `{CREDENTIAL_ID_PREFIX}`"
             )),
+        OperatorError::SignIn(_) => {
+            Failure::usage(message).next("see `openboard admin signin --help`")
+        }
+        OperatorError::NoSuchSignInProvider(_) => {
+            Failure::new(openboard_api::codes::NOT_FOUND, message).next(format!(
+                "list the providers with `openboard admin signin list --data-dir {dir}`"
+            ))
+        }
+        OperatorError::SignInProviderExists(ref name) => Failure::usage(message).next(format!(
+            "change it with `openboard admin signin set {name} --data-dir {dir}`"
+        )),
+        OperatorError::SignInNeedsStart => {
+            Failure::new(codes::OPERATOR_FAILED, message).next(start)
+        }
         OperatorError::NoSuchGrant(_) => Failure::new(openboard_api::codes::NOT_FOUND, message)
             .next(format!(
                 "list the grants and their IDs with `openboard admin grants --data-dir {dir}`"
@@ -430,6 +445,14 @@ fn data_dir_of(command: &AdminCommand) -> PathBuf {
         AdminCommand::Explain(args) => args.data.data_dir.clone(),
         AdminCommand::Access(args) => args.data.data_dir.clone(),
         AdminCommand::PeoplePolicy(args) => args.data.data_dir.clone(),
+        AdminCommand::Signin(command) => match command {
+            SigninCommand::Add(args) => args.data.data_dir.clone(),
+            SigninCommand::Set(args) => args.data.data_dir.clone(),
+            SigninCommand::List(args) => args.data_dir.clone(),
+            SigninCommand::Link(args) => args.data.data_dir.clone(),
+            SigninCommand::Unlink(args) => args.data.data_dir.clone(),
+            SigninCommand::Remove(args) => args.data.data_dir.clone(),
+        },
     }
 }
 
@@ -802,6 +825,184 @@ fn nothing(what: &str, mode: Mode) -> String {
             "no {what}: this is a local board, which has no agents, people, credentials or \
              invites until it is started with `openboard serve --network`"
         ),
+    }
+}
+
+fn read_public_key(path: &Path) -> Result<String, Failure> {
+    std::fs::read_to_string(path)
+        .map(|key| key.trim().to_owned())
+        .map_err(|error| {
+            Failure::usage(format!(
+                "cannot read the public key file {}: {error}",
+                path.display()
+            ))
+        })
+}
+
+fn provider_json(provider: &SignInProviderInfo) -> serde_json::Value {
+    json!({
+        "name": provider.name,
+        "kind": provider.kind,
+        "issuer": provider.issuer,
+        "label": provider.label,
+        "helper_url": provider.helper_url,
+        "session_ttl_secs": provider.session_ttl_secs,
+        "linked_people": provider.linked_people,
+        "waiting_links": provider.waiting_links,
+    })
+}
+
+fn session_ttl(secs: u64) -> String {
+    cli::format_duration(Duration::from_secs(secs))
+}
+
+fn session_count(count: usize) -> String {
+    match count {
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    }
+}
+
+async fn signin(json_output: bool, dir: &Path, command: &SigninCommand) -> Result<(), Failure> {
+    let print = |document: serde_json::Value, human: String| {
+        write_stdout(&if json_output {
+            document.to_string()
+        } else {
+            human
+        })
+    };
+    match command {
+        SigninCommand::Add(args) => {
+            let new = NewSignInProvider {
+                name: args.name.clone(),
+                issuer: args.issuer.clone(),
+                helper_url: args.helper_url.clone(),
+                public_key: read_public_key(&args.public_key)?,
+                label: args.label.clone(),
+                session_ttl_secs: args.session_ttl.map(|ttl| ttl.as_secs()),
+            };
+            let added = operate(dir, move |dir| operator::add_signin_provider(dir, &new)).await?;
+            let human = format!(
+                "added the sign-in provider {}: sessions last {}",
+                added.name,
+                session_ttl(added.session_ttl_secs)
+            );
+            print(provider_json(&added), human)
+        }
+        SigninCommand::Set(args) => {
+            let change = SignInProviderChange {
+                helper_url: args.helper_url.clone(),
+                public_key: args
+                    .public_key
+                    .as_deref()
+                    .map(read_public_key)
+                    .transpose()?,
+                label: args.label.clone(),
+                session_ttl_secs: args.session_ttl.map(|ttl| ttl.as_secs()),
+            };
+            let name = args.name.clone();
+            let changed = operate(dir, move |dir| {
+                operator::set_signin_provider(dir, &name, &change)
+            })
+            .await?;
+            let human = format!(
+                "changed the sign-in provider {}: sessions from now on last {}",
+                changed.name,
+                session_ttl(changed.session_ttl_secs)
+            );
+            print(provider_json(&changed), human)
+        }
+        SigninCommand::List(_) => {
+            let providers = operate(dir, operator::list_signin_providers).await?;
+            let rows: Vec<Vec<String>> = providers
+                .iter()
+                .map(|provider| {
+                    vec![
+                        provider.name.clone(),
+                        render::safe(&provider.label),
+                        session_ttl(provider.session_ttl_secs),
+                        provider.linked_people.to_string(),
+                        provider.waiting_links.to_string(),
+                        provider.issuer.clone(),
+                        provider.helper_url.clone(),
+                    ]
+                })
+                .collect();
+            let human = if rows.is_empty() {
+                "no sign-in providers".to_owned()
+            } else {
+                render::table(
+                    &[
+                        "NAME",
+                        "LABEL",
+                        "SESSIONS LAST",
+                        "LINKED",
+                        "WAITING",
+                        "ISSUER",
+                        "HELPER URL",
+                    ],
+                    &rows,
+                )
+            };
+            print(
+                json!({ "providers": providers.iter().map(provider_json).collect::<Vec<_>>() }),
+                human,
+            )
+        }
+        SigninCommand::Link(args) => {
+            let (person, provider, account) = (
+                args.person.clone(),
+                args.provider.clone(),
+                args.account.clone(),
+            );
+            let link = operate(dir, move |dir| {
+                operator::link_signin(dir, &person, &provider, &account)
+            })
+            .await?;
+            print(
+                json!({
+                    "person": link.person,
+                    "provider": link.provider,
+                    "account": link.account,
+                }),
+                format!(
+                    "{} will be linked to {} at {} when they first sign in with it",
+                    link.person, link.account, link.provider
+                ),
+            )
+        }
+        SigninCommand::Unlink(args) => {
+            let (person, provider) = (args.person.clone(), args.provider.clone());
+            let unlinked = operate(dir, move |dir| {
+                operator::unlink_signin(dir, &person, &provider)
+            })
+            .await?;
+            let ended = session_count(unlinked.sessions.len());
+            print(
+                json!({
+                    "person": unlinked.person,
+                    "provider": unlinked.provider,
+                    "sessions": unlinked.sessions,
+                }),
+                format!(
+                    "unlinked {} from {} and ended {ended}",
+                    unlinked.person, unlinked.provider
+                ),
+            )
+        }
+        SigninCommand::Remove(args) => {
+            let name = args.name.clone();
+            let removed =
+                operate(dir, move |dir| operator::remove_signin_provider(dir, &name)).await?;
+            let ended = session_count(removed.sessions.len());
+            print(
+                json!({ "name": removed.name, "sessions": removed.sessions }),
+                format!(
+                    "removed the sign-in provider {} and ended {ended}",
+                    removed.name
+                ),
+            )
+        }
     }
 }
 
@@ -1283,6 +1484,7 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                 format!("agent tokens last at most: {ttl}\nCLI login: {cli_login} ({means})"),
             )
         }
+        AdminCommand::Signin(command) => signin(json_output, &dir, command).await,
         AdminCommand::Skills(args) => {
             if !args.approve.is_empty() && args.declared_at.is_none() {
                 return Err(Failure::usage(

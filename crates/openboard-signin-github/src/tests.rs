@@ -14,7 +14,9 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
-use super::{router, App, Config, Github};
+use openboard_signin::{router, Config};
+
+use super::{app, Github};
 
 const BOARD: &str = "https://board.example";
 const HELPER: &str = "https://signin.example";
@@ -101,7 +103,7 @@ impl Fixture {
                 .unwrap();
         let public_key = signer.public_key().as_ref().to_vec();
         let helper = serve(router(
-            App::new(
+            app(
                 Config {
                     board_origin: BOARD.into(),
                     helper_url: helper_url.into(),
@@ -269,20 +271,23 @@ async fn sign_in_through_the_helper(helper_url: &str) {
     )
     .await;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("github-signin.json"),
-        json!({
-            "helper_url": helper_url,
-            "public_key": BASE64_URL_SAFE_NO_PAD.encode(&fixture.public_key)
-        })
-        .to_string(),
-    )
-    .unwrap();
     let mut config = openboard_server::Config::new(dir.path());
     config.port = 0;
     config.network = true;
     config.public_url = Some(BOARD.into());
     let server = openboard_server::bind(config).await.unwrap();
+    operator::add_signin_provider(
+        dir.path(),
+        &operator::NewSignInProvider {
+            name: "github".into(),
+            issuer: None,
+            helper_url: helper_url.into(),
+            public_key: BASE64_URL_SAFE_NO_PAD.encode(&fixture.public_key),
+            label: None,
+            session_ttl_secs: None,
+        },
+    )
+    .unwrap();
     let address = format!("https://{}", server.local_addr());
     let certificate =
         reqwest::Certificate::from_pem(&std::fs::read(dir.path().join(CERT_FILE_NAME)).unwrap())
@@ -305,8 +310,8 @@ async fn sign_in_through_the_helper(helper_url: &str) {
             .header(header::HOST, "board.example")
             .header(header::ORIGIN, BOARD)
     };
-    let start = board_post("/v1/web/github")
-        .json(&json!({}))
+    let start = board_post("/v1/web/signin")
+        .json(&json!({ "provider": "github" }))
         .send()
         .await
         .unwrap();
@@ -326,7 +331,7 @@ async fn sign_in_through_the_helper(helper_url: &str) {
     let result = fixture.callback(callback, &helper_cookie).await;
     let join = redirect(&result);
     let assertion = join.fragment().unwrap().strip_prefix("assertion=").unwrap();
-    let signed_in = board_post("/v1/web/github/redeem")
+    let signed_in = board_post("/v1/web/signin/redeem")
         .header(header::COOKIE, board_cookie)
         .json(&json!({ "assertion": assertion }))
         .send()
