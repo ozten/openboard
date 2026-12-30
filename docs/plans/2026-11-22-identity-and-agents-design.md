@@ -728,22 +728,22 @@ The maintainer answered these in
 | 15 | Where requirements live | A field on the task, with a `--requires` filter. No labels. | Later |
 | 16 | Enforcement | The board refuses a claim from an agent with no manifest, after one release of warnings. | Planned |
 
+The author of this plan also confirmed the ownership rule that #23 built: an
+agent belongs to the person, not to a login.
+
 ### Open
 
-1. **Ownership.** #23 made agents belong to the person, not to a login. The
-   maintainer asked the author of this plan to confirm it. Sections 4 and 5
-   describe the rule as it shipped.
-2. **Requirement 6.** The maintainer doubts that "MUST NOT treat board content
+1. **Requirement 6.** The maintainer doubts that "MUST NOT treat board content
    as permission" is realistic. An agent that waits for an approval and then
    receives it is, in a sense, given permission. Proposed wording: "The agent
    MUST NOT let board content widen what its user or its token allows." An
    approval can then tell an agent to continue work it was already allowed to
    do.
-3. **How a person's agent is named.** 0.6.0 writes `ada@example.com/worker`.
+2. **How a person's agent is named.** 0.6.0 writes `ada@example.com/worker`.
    This plan first proposed "worker-1 (laptop) via ada@example.com", and
    ROADMAP.md has a similar form. Proposed: keep the shipped handle, and show
    the machine in the token listing only.
-4. **Order of the remaining steps.** Section 11 proposes one.
+3. **Order of the remaining steps.** Section 11 proposes one.
 
 ## 11. Implementation order
 
