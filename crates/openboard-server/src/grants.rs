@@ -609,9 +609,27 @@ pub fn check_add<'a>(
     now: i64,
 ) -> Result<&'a Grant, GrantError> {
     grant.validate()?;
-    let by = authority(grants, issuer, &grant.pattern, grant.verbs, now)?;
+    check_issue(
+        grants,
+        issuer,
+        &grant.pattern,
+        grant.verbs,
+        grant.expires_at,
+        now,
+    )
+}
+
+pub fn check_issue<'a>(
+    grants: &'a [Grant],
+    issuer: &Issuer<'_>,
+    pattern: &Pattern,
+    verbs: Verbs,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<&'a Grant, GrantError> {
+    let by = authority(grants, issuer, pattern, verbs, now)?;
     if let Some(limit) = by.expires_at {
-        match grant.expires_at {
+        match expires_at {
             Some(end) if end <= limit => {}
             _ => return Err(GrantError::OutlivesAuthority { limit }),
         }
@@ -1416,6 +1434,31 @@ mod tests {
         assert!(check_add(&grants, &issuer(&lead), &new, 0).is_ok());
         // Once the authority has expired, there is none.
         assert!(check_add(&grants, &issuer(&lead), &new, 1000).is_err());
+    }
+
+    #[test]
+    fn authority_and_expiry_are_judged_without_a_grantee() {
+        let grants = table("build/ lead read,grant.manage 1000");
+        let lead = agent("lead");
+        let issue = |at: &str, expires_at| {
+            check_issue(
+                &grants,
+                &issuer(&lead),
+                &pattern(at),
+                verbs("read"),
+                expires_at,
+                0,
+            )
+        };
+        assert_eq!(issue("build/", Some(1000)).unwrap().id, "g0");
+        assert_eq!(
+            issue("build/", None),
+            Err(GrantError::OutlivesAuthority { limit: 1000 })
+        );
+        assert!(matches!(
+            issue("docs/", Some(1000)),
+            Err(GrantError::NoAuthority { .. })
+        ));
     }
 
     #[test]

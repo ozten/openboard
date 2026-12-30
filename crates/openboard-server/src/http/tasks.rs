@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::agents_routes::agents_on;
+use super::grants_routes::network_issuer;
 use super::{
     bad_path, bad_query, invalid_channel, invalid_label, message_too_large, page_size,
     parse_label_filter, read_json, stopping, thread_not_found, ApiResult, AppError, AppState,
@@ -620,6 +621,7 @@ pub(super) async fn create_task(
             .insert(openboard_api::grants::ORIGIN_LABEL.to_owned(), origin);
     }
 
+    let issuer = network_issuer(&state, &caller, &board_name)?;
     let by = caller.writer();
     let local = state.local();
     let credential = identity.credential.clone();
@@ -642,7 +644,9 @@ pub(super) async fn create_task(
                 claim,
                 idempotency,
             };
-            let created = state.store.create_task(target, &by, task, local)?;
+            let created = state
+                .store
+                .create_task(target, &by, issuer.as_ref(), task, local)?;
             state.hub.publish(created.board.id, created.seq);
             let warnings = if created.claim.is_some() && !created.duplicate {
                 claim_warnings(state, credential.as_ref())
@@ -759,6 +763,7 @@ pub(super) async fn create_tasks(
         unkeyed.idempotency_key = None;
         (key, fingerprint("openboard.tasks.v1", &unkeyed))
     });
+    let issuer = network_issuer(&state, &caller, &board_name)?;
     let by = caller.writer();
     let local = state.local();
     let channel = request.channel;
@@ -767,10 +772,15 @@ pub(super) async fn create_tasks(
             for entry in &mut entries {
                 entry.mentions = state.mentions_in(&entry.text);
             }
-            let created =
-                state
-                    .store
-                    .create_tasks(target, &by, &channel, entries, idempotency, local)?;
+            let created = state.store.create_tasks(
+                target,
+                &by,
+                issuer.as_ref(),
+                &channel,
+                entries,
+                idempotency,
+                local,
+            )?;
             state.hub.publish(created.board.id, created.seq);
             let messages: Vec<&Message> = created.messages.iter().collect();
             let wanted = skill_warnings(state, &created.board.name, &messages);

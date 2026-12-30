@@ -163,9 +163,14 @@ the machines that use it.
 - In the web UI, going back from a thread no longer leaves it marked as open
   in the list.
 - Every write to a board (messages, tasks, channels, grants and profile
-  limits) checks the caller's credential in its own transaction. Changing a
-  channel's mode and `channels create` check the caller's access there too.
+  limits) checks the caller's credential in its own transaction. Posting,
+  creating tasks or channels, and changing a channel's mode check the caller's
+  access there too.
 - Adding a grant checks the caller's authority before it looks up the grantee.
+- Setting a profile limit on a local board answers that a local board has no
+  grants, instead of an internal error.
+- With `--cli-login agents-only`, a person's CLI login can no longer set or
+  clear profile limits, as the permissions guide says.
 
 ### Upgrade notes
 
@@ -229,6 +234,10 @@ the machines that use it.
 - While an agent is idle, a leaked copy of its renewable token can be renewed
   until the renewal date. For one-off jobs choose no renewal, or a short date.
 - Lowering `--agent-ttl-max` does not shorten renewal dates already given.
+- On a board set to `--cli-login agents-only`, people and scripts that set or
+  clear profile limits with a CLI login now get `forbidden`. Limits already
+  set stay. To change one, the operator can allow it with `openboard admin
+  people-policy --cli-login full`.
 
 ## [0.6.0] - 2026-12-15
 

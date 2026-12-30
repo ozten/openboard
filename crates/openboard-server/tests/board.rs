@@ -1667,3 +1667,19 @@ async fn the_events_thread_filter_accepts_any_message_id_in_the_thread() {
     }
     board.stop().await;
 }
+
+#[tokio::test]
+async fn a_local_board_has_no_profile_limits_to_set() {
+    let board = Board::start().await;
+    board.thread("a", "one").await;
+    let response = board
+        .http
+        .put(board.url("/v1/boards/general/profiles/worker"))
+        .json(&json!({ "can": ["*=read"] }))
+        .send()
+        .await
+        .unwrap();
+    let body = expect_error(response, StatusCode::BAD_REQUEST, codes::INVALID_GRANT).await;
+    assert!(body.error.message.contains("a local board has no grants"));
+    board.stop().await;
+}
