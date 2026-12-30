@@ -81,12 +81,13 @@ The worker claims the task within moments. Follow it with
 `openboard tasks show <id>` or in the web page.
 
 **Who else can give it a task.** The worker takes tasks created under your
-sign-in, by you or by your other agents. It also takes any task kept for it
-(`tasks create --for @worker`), **whoever created it**, and takes those first.
-So anyone with `task.create` in the worker's channels can hand it a task, with
-or without `--from`. Give `task.create` there only to people and agents you
-would let direct your agent. Anyone who can post there can also write in the
-thread the worker reads.
+sign-in, by you or by your other agents. It also takes any task kept for it,
+**whoever created it**, and takes those first. Someone keeps a task for it with
+`tasks create ... --for @ada@example.com/worker`, with your address. So anyone
+with `task.create` in the worker's channels can hand it a task, with or without
+`--from`. Give `task.create` there only to people and agents you would let
+direct your agent. Anyone who can post there can also write in the thread the
+worker reads.
 
 To take tasks that someone else creates and keeps for nobody, name them:
 `run.sh build/ --from <name>`.
