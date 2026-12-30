@@ -105,7 +105,10 @@ fn paragraph(field: &str, text: &str, max: usize) -> Result<(), String> {
 }
 
 fn check(field: &str, text: &str, max: usize, newlines: bool) -> Result<(), String> {
-    if text.trim().is_empty() {
+    if text
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE0F}'))
+    {
         return Err(format!("{field}: must not be blank"));
     }
     if text.chars().count() > max {
@@ -130,15 +133,25 @@ fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'
             | '\u{200E}'
             | '\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0E}'
             | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
@@ -262,8 +275,39 @@ mod tests {
             '\u{206F}',
             '\u{FEFF}',
             '\u{E0041}',
+            '\u{034F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{180F}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{FE00}',
+            '\u{FE0E}',
+            '\u{FFA0}',
+            '\u{FFF0}',
+            '\u{FFFB}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0000}',
+            '\u{E0FFF}',
         ] {
             refused(|m| m.description = format!("a{c}b"), "description");
+        }
+        let mut emoji = manifest();
+        emoji.name = "\u{2764}\u{FE0F}".to_owned();
+        encode(&emoji).unwrap();
+        for blank in ["\u{200C}", "\u{200D}\u{FE0F}", "\u{200D} \u{200C}"] {
+            refused(|m| m.name = blank.to_owned(), "name");
+            refused(|m| m.description = blank.to_owned(), "description");
+            refused(
+                |m| m.skills[0].tags = vec![blank.to_owned()],
+                "skills[0].tags[0]",
+            );
         }
     }
 }

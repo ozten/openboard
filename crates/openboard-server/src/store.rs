@@ -440,6 +440,7 @@ pub(crate) enum StoreError {
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
     CredentialNotUsable,
+    TooManyAgents,
     /// Another server holds the lock on the data directory.
     DataDirInUse,
     Sqlite(rusqlite::Error),
@@ -461,6 +462,7 @@ impl fmt::Display for StoreError {
             StoreError::Task(error) => write!(f, "task: {error:?}"),
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
             StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
+            StoreError::TooManyAgents => f.write_str("too many agents"),
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
@@ -1200,7 +1202,7 @@ impl Store {
         if !identity::credential_usable(&tx, &parent.id, now)? {
             return Err(StoreError::CredentialNotUsable);
         }
-        let minted = identity::derive(&tx, parent, derivation, now).map_err(StoreError::Other)?;
+        let minted = identity::derive(&tx, parent, derivation, now)?;
         if let Some((_, credential)) = &minted {
             if let (Some(manifest), Some(agent_id)) = (derivation.manifest, &credential.agent_id) {
                 manifests::declare(
