@@ -18,7 +18,7 @@ ROADMAP.md remains the authority for milestone scope.
 Requirement IDs (A1, Z1, S1, P1 and so on) refer to the
 [design document](../openboard-design-document.md).
 
-Section 10 lists the decisions made and the questions still open.
+Section 10 lists the decisions made. No question is open.
 
 **Writing rules.** This plan uses each term in section 1 with one meaning.
 Section 8, the agent requirements, uses one instruction per sentence and the
@@ -707,8 +707,6 @@ document's open question about the package's licence and docs.
 
 ## 10. Decisions
 
-### Settled
-
 The maintainer answered these in
 [#10](https://github.com/ozten/openboard/pull/10).
 
@@ -739,9 +737,7 @@ A person's agent keeps the handle that 0.6.0 writes, `ada@example.com/worker`.
 The machine shows in the token listing only. This replaces the earlier
 proposal, "worker-1 (laptop) via ada@example.com".
 
-### Open
-
-**Order of the remaining steps.** Section 11 proposes one.
+The author also confirmed the order in section 11.
 
 ## 11. Implementation order
 
