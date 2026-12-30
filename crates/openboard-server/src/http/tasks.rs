@@ -17,9 +17,9 @@ use axum::Json;
 use openboard_api::tasks::{
     actions, BatchTask, Claim, ClaimReadyRequest, ClaimReadyResponse, CreateTaskRequest,
     CreateTaskResponse, CreateTasksRequest, CreateTasksResponse, NeedRef, TaskActionRequest,
-    TaskList, TaskResponse, TaskView, TasksQuery, DEFAULT_TASKS_PER_PAGE, MAX_BLOCK_KIND_LEN,
-    MAX_CLAIM_FROM, MAX_CLAIM_LABELS, MAX_LEASE_SECS, MAX_TASKS_PER_BATCH, MAX_TASKS_PER_PAGE,
-    MIN_LEASE_SECS,
+    TaskList, TaskResponse, TaskView, TasksQuery, Warning, DEFAULT_TASKS_PER_PAGE,
+    MAX_BLOCK_KIND_LEN, MAX_CLAIM_FROM, MAX_CLAIM_LABELS, MAX_LEASE_SECS, MAX_TASKS_PER_BATCH,
+    MAX_TASKS_PER_PAGE, MIN_LEASE_SECS,
 };
 use openboard_api::{codes, MAX_WAIT_SECS};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,7 @@ use super::{
 };
 use crate::authz::Action;
 use crate::chain::hex;
+use crate::identity::Credential;
 use crate::names::{self, ChannelSel};
 use crate::presence::ListenKind;
 use crate::store::{
@@ -226,8 +227,41 @@ fn fingerprint<T: serde::Serialize>(domain: &str, request: &T) -> String {
     hex(&hasher.finalize())
 }
 
-fn claim_view(board: &BoardRef, claim: ClaimOut, head: i64) -> Claim {
+fn claim_warnings(state: &AppState, credential: Option<&Credential>) -> Vec<Warning> {
+    let Some(credential) = credential else {
+        return Vec::new();
+    };
+    let can_declare = match state.store.missing_manifest(credential) {
+        Ok(Some(can_declare)) => can_declare,
+        Ok(None) => return Vec::new(),
+        Err(_) => {
+            eprintln!("openboard-server: could not check a claim for a manifest");
+            return Vec::new();
+        }
+    };
+    let (message, next) = if can_declare {
+        (
+            "this agent has no manifest; a later version of the board will refuse its claims",
+            "publish one with `openboard agent declare --file agent.json`",
+        )
+    } else {
+        (
+            "the agent that started this worker has no manifest; a later version of the board \
+             will refuse this worker's claims",
+            "ask that agent or its owner to publish one with \
+             `openboard agent declare --file agent.json`",
+        )
+    };
+    vec![Warning {
+        code: codes::NO_MANIFEST.to_owned(),
+        message: message.to_owned(),
+        next: Some(next.to_owned()),
+    }]
+}
+
+fn claim_view(board: &BoardRef, claim: ClaimOut, head: i64, warnings: Vec<Warning>) -> Claim {
     Claim {
+        warnings,
         task: claim.message,
         epoch: claim.epoch,
         token: claim.token,
@@ -448,7 +482,8 @@ pub(super) async fn create_task(
 
     let by = caller.writer();
     let local = state.local();
-    let created = state
+    let credential = identity.credential.clone();
+    let (created, warnings) = state
         .db(move |state| {
             let brief = match brief {
                 Brief::New { channel, text, .. } => Brief::New {
@@ -468,7 +503,12 @@ pub(super) async fn create_task(
             };
             let created = state.store.create_task(target, &by, task, local)?;
             state.hub.publish(created.board.id, created.seq);
-            Ok(created)
+            let warnings = if created.claim.is_some() && !created.duplicate {
+                claim_warnings(state, credential.as_ref())
+            } else {
+                Vec::new()
+            };
+            Ok((created, warnings))
         })
         .await?;
     let status = if created.duplicate {
@@ -484,7 +524,7 @@ pub(super) async fn create_task(
             cursor: event_cursor(&board.tag, created.seq),
             claim: created
                 .claim
-                .map(|claim| claim_view(&board, claim, created.seq)),
+                .map(|claim| claim_view(&board, claim, created.seq, warnings)),
             duplicate: created.duplicate,
         }),
     ))
@@ -799,6 +839,7 @@ pub(super) async fn claim_ready(
         let (claim_on, by_now) = (board.clone(), by.clone());
         let (channel_now, labels_now, from_now) = (channel.clone(), labels.clone(), from.clone());
         let (claim_state, claim_caller) = (state.clone(), caller.clone());
+        let credential = identity.credential.clone();
         let claimed = state
             .db(move |state| {
                 let can_claim = |channel: &str| {
@@ -823,12 +864,16 @@ pub(super) async fn claim_ready(
                 if let Some(seq) = claimed.as_ref().and_then(|claim| claim.seq) {
                     state.hub.publish(claim_on.id, seq);
                 }
+                let claimed = claimed.map(|claim| {
+                    let warnings = claim_warnings(state, credential.as_ref());
+                    (claim, warnings)
+                });
                 Ok((claimed, head))
             })
             .await?;
-        if let (Some(claim), head) = claimed {
+        if let (Some((claim, warnings)), head) = claimed {
             return Ok(Json(ClaimReadyResponse {
-                claim: Some(claim_view(&board, claim, head)),
+                claim: Some(claim_view(&board, claim, head, warnings)),
             }));
         }
         if Instant::now() >= deadline {
@@ -925,16 +970,18 @@ pub(super) async fn task_action(
 
     if action == actions::CLAIM {
         let on = board.clone();
-        let (claim, head) = state
+        let (claim, head, warnings) = state
             .db(move |state| {
                 let claim = state.store.claim_task(&on, &by, &id, lease)?;
                 if let Some(seq) = claim.seq {
                     state.hub.publish(on.id, seq);
                 }
-                Ok((claim, state.store.head(on.id)?))
+                let head = state.store.head(on.id)?;
+                let warnings = claim_warnings(state, identity.credential.as_ref());
+                Ok((claim, head, warnings))
             })
             .await?;
-        return Ok(Json(claim_view(&board, claim, head)).into_response());
+        return Ok(Json(claim_view(&board, claim, head, warnings)).into_response());
     }
 
     let act = match action.as_str() {
@@ -1005,7 +1052,7 @@ pub(super) async fn task_action(
         })
         .await?;
     if let Some(claim) = changed.claim {
-        return Ok(Json(claim_view(&board, claim, head)).into_response());
+        return Ok(Json(claim_view(&board, claim, head, Vec::new())).into_response());
     }
     Ok(Json(TaskResponse {
         task: changed.message,

@@ -1,8 +1,10 @@
-use super::{error_of, Browser, Net};
+use super::agents::worker;
+use super::{error_of, Browser, Net, MESSAGES};
 use openboard_api::agents::{
     agent_card_path, board_agents_path, AgentCard, AgentOrigin, BoardAgent, BoardAgents,
     DeclaredManifest, MANIFEST_PATH,
 };
+use openboard_api::tasks::{Claim, ClaimReadyResponse, CreateTaskResponse};
 use openboard_api::tokens::{agent_path, TokenMinted, AGENTS_PATH};
 use openboard_api::{codes, ErrorBody};
 use openboard_server::operator::{self, InviteOptions, OperatorError};
@@ -78,6 +80,128 @@ impl Net {
     fn rows(&self) -> i64 {
         self.count("SELECT count(*) FROM agent_manifests")
     }
+}
+
+const TASKS: &str = "/v1/boards/general/tasks";
+const CLAIMING: &str = "build/=read,post,task.create,task.claim";
+
+impl Net {
+    async fn task_call<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        path: &str,
+        body: Value,
+    ) -> T {
+        let response = self
+            .http
+            .post(self.at(&format!("{TASKS}{path}")))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        response.json().await.unwrap()
+    }
+
+    async fn claims_three_ways(&self, token: &str) -> [Claim; 3] {
+        let task = json!({ "channel": "build/api", "text": "work" });
+        self.task_call::<CreateTaskResponse>(token, "", task.clone())
+            .await;
+        let ready: ClaimReadyResponse = self
+            .task_call(token, "/claim", json!({ "channel": "build/" }))
+            .await;
+        let open: CreateTaskResponse = self.task_call(token, "", task.clone()).await;
+        let by_id = self
+            .task_call(token, &format!("/{}/claim", open.task.id), json!({}))
+            .await;
+        let mut claiming = task;
+        claiming["claim"] = json!(true);
+        let created: CreateTaskResponse = self.task_call(token, "", claiming).await;
+        [ready.claim.unwrap(), by_id, created.claim.unwrap()]
+    }
+
+    async fn warnings_of(&self, token: &str) -> Vec<Option<(String, String)>> {
+        let claims = self.claims_three_ways(token).await;
+        claims
+            .into_iter()
+            .map(|claim| {
+                assert!(claim.warnings.len() <= 1);
+                claim.warnings.into_iter().next().map(|warning| {
+                    assert_eq!(warning.code, codes::NO_MANIFEST);
+                    (warning.message, warning.next.unwrap())
+                })
+            })
+            .collect()
+    }
+}
+
+fn assert_warned(warnings: &[Option<(String, String)>], message: &str, next: &str) {
+    for warning in warnings {
+        let (got_message, got_next) = warning.as_ref().expect("a warning");
+        assert!(got_message.starts_with(message), "{got_message}");
+        assert!(got_next.starts_with(next), "{got_next}");
+    }
+}
+
+#[tokio::test]
+async fn a_claim_warns_an_agent_without_a_manifest() {
+    let (board, lead, ada) = Net::people_board().await;
+    board.allow("build/", ADA, "read,post,task.create,task.claim");
+    let mut request = worker();
+    request["can"] = json!([CLAIMING]);
+    let agent = board.mint_as(&ada, request).await;
+    for token in [&agent.token, &lead] {
+        assert_warned(
+            &board.warnings_of(token).await,
+            "this agent has no manifest",
+            "publish one",
+        );
+    }
+
+    let claim = &board.claims_three_ways(&agent.token).await[0];
+    let renewed: Claim = board
+        .task_call(
+            &agent.token,
+            &format!("/{}/renew", claim.task.id),
+            json!({ "epoch": claim.epoch, "token": claim.token }),
+        )
+        .await;
+    assert!(renewed.warnings.is_empty());
+
+    let mut narrower = worker();
+    narrower.as_object_mut().unwrap().remove("profile");
+    narrower["can"] = json!([CLAIMING]);
+    for parent in [&agent.token, &lead] {
+        let response = board.mint_with(parent, narrower.clone()).await;
+        let child: TokenMinted = response.json().await.unwrap();
+        assert_warned(
+            &board.warnings_of(&child.token).await,
+            "the agent that started this worker",
+            "ask that agent or its owner",
+        );
+        board.declared(parent, &manifest("1")).await;
+        assert_eq!(board.warnings_of(&child.token).await, [None, None, None]);
+        assert_eq!(board.warnings_of(parent).await, [None, None, None]);
+    }
+}
+
+#[tokio::test]
+async fn a_claim_by_a_persons_own_login_is_not_warned() {
+    let (board, _, ada) = Net::people_board().await;
+    board.allow("build/", ADA, "read,post,task.create,task.claim");
+    board
+        .post_as(&ada, json!({ "channel": "build/api", "text": "hello" }))
+        .await;
+    let response = board
+        .browser(Method::POST, &MESSAGES.replace("messages", "tasks"), &ada)
+        .json(&json!({ "channel": "build/api", "text": "mine", "claim": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created: CreateTaskResponse = response.json().await.unwrap();
+    assert!(created.claim.unwrap().warnings.is_empty());
 }
 
 #[tokio::test]

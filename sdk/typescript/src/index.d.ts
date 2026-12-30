@@ -394,6 +394,13 @@ export interface ClaimResponse {
   lease_secs: number;
   trust: Trust;
   cursor: string;
+  warnings?: Warning[];
+}
+
+export interface Warning {
+  code: string;
+  message: string;
+  next?: string;
 }
 
 export declare class HeldTask {
@@ -414,6 +421,7 @@ export declare class ClaimedTask extends HeldTask {
   readonly leaseSecs: number;
   readonly trust: Trust;
   readonly cursor: string;
+  readonly warnings: Warning[];
 }
 
 export declare function createTasksInChunks(

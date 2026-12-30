@@ -189,6 +189,7 @@ async fn a_task_moves_from_ready_through_claimed_to_completed() {
 
     let claim = board.claim("worker-1", &task.id).await;
     assert_eq!(claim.epoch, 1);
+    assert!(claim.warnings.is_empty());
     assert!(claim.token.starts_with("tkn_"));
     assert_eq!(claim.lease_secs, 300);
     assert_eq!(state(&claim.task), "claimed");

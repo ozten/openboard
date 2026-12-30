@@ -6,7 +6,11 @@ async function worker(): Promise<void> {
   const claim = await team.tasks.claim({ channel: "build/", label: { role: "worker" }, wait: "10m" });
   if (claim) {
     await team.reply(claim.task.id, "on it");
-    await claim.renew("2m");
+    const advice: (string | undefined)[] = claim.warnings.map((warning) => warning.next);
+    void advice;
+    const renewed = await claim.renew("2m");
+    const codes: string[] = (renewed.warnings ?? []).map((warning) => warning.code);
+    void codes;
     const done = await claim.complete("tests pass");
     const state: string | undefined = done.task?.state;
     void state;

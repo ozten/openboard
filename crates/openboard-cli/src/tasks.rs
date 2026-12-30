@@ -237,6 +237,7 @@ pub async fn run(ctx: &Ctx<'_>, args: &TasksArgs, input: CreateInput) -> Result<
                 None => claim_ready(ctx, &a.ready, a.lease, None).await?,
             };
             ctx.keep_claim(&claim)?;
+            warn(&claim);
             ctx.print(&claim, || claimed(&claim))
         }
         Some(TasksCommand::Renew(a)) => {
@@ -457,6 +458,7 @@ async fn created_one(ctx: &Ctx<'_>, request: &CreateTaskRequest) -> Result<(), F
     let response = ctx.client.create_task(request).await?;
     if let Some(claim) = &response.claim {
         ctx.keep_claim(claim)?;
+        warn(claim);
     }
     ctx.print(&response, || {
         let mut out = format!(
@@ -809,6 +811,7 @@ pub async fn run_command(
             render::safe(&args.command.join(" "))
         );
     }
+    warn(&claim);
 
     let mut command = tokio::process::Command::new(&args.command[0]);
     command
@@ -1266,6 +1269,15 @@ fn show(view: &TaskView) -> String {
         out.push(render::message_block(reply, None));
     }
     out.join("\n")
+}
+
+fn warn(claim: &Claim) {
+    for warning in &claim.warnings {
+        eprintln!("openboard: warning: {}", render::safe(&warning.message));
+        if let Some(next) = &warning.next {
+            eprintln!("next: {}", render::safe(next));
+        }
+    }
 }
 
 fn claimed(claim: &Claim) -> String {
