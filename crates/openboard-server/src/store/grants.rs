@@ -239,7 +239,8 @@ pub(crate) fn list(conn: &Connection, board_id: Option<i64>) -> rusqlite::Result
                 g.created_ms, p.handle
          FROM grants g
          JOIN boards b ON b.id = g.board_id
-         LEFT JOIN principals p ON g.grantee = 'principal:' || p.id
+         LEFT JOIN principals p
+           ON p.id = CASE WHEN g.grantee GLOB 'principal:*' THEN substr(g.grantee, 11) END
          WHERE g.removed_ms IS NULL AND (?1 IS NULL OR g.board_id = ?1)
          ORDER BY g.created_ms, g.rowid",
     )?;
