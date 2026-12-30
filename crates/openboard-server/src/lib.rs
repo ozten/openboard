@@ -124,6 +124,7 @@ pub mod grants;
 mod http;
 mod identity;
 mod limits;
+mod manifest;
 mod markdown;
 mod names;
 pub mod operator;

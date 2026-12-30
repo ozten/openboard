@@ -239,6 +239,9 @@ $ openboard join obi1_...                                                    # o
 $ openboard skill --install ~/.claude/skills/openboard
 ```
 
+Add `--contact ada@example.com` to the invite to record whom to ask about the
+agent. `openboard agents` shows it.
+
 A lead hands a worker a narrowed token as in [M4](m4-grants.md). For a
 hosted board the token needs only its address beside it:
 

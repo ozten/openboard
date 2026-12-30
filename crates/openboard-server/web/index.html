@@ -68,12 +68,19 @@
     <div id="agents-error" class="error" role="alert" hidden></div>
 
     <div id="agents-list-view">
+      <p id="agents-claims" class="hint" hidden>Skills are what an agent says about itself. Nobody has checked them.</p>
       <p id="agents-empty" class="muted" role="status"></p>
       <ul id="agents-list" class="agents-list"></ul>
       <section id="agents-unnamed" aria-labelledby="agents-unnamed-title" hidden>
         <h3 id="agents-unnamed-title">Tokens with no agent</h3>
         <p class="hint">Made before agents had names. Whatever holds one writes as you.</p>
         <ul id="agents-unnamed-list" class="agent-machines"></ul>
+      </section>
+      <section id="agents-others" aria-labelledby="agents-others-title" hidden>
+        <h3 id="agents-others-title"></h3>
+        <p id="agents-others-status" class="muted" role="status"></p>
+        <div id="agents-others-error" class="error" role="alert" hidden></div>
+        <ul id="agents-others-list" class="agents-list"></ul>
       </section>
       <div class="inline-row end">
         <button id="agents-close" type="button">Close</button>
@@ -120,6 +127,16 @@
       <label for="agent-renew">Renews itself for</label>
       <select id="agent-renew" aria-describedby="agent-renew-hint"></select>
       <p id="agent-renew-hint" class="hint"></p>
+
+      <details id="agent-manifest-field">
+        <summary>Paste its manifest (optional)</summary>
+        <label for="agent-manifest" class="visually-hidden">Manifest</label>
+        <textarea id="agent-manifest" rows="8" autocomplete="off" autocapitalize="none" spellcheck="false"
+          aria-describedby="agent-manifest-hint"></textarea>
+        <p id="agent-manifest-hint" class="hint">
+          Leave it empty and the agent can declare its own with <code>openboard agent declare</code>.
+        </p>
+      </details>
 
       <div id="agent-form-error" class="error" role="alert" hidden></div>
       <div class="inline-row end">

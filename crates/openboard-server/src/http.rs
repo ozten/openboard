@@ -70,6 +70,7 @@ use crate::store::{
 use crate::Mode;
 
 mod access;
+mod agents_routes;
 mod github_routes;
 mod grants_routes;
 mod presence_routes;
@@ -289,6 +290,15 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
             get(tokens_routes::list_agents),
         )
         .route("/v1/agents/{agent_id}", delete(tokens_routes::revoke_agent))
+        .route(
+            openboard_api::agents::MANIFEST_PATH,
+            put(agents_routes::declare),
+        )
+        .route("/v1/boards/{board}/agents", get(agents_routes::list))
+        .route(
+            "/v1/boards/{board}/agents/{id}/card",
+            get(agents_routes::card),
+        )
         .route(pages::INDEX_PATH, get(page))
         .route(pages::JOIN_PATH, get(page))
         .route("/assets/{file}", get(asset))

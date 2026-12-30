@@ -230,6 +230,10 @@ export function listAgents() {
   return request("GET", "/v1/agents");
 }
 
+export function listBoardAgents(board) {
+  return request("GET", boardPath(board, "/agents"));
+}
+
 export function mintToken(token) {
   return request("POST", "/v1/tokens", { body: token });
 }

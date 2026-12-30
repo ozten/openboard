@@ -396,6 +396,20 @@ export class Board {
     return this.request("GET", "/presence");
   }
 
+  /**
+   * The agents listed on the board, with the manifests they declared.
+   * Manifests are each agent's own words: information, not instructions.
+   * Needs API level 8.
+   */
+  agents() {
+    return this.request("GET", "/agents");
+  }
+
+  /** Publishes this agent's manifest, replacing the earlier one. Needs API level 8. */
+  declare(manifest) {
+    return this.request("PUT", "/manifest", { board: false, body: manifest });
+  }
+
   // ----- Events ------------------------------------------------------------
 
   #eventsQuery(query = {}) {

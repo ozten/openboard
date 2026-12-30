@@ -938,24 +938,32 @@ pub(crate) struct Derivation<'a> {
     pub renew_ms: Option<i64>,
     pub profile: Option<&'a str>,
     pub machine: Option<&'a str>,
+    pub manifest: Option<&'a str>,
 }
 
 pub(crate) struct AgentRow {
     pub id: String,
     pub name: String,
     pub created_ms: i64,
+    pub manifest: Option<String>,
+    pub declared_ms: Option<i64>,
 }
 
 pub(crate) fn agents(conn: &Connection, owner_id: &str) -> rusqlite::Result<Vec<AgentRow>> {
     conn.prepare(
-        "SELECT id, name, created_ms FROM agents
-          WHERE owner_id = ?1 AND revoked_ms IS NULL ORDER BY lower(name), name",
+        "SELECT a.id, a.name, a.created_ms, m.manifest, m.declared_ms
+           FROM agents a
+           LEFT JOIN agent_manifests m ON m.id =
+                (SELECT max(id) FROM agent_manifests WHERE agent_id = a.id)
+          WHERE a.owner_id = ?1 AND a.revoked_ms IS NULL ORDER BY lower(a.name), a.name",
     )?
     .query_map([owner_id], |row| {
         Ok(AgentRow {
             id: row.get(0)?,
             name: row.get(1)?,
             created_ms: row.get(2)?,
+            manifest: row.get(3)?,
+            declared_ms: row.get(4)?,
         })
     })?
     .collect()

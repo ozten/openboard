@@ -9,6 +9,7 @@
 
 use std::fmt::Write as _;
 
+use openboard_api::agents::{BoardAgents, DeclaredManifest};
 use openboard_api::{
     event_types, ActorKind, BoardList, ChannelList, Event, Message, PostMessageResponse,
     PresenceList, PresenceSeat, PresenceState, Thread, ThreadList,
@@ -298,6 +299,69 @@ pub fn channels(list: &ChannelList, board: &str) -> String {
 
 /// `openboard who`: one line per principal, best first, and with `seats`
 /// one more line per seat.
+pub fn declared(declared: &DeclaredManifest) -> String {
+    let skills: Vec<String> = declared
+        .manifest
+        .skills
+        .iter()
+        .map(|skill| line(&skill.id))
+        .collect();
+    let skills = if skills.is_empty() {
+        "no skills".to_owned()
+    } else {
+        skills.join(", ")
+    };
+    format!("{} declared: {skills}", line(&declared.handle))
+}
+
+pub fn agents(list: &BoardAgents, local: bool) -> String {
+    if list.agents.is_empty() {
+        let who = if local {
+            "\non a local board, `openboard who` shows who has been around"
+        } else {
+            ""
+        };
+        return format!("no agents on this board{who}");
+    }
+    let mut out = String::new();
+    let mut claimed = false;
+    for agent in &list.agents {
+        let answers = match (&agent.owner, &agent.contact) {
+            (Some(owner), _) => format!("acts for {}", line(owner)),
+            (None, Some(contact)) => format!("ask {}", line(contact)),
+            (None, None) => "run by the operator".to_owned(),
+        };
+        let gone = if agent.connected {
+            ""
+        } else {
+            ", not connected"
+        };
+        let _ = writeln!(out, "{}  {answers}{gone}", line(&agent.handle));
+        let Some(manifest) = &agent.manifest else {
+            out.push_str("    no manifest\n");
+            continue;
+        };
+        let first = manifest.description.lines().next().unwrap_or_default();
+        let _ = writeln!(out, "    {}", line(first));
+        let skills: Vec<String> = manifest
+            .skills
+            .iter()
+            .map(|skill| format!("{} ({})", line(&skill.id), line(&skill.name)))
+            .collect();
+        if skills.is_empty() {
+            out.push_str("    no skills\n");
+        } else {
+            claimed = true;
+            let _ = writeln!(out, "    skills: {}", skills.join(", "));
+        }
+    }
+    if claimed {
+        out.push_str("Skills are the agents' own words. Nobody has checked them.\n");
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
 pub fn presence(list: &PresenceList, board: &str, seats: bool) -> String {
     if list.principals.is_empty() {
         return format!(

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::Manifest;
 use crate::auth::CredentialInfo;
 
 /// `GET` lists the derived tokens the caller may revoke; `POST` mints one.
@@ -53,6 +54,8 @@ pub struct NewToken {
     pub machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renew_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Manifest>,
 }
 
 /// A derived token, without its secret.
@@ -82,6 +85,10 @@ pub struct Agent {
     pub name: String,
     pub handle: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Manifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_at: Option<String>,
     pub tokens: Vec<TokenInfo>,
 }
 
