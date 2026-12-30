@@ -136,6 +136,13 @@ the machines that use it.
   which.
 - Minting a token checks the parent credential again in its transaction.
 
+### Fixed
+
+- Every write to a board (messages, tasks, channels, grants and profile
+  limits) checks the caller's credential in its own transaction. Changing a
+  channel's mode and `channels create` check the caller's access there too.
+- Adding a grant checks the caller's authority before it looks up the grantee.
+
 ### Upgrade notes
 
 - If the board has a `github-signin.json`, its settings move into the database

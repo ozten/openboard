@@ -79,6 +79,13 @@ pub(super) fn view(stored: &StoredGrant, now: i64) -> GrantView {
     }
 }
 
+pub(super) fn network_credential(caller: &Caller) -> ApiResult<String> {
+    caller
+        .credential_id
+        .clone()
+        .ok_or_else(|| AppError::internal(&"a network caller without a credential"))
+}
+
 /// The caller as the store checks a grant change on `board`.
 fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
     let authority = caller
@@ -86,6 +93,7 @@ fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
         .as_ref()
         .ok_or_else(|| AppError::internal(&"a network caller without authority"))?;
     Ok(IssuerSpec {
+        credential_id: Some(network_credential(caller)?),
         subject: authority.subject.clone(),
         ceilings: authority.ceilings_for(board),
         derived: authority.derived,
@@ -377,6 +385,7 @@ pub(super) async fn create_channel(
             },
             ceilings: Vec::new(),
             derived: false,
+            credential_id: None,
         },
         Mode::Network => issuer(&caller, &board.name)?,
     };
@@ -440,9 +449,17 @@ pub(super) async fn set_channel_mode(
             .next("`openboard explain <channel>` shows what you hold"));
         }
     }
+    let issuer = match state.mode {
+        Mode::Local => None,
+        Mode::Network => Some(issuer(&caller, &board.name)?),
+    };
     let (board_id, path, intake) = (board.id, request.path.clone(), request.intake);
     let found = state
-        .db(move |state| state.store.set_channel_intake(board_id, &path, intake))
+        .db(move |state| {
+            state
+                .store
+                .set_channel_intake(board_id, issuer.as_ref(), &path, intake)
+        })
         .await?;
     if !found {
         return Err(

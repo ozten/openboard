@@ -97,6 +97,32 @@ async fn a_worker_narrowed_to_a_subtree_sees_and_writes_nothing_else() {
 }
 
 #[tokio::test]
+async fn authority_is_checked_before_the_grantee_is_looked_up() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    let reader = board.enrol("reader").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "reader", "read");
+
+    let mut answers = Vec::new();
+    for who in ["worker", "nobody-by-this-name"] {
+        let response = board.add_grant(&reader, "build/", who, "read").await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        answers.push(response.text().await.unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+    error_of(
+        board
+            .add_grant(&admin, "build/", "nobody-by-this-name", "read")
+            .await,
+        StatusCode::NOT_FOUND,
+        codes::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn granting_needs_authority_that_holds_every_verb_given() {
     let board = Board::closed().await;
     let admin = board.enrol("admin").await;
