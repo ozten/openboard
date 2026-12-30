@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import tls from "node:tls";
 
-import { board } from "../src/index.js";
+import { BoardError, board } from "../src/index.js";
 import { boardFetch } from "../src/transport.js";
 
 function haveOpenssl() {
@@ -63,7 +63,7 @@ function fingerprintOf(cert) {
  * complete HTTP request with a small JSON body.
  */
 async function serve({ key, cert }) {
-  const seen = { bytes: "", handshakes: 0 };
+  const seen = { bytes: "", handshakes: 0, connections: 0 };
   const server = tls.createServer({ key, cert, minVersion: "TLSv1.3" }, (socket) => {
     seen.handshakes += 1;
     let text = "";
@@ -80,6 +80,7 @@ async function serve({ key, cert }) {
     socket.on("error", () => {});
   });
   server.on("tlsClientError", () => {});
+  server.on("connection", () => (seen.connections += 1));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { seen, url: `https://127.0.0.1:${server.address().port}`, close: () => server.close() };
 }
@@ -186,6 +187,91 @@ describe("certificate checks", { skip }, () => {
     } finally {
       server.close();
     }
+  });
+
+  const boundTo = (url) => `obt_${"5e".repeat(32)}_${Buffer.from(url).toString("base64url")}`;
+
+  test("a token for another board is refused before connecting, unless the board is pinned", async () => {
+    const server = await serve(pem.trusted);
+    try {
+      const token = boundTo("https://board.example");
+      const unpinned = [
+        board({ url: server.url, token, fingerprint: undefined }),
+        board({ url: server.url, token, fetch: boardFetch(undefined, { ca: pem.ca }) }),
+        board({ url: server.url, token, fingerprint: fingerprintOf(pem.trusted.cert), fetch: globalThis.fetch }),
+      ];
+      for (const handle of unpinned) {
+        await assert.rejects(handle.me(), (error) => {
+          assert.ok(error instanceof BoardError);
+          assert.equal(error.code, "usage");
+          assert.equal(error.origin, "handle");
+          assert.match(error.message, /https:\/\/board\.example, not https:\/\/127\.0\.0\.1:/);
+          assert.ok(!`${error.message} ${error.hint}`.includes(token));
+          return true;
+        });
+      }
+      await settle();
+      assert.deepEqual(server.seen, { bytes: "", handshakes: 0, connections: 0 });
+      for (const url of [server.url, server.url.replace("https", "HTTPS")]) {
+        const pinned = board({ url, token, fingerprint: fingerprintOf(pem.trusted.cert) });
+        assert.equal((await pinned.me()).actor.handle, "tls/test");
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a url that does not start with http:// or https:// never drops the pin", async () => {
+    const server = await serve(pem.trusted);
+    try {
+      const host = new URL(server.url).host;
+      const fingerprint = fingerprintOf(pem.selfsigned.cert);
+      for (const url of [` https://${host}`, `https:/${host}`, `https:${host}`, `https:\\\\${host}`, "https://"]) {
+        await assert.rejects(async () => board({ url, token: TOKEN, fingerprint }).me(), { code: "usage" }, url);
+      }
+      await settle();
+      assert.equal(server.seen.connections, 0);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("the hint names a fingerprint only when the SDK would check it", async () => {
+    const token = boundTo("https://board.example");
+    const fetch = async () => assert.fail("nothing is sent");
+    await assert.rejects(board({ url: "https://other.example", token, fetch }).me(), (error) => {
+      assert.equal(error.code, "usage");
+      assert.doesNotMatch(error.hint, /fingerprint/i);
+      return true;
+    });
+    await assert.rejects(board({ url: "https://other.example", token, fingerprint: undefined }).me(), {
+      hint: /fingerprint/,
+    });
+  });
+
+  test("a token that names this board in another spelling, or none, is sent", async () => {
+    const server = await serve(pem.trusted);
+    try {
+      for (const token of [boundTo(`${server.url}/`), TOKEN]) {
+        const handle = board({ url: server.url, token, fetch: boardFetch(undefined, { ca: pem.ca }) });
+        assert.equal((await handle.me()).actor.handle, "tls/test");
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a token that names a board is never sent without TLS", async () => {
+    const sent = [];
+    const fetch = async (url) => sent.push(url);
+    const token = boundTo("https://127.0.0.1:7878");
+    for (const options of [{}, { fingerprint: fingerprintOf(pem.trusted.cert), fetch }]) {
+      await assert.rejects(board({ url: "http://127.0.0.1:7878", token, ...options }).me(), {
+        code: "usage",
+        message: /without TLS/,
+      });
+    }
+    assert.deepEqual(sent, []);
   });
 
   test("an https URL with no fingerprint is no longer an error at construction", () => {

@@ -74,6 +74,42 @@ export function seconds(value, what = "duration") {
   return Number(match[1]) * unit;
 }
 
+function tokenAudience(token) {
+  const encoded = /^obt_[^_]*_([A-Za-z0-9_-]{1,684})$/.exec(String(token).trim())?.[1];
+  if (!encoded) {
+    return null;
+  }
+  let url;
+  try {
+    url = atob(encoded.replaceAll("-", "+").replaceAll("_", "/"));
+  } catch {
+    return null;
+  }
+  return url.length <= 512 && /^https:\/\/[!-~]*$/.test(url) ? url : null;
+}
+
+function refuseElsewhere(token, url, { pinned, replacedFetch }) {
+  const named = tokenAudience(token);
+  if (named === null) {
+    return;
+  }
+  const origin = URL.canParse(named) ? new URL(named).origin : named;
+  const secure = url.protocol === "https:";
+  if (secure && (pinned || origin === url.origin)) {
+    return;
+  }
+  throw new BoardError({
+    code: "usage",
+    message: secure
+      ? `the token is for the board at ${origin}, not ${url.origin}, so it is not sent`
+      : `the token is for the board at ${origin} and is never sent without TLS, to ${url.origin}`,
+    hint: replacedFetch
+      ? `set \`url\` (or BOARD_URL) to ${origin}`
+      : `set \`url\` (or BOARD_URL) to ${origin}, or, for the same board under another https:// address, pass its pin as \`fingerprint\` (or set BOARD_FINGERPRINT)`,
+    origin: "handle",
+  });
+}
+
 /** A label filter as the board takes it: `key`, `key=value` or `key=a|b`. */
 function labelFilter(label) {
   if (label == null) {
@@ -129,7 +165,8 @@ function sleep(ms, signal) {
  * - `url` (`BOARD_URL`, else the local default `http://127.0.0.1:7878`)
  * - `name`, the board's name (`BOARD_NAME`, else `general`)
  * - `token` (`BOARD_TOKEN`), sent only once the board's certificate has
- *   been checked
+ *   been checked. One that names another board than `url` is refused at the
+ *   first call, unless `fingerprint` pins the board
  * - `fingerprint` (`BOARD_FINGERPRINT`), for a board with a self-signed
  *   certificate: the certificate is pinned. Without one, an `https://`
  *   board's certificate is checked against the certificate authorities and
@@ -140,7 +177,16 @@ function sleep(ms, signal) {
 export function board(options = {}) {
   const url = (options.url ?? env("BOARD_URL") ?? DEFAULT_URL).replace(/\/+$/, "");
   const fingerprint = options.fingerprint ?? env("BOARD_FINGERPRINT");
-  const https = url.startsWith("https://");
+  const scheme = /^(https?):\/\//i.exec(url)?.[1].toLowerCase();
+  if (!scheme) {
+    throw new BoardError({
+      code: "usage",
+      message: "the board URL must start with http:// or https://",
+      hint: "set `url` (or BOARD_URL) to something like https://board.example or http://127.0.0.1:7878",
+      origin: "handle",
+    });
+  }
+  const https = scheme === "https";
   if (https && !options.fetch && typeof fingerprint === "string" && fingerprint.trim() === "") {
     // An empty pin is a pin that went missing, not a request for the
     // certificate authorities.
@@ -155,6 +201,8 @@ export function board(options = {}) {
     url,
     name: options.name ?? env("BOARD_NAME") ?? DEFAULT_BOARD,
     token: options.token ?? env("BOARD_TOKEN"),
+    pinned: https && !options.fetch && Boolean(fingerprint),
+    replacedFetch: Boolean(options.fetch),
     fetch: options.fetch ?? boardFetch(https ? fingerprint : undefined),
   };
   const profile = options.profile !== undefined ? options.profile : (env("BOARD_AS") ?? env("BOARD_PROFILE") ?? null);
@@ -253,6 +301,7 @@ export class Board {
       let sent;
       if (this.#config.token) {
         sent = await this.#secret();
+        refuseElsewhere(sent, url, this.#config);
         headers.authorization = `Bearer ${sent}`;
       }
       let response;

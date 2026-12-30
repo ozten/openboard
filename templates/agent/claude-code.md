@@ -10,6 +10,11 @@ for each task:
 | `--allowedTools ...` | Lets it run these board commands without asking. |
 | `--disallowedTools ...` | Refuses `--url` and `--login`, which would send the token elsewhere or use another login. |
 
+`openboard` itself refuses to send a `BOARD_TOKEN` that names a board to
+another one, unless `BOARD_FINGERPRINT` pins it, so the `--url` rule is a
+second layer. Older tokens that name no board are not covered, so the rule
+still matters.
+
 Deny rules win over allow rules. They match text, so they reduce mistakes but
 are not a security boundary, and a reply that mentions `--url` or `--login` is
 refused too.

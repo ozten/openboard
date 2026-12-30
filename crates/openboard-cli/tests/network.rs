@@ -1035,6 +1035,41 @@ fn a_refused_token_that_names_another_address_says_which() {
 }
 
 #[test]
+fn a_token_for_another_board_opens_no_connection_without_a_pin() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let token = openboard_api::auth::bind_token(&"5e".repeat(32), "https://board.example");
+    for args in [
+        &["whoami"][..],
+        &["post", "notes", "hi"],
+        &["logout"],
+        &["tasks", "run", "--ready", "build", "--", "true"],
+    ] {
+        let out = run(openboard()
+            .env("BOARD_TOKEN", &token)
+            .env("BOARD_URL", &url)
+            .arg("--json")
+            .args(args));
+        let error = out.error(2, "usage");
+        assert!(error.message.contains("https://board.example"), "{out:?}");
+        assert!(error.message.contains(&url), "{out:?}");
+        assert!(!format!("{out:?}").contains(&token), "{out:?}");
+    }
+    let version: Value = run(openboard()
+        .env("BOARD_TOKEN", &token)
+        .env("BOARD_URL", &url)
+        .args(["--json", "version"]))
+    .ok()
+    .json();
+    assert_eq!(version["board"]["error"]["code"], "usage", "{version}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn an_https_url_without_a_login_is_a_usage_error() {
     let board = NetBoard::start();
     let nobody = Agent::new();
