@@ -341,6 +341,7 @@ pub fn agents(list: &BoardAgents, local: bool) -> String {
             out.push_str("    no manifest\n");
             continue;
         };
+        claimed = true;
         let first = manifest.description.lines().next().unwrap_or_default();
         let _ = writeln!(out, "    {}", line(first));
         let skills: Vec<String> = manifest
@@ -351,12 +352,13 @@ pub fn agents(list: &BoardAgents, local: bool) -> String {
         if skills.is_empty() {
             out.push_str("    no skills\n");
         } else {
-            claimed = true;
             let _ = writeln!(out, "    skills: {}", skills.join(", "));
         }
     }
     if claimed {
-        out.push_str("Skills are the agents' own words. Nobody has checked them.\n");
+        out.push_str(
+            "Descriptions and skills are the agents' own words. Nobody has checked them.\n",
+        );
     }
     out.truncate(out.trim_end().len());
     out

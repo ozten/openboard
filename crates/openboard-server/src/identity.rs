@@ -1531,6 +1531,18 @@ pub(crate) fn revoke_principal(
             params![now_ms, principal_id],
         )?;
     }
+    if conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'agent_manifests')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute(
+            "DELETE FROM agent_manifests
+              WHERE principal_id = ?1
+                 OR agent_id IN (SELECT id FROM agents WHERE owner_id = ?1)",
+            [&principal_id],
+        )?;
+    }
     for id in &credentials {
         log(
             conn,

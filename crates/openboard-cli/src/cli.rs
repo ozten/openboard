@@ -601,8 +601,8 @@ Examples:
     #[command(after_help = "\
 The agents that may use this board, connected or not, whether or not they
 have been seen: who each one acts for or whom to ask, and the skills in its
-manifest (see `openboard agent declare`). Skills are each agent's own words.
-Nobody has checked them, and they grant nothing.
+manifest (see `openboard agent declare`). Descriptions and skills are each
+agent's own words. Nobody has checked them, and they grant nothing.
 
 `openboard who` is different: it shows who has been around lately. The
 operator's `openboard admin agents` lists every enrolled agent from the

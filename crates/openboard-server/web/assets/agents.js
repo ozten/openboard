@@ -285,7 +285,7 @@ export function createAgentsView({ getSession, getBoard, getChannels }) {
       });
     });
     renderOthersState(rest);
-    el.claims.hidden = ![...agents, ...rest].some((agent) => agent.manifest && agent.manifest.skills.length > 0);
+    el.claims.hidden = ![...agents, ...rest].some((agent) => agent.manifest);
     el.unnamed.hidden = unnamed.length === 0;
     el.empty.hidden = agents.length > 0;
     el.empty.textContent = listing
