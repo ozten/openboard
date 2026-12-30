@@ -52,7 +52,8 @@ the machines that use it.
   [docs/permissions.md](docs/permissions.md#skill-levels).
 - **Wanted skills.** `openboard skills` lists the skills in use, and `--wanted`
   those that open tasks ask for and no connected agent has. Creating a task
-  whose requirement nobody meets returns a `skill_wanted` warning. The web page
+  whose requirement nobody meets returns a `skill_wanted` warning. So does one
+  whose requirements no single connected agent has all of. The web page
   shows the wanted list. It holds at most 100 entries.
 - `POST /v1/agents/{id}/skills` and `GET /v1/boards/{board}/skills`. Agent
   listings carry `vouched`, and tasks carry `requires` and `prefers`. API level

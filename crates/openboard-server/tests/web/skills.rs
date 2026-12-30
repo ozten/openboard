@@ -622,6 +622,101 @@ async fn the_board_tells_which_skills_it_wants() {
     assert_eq!(seen.skills.len(), 1);
 }
 
+fn messages(warnings: &[Warning]) -> Vec<&str> {
+    warnings
+        .iter()
+        .map(|warning| {
+            assert_eq!(warning.code, codes::SKILL_WANTED);
+            warning.message.as_str()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_board_tells_when_no_single_agent_has_every_skill() {
+    let (board, lead, ada) = Net::skills_board().await;
+    let rust = board.skilled_agent(&ada, "rust", &["coding/rust"]).await;
+    let ios = board.skilled_agent(&ada, "ios", &["ios-build"]).await;
+    board.vouch(&ada, &rust, &["coding/rust"], &[]).await;
+    board.vouch(&ada, &ios, &["ios-build"], &[]).await;
+    let both = json!({ "requires": ["ios-build", "coding/rust"] });
+    let split = "no single agent on this board has all of: coding/rust:owner, ios-build:owner";
+
+    let created = board.created(&lead, both.clone()).await;
+    assert_eq!(messages(&created.warnings), [split]);
+    assert!(created.warnings[0]
+        .next
+        .as_ref()
+        .unwrap()
+        .contains("split the task"));
+    for one in ["coding/rust", "ios-build"] {
+        let created = board.created(&lead, json!({ "requires": [one] })).await;
+        assert!(created.warnings.is_empty());
+    }
+    let unknown = board
+        .created(
+            &lead,
+            json!({ "requires": ["ios-build", "coding/rust", "docs"] }),
+        )
+        .await;
+    assert_eq!(
+        messages(&unknown.warnings),
+        ["no agent on this board has: docs:owner"]
+    );
+
+    let batch = board
+        .task_post(
+            &lead,
+            "/batch",
+            json!({ "channel": "build/api", "tasks": [
+                { "text": "one", "requires": ["ios-build", "coding/rust"] },
+                { "text": "two", "requires": ["coding/rust", "ios-build"] },
+                { "text": "three", "requires": ["docs"] },
+            ] }),
+        )
+        .await;
+    assert_eq!(batch.status(), StatusCode::CREATED);
+    let batch: CreateTasksResponse = batch.json().await.unwrap();
+    assert_eq!(
+        messages(&batch.warnings),
+        ["no agent on this board has: docs:owner", split]
+    );
+
+    board.vouch(&ada, &ios, &[], &["ios-build"]).await;
+    let at_owner = board.created(&lead, both.clone()).await;
+    assert_eq!(
+        messages(&at_owner.warnings),
+        ["no agent on this board has: ios-build:owner"]
+    );
+    let at_self = board
+        .created(
+            &lead,
+            json!({ "requires": ["coding/rust:self", "ios-build:self"] }),
+        )
+        .await;
+    assert_eq!(
+        messages(&at_self.warnings),
+        ["no single agent on this board has all of: coding/rust:self, ios-build:self"]
+    );
+
+    let all = board
+        .skilled_agent(&ada, "all", &["coding/rust", "ios-build"])
+        .await;
+    board
+        .vouch(&ada, &all, &["coding/rust", "ios-build"], &[])
+        .await;
+    board.vouch(&ada, &ios, &["ios-build"], &[]).await;
+    let met = board.created(&lead, both.clone()).await;
+    assert!(met.warnings.is_empty());
+
+    board.sql(&format!(
+        "UPDATE credentials SET expires_ms = 0 WHERE agent_id = '{}'",
+        all.id
+    ));
+    let gone = board.created(&lead, both).await;
+    assert_eq!(messages(&gone.warnings), [split]);
+}
+
 #[tokio::test]
 async fn a_local_board_checks_nobody() {
     let board = Net::start_as(false, |_| {}).await;
