@@ -29,7 +29,7 @@ openboard-api = { path = "../openboard-api" }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 ring = "0.17.14"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -42,7 +42,7 @@ url = "2.5.8"
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util"] }
