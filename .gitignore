@@ -26,3 +26,9 @@ rustc-ice-*.txt
 
 # A local board started from the repository root
 .openboard/
+
+# Lint and browser tests
+node_modules/
+test-results/
+playwright-report/
+browser-tests/screenshots/
