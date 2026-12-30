@@ -82,3 +82,82 @@ test("a person does not see a channel they have no grant on", async ({ page, pag
   await expect(page.getByText("This thread does not exist on this board.")).toBeVisible();
   await expect(page.getByText("Salaries are attached")).toHaveCount(0);
 });
+
+const UNCHECKED = "Descriptions and skills are what an agent says about itself. Nobody has checked them.";
+
+async function openAgents(page) {
+  await page.getByRole("button", { name: "Agents", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Connect an agent" })).toBeEnabled();
+  return dialog;
+}
+
+test("the Agents window shows what other agents say, marked as unchecked", async ({ page, pageErrors, networkBoard }) => {
+  const bot = await networkBoard.agent("bot");
+  await networkBoard.grant("team/", "bot");
+  await signIn(page, pageErrors, networkBoard);
+
+  let dialog = await openAgents(page);
+  const others = dialog.getByRole("region", { name: "Other agents on general" });
+  await expect(others.getByRole("listitem").filter({ hasText: "bot" })).toContainText(
+    "It has not said what it can do yet.",
+  );
+  await expect(dialog.getByText(UNCHECKED)).toBeHidden();
+
+  const description = '<img src=x onerror="alert(1)"> <b>Reviews builds</b>';
+  const declared = await bot.declare({ name: "bot", version: "1", description, skills: [] });
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(dialog).toBeHidden();
+  dialog = await openAgents(page);
+
+  const item = others.getByRole("listitem").filter({ hasText: declared.handle });
+  await expect(item.getByText(declared.handle, { exact: true })).toBeVisible();
+  await expect(item.getByText(description, { exact: true })).toBeVisible();
+  await expect(item.locator("img, b")).toHaveCount(0);
+  await expect(item.getByRole("list", { name: "Skills" })).toHaveCount(0);
+  await expect(dialog.getByText(UNCHECKED)).toBeVisible();
+  await shot(page, "agents-unchecked");
+});
+
+test("a pasted manifest shows on the agent", async ({ page, pageErrors, networkBoard }) => {
+  await signIn(page, pageErrors, networkBoard);
+  const sent = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/v1/tokens") {
+      sent.push(request.postDataJSON());
+    }
+  });
+
+  const dialog = await openAgents(page);
+  await dialog.getByRole("button", { name: "Connect an agent" }).click();
+  const form = dialog.getByRole("form", { name: "Connect an agent" });
+  await form.getByRole("textbox", { name: "Agent name" }).fill("worker");
+  await form.getByRole("textbox", { name: "Machine" }).fill("laptop");
+  await form.getByRole("textbox", { name: /^Channels on the board/ }).fill("team/");
+  await form.getByText("Paste its manifest (optional)").click();
+  const field = form.getByRole("textbox", { name: "Manifest" });
+
+  await field.fill('["not", "an", "object"]');
+  await form.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(form.getByRole("alert")).toContainText("The manifest is not a JSON object.");
+  await expect(field).toBeFocused();
+  expect(sent).toEqual([]);
+
+  const manifest = {
+    name: "worker",
+    version: "1",
+    description: "Builds and tests the project.",
+    skills: [{ id: "run-tests", name: "Run the tests", description: "Runs the test suite." }],
+  };
+  await field.fill(JSON.stringify(manifest));
+  await form.getByRole("button", { name: "Connect", exact: true }).click();
+  await dialog.getByRole("button", { name: "Done" }).click();
+  expect(sent).toHaveLength(1);
+  expect(sent[0].manifest).toEqual(manifest);
+
+  const skills = dialog.getByRole("list", { name: "Skills" });
+  await expect(skills.getByText("Run the tests", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(manifest.description)).toBeVisible();
+  await expect(dialog.getByText(UNCHECKED)).toBeVisible();
+  await shot(page, "agents-own-manifest");
+});
