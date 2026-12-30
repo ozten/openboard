@@ -1,0 +1,337 @@
+import { channels, expect, expectLive, openLink, shot, test, threadList } from "./fixtures.js";
+
+const ADA = "ada@example.com";
+const GRACE = "grace@example.com";
+const PREVIEW = "/v1/boards/general/grants/preview";
+
+const pane = (page) => threadList(page);
+const group = (page, title) => pane(page).getByRole("region", { name: title, exact: true });
+const row = (page, title, who) => group(page, title).getByRole("listitem").filter({ hasText: who });
+const form = (page) => pane(page).getByRole("form", { name: /^(Give|Change) access$/ });
+const who = (page) => form(page).getByRole("combobox", { name: "Who" });
+const channel = (page) => form(page).getByRole("combobox", { name: "Channel" });
+const can = (page) => form(page).getByRole("combobox", { name: "Can" });
+const until = (page) => form(page).getByRole("combobox", { name: "Until" });
+const save = (page) => form(page).getByRole("button", { name: "Save", exact: true });
+const confirmation = (page) => pane(page).getByRole("group", { name: "Confirm", exact: true });
+const removal = (page) => pane(page).getByRole("group", { name: "Confirm removal" });
+const saved = (page) => pane(page).getByRole("status").filter({ hasText: /^Access saved\.$/ });
+const changedMeanwhile = (page) => pane(page).getByText("That grant changed meanwhile.");
+
+async function openAccess(page, pageErrors, board, grants) {
+  const link = await board.signInLink(ADA);
+  const ids = [];
+  for (const [pattern, grantee, verbs] of grants) {
+    ids.push(JSON.parse(await board.grant(pattern, grantee, verbs, ["--json"])).id);
+  }
+  pageErrors.allow(401, "/v1/web/session");
+  await openLink(page, link);
+  await expectLive(page);
+  await channels(page).getByRole("link", { name: "Access", exact: true }).click();
+  await expect(pane(page).getByRole("button", { name: "Give access" })).toBeVisible();
+  return ids;
+}
+
+async function give(page, name, path, preset) {
+  await pane(page).getByRole("button", { name: "Give access" }).click();
+  await who(page).fill(name);
+  if (path === "*") {
+    await form(page).getByRole("radio", { name: "Whole board" }).check();
+  } else {
+    await channel(page).fill(path);
+  }
+  await can(page).selectOption(preset);
+}
+
+async function dark(page, name) {
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await shot(page, name);
+  await page.emulateMedia({ colorScheme: "light" });
+}
+
+test("access is given, changed and removed, each with its effect shown first", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["*", GRACE, "read,post"],
+  ]);
+
+  await give(page, GRACE, "build", "Read only");
+  await expect(form(page)).toContainText(
+    `In build and everything under it, ${GRACE} can now: read, post. After this change: read.`,
+  );
+  await expect(save(page)).toBeEnabled();
+  await save(page).scrollIntoViewIfNeeded();
+  await shot(page, "change-access-form");
+  await dark(page, "change-access-form-dark");
+  await save(page).click();
+
+  await expect(saved(page)).toBeVisible();
+  await expect(form(page)).toBeHidden();
+  const added = row(page, "build and everything under it", GRACE);
+  await expect(added).toContainText("Read only");
+
+  await added.getByRole("button", { name: `Change access for ${GRACE}, build and everything under it` }).click();
+  await expect(form(page)).toContainText(`Who: ${GRACE}`);
+  await expect(form(page)).toContainText("Where: build and everything under it");
+  await expect(can(page)).toHaveValue("Read only");
+  await expect(until(page)).toHaveValue("keep");
+  await expect(form(page)).toContainText(`This changes nothing for ${GRACE} there.`);
+  await can(page).selectOption("Custom");
+  await expect(form(page).getByRole("checkbox", { name: "read", exact: true })).toBeChecked();
+  await form(page).getByRole("checkbox", { name: "react" }).check();
+  await until(page).selectOption("7");
+  await expect(form(page)).toContainText("After this change: read, react.");
+  await expect(form(page)).toContainText("The grant will end 7 days after you save.");
+  await save(page).click();
+
+  await expect(saved(page)).toBeVisible();
+  await expect(added).toContainText("read, react");
+  await expect(added).toContainText("Until ");
+
+  const remove = added.getByRole("button", { name: `Remove access for ${GRACE}, build and everything under it` });
+  await remove.click();
+  await expect(removal(page)).toContainText(`${GRACE} can now: read, react. After this change: read, post.`);
+  await expect(removal(page).getByRole("button", { name: "Remove", exact: true })).toBeInViewport();
+  await shot(page, "change-access-remove");
+  await removal(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(removal(page)).toHaveCount(0);
+  await expect(remove).toBeFocused();
+  await remove.click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+
+  await expect(saved(page)).toBeVisible();
+  await expect(group(page, "build and everything under it")).toHaveCount(0);
+});
+
+test("a grant that is already there is changed, not added twice", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["build/", "agents", "read"],
+  ]);
+
+  await give(page, "All agents", "build/", "Take part");
+  await until(page).selectOption("30");
+  await expect(form(page)).toContainText("All agents already has a grant there.");
+  await expect(save(page)).toBeDisabled();
+  await form(page).getByRole("button", { name: "Change that grant" }).click();
+
+  await expect(form(page)).toContainText("Who: All agents");
+  await expect(can(page)).toHaveValue("Take part");
+  await expect(until(page)).toHaveValue("30");
+  await expect(form(page)).toContainText("agents with no grant of their own can now: read.");
+  await save(page).click();
+  await expect(saved(page)).toBeVisible();
+  await expect(group(page, "build and everything under it").getByRole("listitem")).toHaveCount(1);
+});
+
+test("everyone can only be given no access, and a name with a slash is refused", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+
+  await give(page, "reviewer/nightly", "build", "Read only");
+  await expect(form(page).getByRole("alert")).toHaveText("Type the agent's name without the profile, reviewer.");
+  await expect(save(page)).toBeDisabled();
+
+  await who(page).fill("Everyone");
+  await expect(can(page)).toHaveValue("No access");
+  await expect(can(page).locator("option[value='Read only']")).toBeDisabled();
+  await expect(until(page).locator("option[value='7']")).toBeDisabled();
+  await expect(form(page)).toContainText("services with no grant of their own");
+  await save(page).click();
+  await expect(row(page, "build and everything under it", "Everyone")).toContainText("No access");
+});
+
+test("a manager of one area is refused beyond what they hold", async ({ page, pageErrors, networkBoard }) => {
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "read"],
+    ["build/", ADA, "read,post,grant.manage"],
+  ]);
+
+  pageErrors.allow(403, PREVIEW);
+  await give(page, GRACE, "build/api", "Manage");
+  await expect(form(page).getByRole("alert")).toContainText("you do not hold");
+  await expect(form(page).getByRole("alert")).toContainText("at build/api");
+  await expect(save(page)).toBeDisabled();
+
+  await can(page).selectOption("Read only");
+  await expect(form(page).getByRole("alert")).toHaveCount(0);
+  await expect(save(page)).toBeEnabled();
+});
+
+test("removing one's own right to manage takes a second confirmation", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["*", "people", "read"],
+  ]);
+
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Change access/ }).click();
+  await can(page).selectOption("Read only");
+  await save(page).click();
+  await expect(confirmation(page)).toContainText("You will no longer be able to manage access there.");
+  await expect(confirmation(page)).toContainText("Nobody will manage the whole board.");
+  await expect(confirmation(page)).toContainText("Only the operator can restore it, on the server.");
+  await confirmation(page).getByRole("button", { name: "Back" }).click();
+  await expect(confirmation(page)).toBeHidden();
+  await form(page).getByRole("button", { name: "Cancel" }).click();
+
+  await row(page, "Whole board", ADA).getByRole("button", { name: /^Remove access/ }).click();
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(removal(page)).toContainText("Nobody will manage the whole board.");
+  await expect(removal(page).getByRole("button", { name: "Yes, remove" })).toBeInViewport();
+  await shot(page, "change-access-lockout");
+  await removal(page).getByRole("button", { name: "Yes, remove" }).click();
+
+  await expect(saved(page)).toBeVisible();
+  await expect(pane(page).getByText("You do not manage access on this board.")).toBeVisible();
+  await expect(channels(page).getByRole("link", { name: "Access", exact: true })).toBeHidden();
+});
+
+test("giving oneself a channel says that a notice will be posted", async ({ page, pageErrors, networkBoard }) => {
+  const bot = await networkBoard.agent("bot");
+  await networkBoard.grant("*", "bot");
+  await bot.post("hr/pay", "Payroll");
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["hr/", "everyone", "none"],
+  ]);
+
+  await give(page, ADA, "hr", "Read only");
+  await save(page).click();
+  await expect(confirmation(page)).toContainText("A notice naming you will be posted in the channels you open.");
+  await confirmation(page).getByRole("button", { name: "Yes, save" }).click();
+
+  await expect(saved(page)).toBeVisible();
+  await expect(channels(page).getByRole("link", { name: /hr\/pay/ })).toBeVisible();
+});
+
+test("a grant changed by the operator meanwhile is not overwritten", async ({ page, pageErrors, networkBoard }) => {
+  const [, first, second] = await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["docs/", "agents", "read"],
+    ["ops/", "agents", "read"],
+  ]);
+
+  await row(page, "docs and everything under it", "All agents").getByRole("button", { name: /^Change/ }).click();
+  await can(page).selectOption("Take part");
+  await expect(save(page)).toBeEnabled();
+  await networkBoard.ungrant(first);
+  pageErrors.allow(404, `/v1/boards/general/grants/${first}`);
+  await save(page).click();
+  await expect(changedMeanwhile(page)).toBeVisible();
+  await expect(form(page)).toBeHidden();
+  await expect(group(page, "docs and everything under it")).toHaveCount(0);
+
+  await row(page, "ops and everything under it", "All agents").getByRole("button", { name: /^Remove/ }).click();
+  await expect(removal(page).getByRole("button", { name: "Remove", exact: true })).toBeEnabled();
+  await networkBoard.ungrant(second);
+  pageErrors.allow(404, `/v1/boards/general/grants/${second}`);
+  await removal(page).getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(changedMeanwhile(page)).toBeVisible();
+  await expect(group(page, "ops and everything under it")).toHaveCount(0);
+});
+
+test("the minute refresh keeps an open form, and says when its grant is gone", async ({
+  page,
+  pageErrors,
+  networkBoard,
+}) => {
+  await page.clock.install();
+  const [, id] = await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["docs/", "agents", "read"],
+  ]);
+  await row(page, "docs and everything under it", "All agents").getByRole("button", { name: /^Change/ }).click();
+  await can(page).selectOption("Take part");
+  await page.clock.runFor(500);
+  await expect(save(page)).toBeEnabled();
+  await can(page).focus();
+
+  await networkBoard.grant("ops/", "agents", "read");
+  await page.clock.fastForward(61_000);
+  await expect(group(page, "ops and everything under it")).toBeVisible();
+  await page.clock.runFor(500);
+  await expect(can(page)).toHaveValue("Take part");
+  await expect(can(page)).toBeFocused();
+
+  await networkBoard.ungrant(id);
+  await page.clock.fastForward(61_000);
+  await expect(form(page)).toContainText("This grant changed or was removed meanwhile.");
+  await expect(save(page)).toBeDisabled();
+});
+
+test("a save the board does not confirm is not sent again", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  let sent = 0;
+  await page.route("**/v1/boards/general/grants", async (route) => {
+    if (route.request().method() !== "POST") {
+      return route.fallback();
+    }
+    sent += 1;
+    await route.fetch();
+    await route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "The board is busy." } } });
+  });
+
+  await give(page, "All agents", "docs", "Read only");
+  pageErrors.allow(503, "/v1/boards/general/grants");
+  await save(page).click();
+
+  await expect(form(page).getByRole("alert")).toContainText("Check the list before you try again.");
+  await expect(form(page)).toContainText("All agents already has a grant there.");
+  await expect(group(page, "docs and everything under it").getByRole("listitem")).toHaveCount(1);
+  await expect(save(page)).toBeDisabled();
+  expect(sent).toBe(1);
+});
+
+test("leaving the view closes the form", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  await give(page, "All agents", "docs", "Read only");
+  await channels(page).getByRole("link", { name: "Tasks" }).click();
+  await channels(page).getByRole("link", { name: "Access", exact: true }).click();
+  await expect(form(page)).toBeHidden();
+  await pane(page).getByRole("button", { name: "Give access" }).click();
+  await expect(who(page)).toHaveValue("");
+});
+
+test("on a phone the form and its effect fit the screen", async ({ page, pageErrors, networkBoard }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await networkBoard.signInLink(GRACE);
+  await openAccess(page, pageErrors, networkBoard, [
+    ["*", ADA, "all"],
+    ["*", GRACE, "read,post"],
+  ]);
+
+  await give(page, GRACE, "build", "Read only");
+  await expect(save(page)).toBeEnabled();
+  await save(page).scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await shot(page, "change-access-form-phone");
+  await can(page).selectOption("Custom");
+  await expect(save(page)).toBeEnabled();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await save(page).click();
+  await expect(saved(page)).toBeVisible();
+});
+
+test("names and channels are shown as text", async ({ page, pageErrors, networkBoard }) => {
+  await openAccess(page, pageErrors, networkBoard, [["*", ADA, "all"]]);
+  const markup = "<img src=x onerror=alert(1)>";
+
+  pageErrors.allow(400, PREVIEW);
+  await give(page, markup, "build", "Read only");
+  await expect(form(page).getByRole("alert")).toContainText("not an agent's name");
+  await expect(save(page)).toBeDisabled();
+  await who(page).fill("All agents");
+  pageErrors.allow(400, PREVIEW);
+  await channel(page).fill(markup);
+  await expect(form(page).getByRole("alert")).toContainText("invalid pattern");
+  await expect(pane(page).locator("img")).toHaveCount(0);
+});

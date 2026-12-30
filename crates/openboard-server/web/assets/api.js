@@ -297,6 +297,11 @@ export function explain(board, channel, name) {
   return request("GET", boardPath(board, "/explain"), { query: { channel, for: name } });
 }
 
+/** What `change` would do, without doing it: `GrantPreview`. */
+export function previewGrant(board, change) {
+  return request("POST", boardPath(board, "/grants/preview"), { body: change });
+}
+
 /** Address of the board-wide event stream, starting from now. */
 export function streamUrl(board) {
   return boardPath(board, "/events/stream");
@@ -333,4 +338,20 @@ export function addReaction(board, messageId, name) {
 
 export function removeReaction(board, messageId, name) {
   return request("DELETE", messagePath(board, messageId, `/reactions/${encodeURIComponent(name)}`));
+}
+
+function grantPath(board, id) {
+  return boardPath(board, `/grants/${encodeURIComponent(id)}`);
+}
+
+export function addGrant(board, grant) {
+  return request("POST", boardPath(board, "/grants"), { body: grant });
+}
+
+export function changeGrant(board, id, change) {
+  return request("PUT", grantPath(board, id), { body: change });
+}
+
+export function removeGrant(board, id) {
+  return request("DELETE", grantPath(board, id));
 }

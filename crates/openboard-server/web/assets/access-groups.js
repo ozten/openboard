@@ -1,4 +1,4 @@
-const VERBS = [
+export const VERBS = [
   "read",
   "post",
   "react",
@@ -20,7 +20,7 @@ const VERBS = [
 
 const TAKE_PART = ["read", "post", "react", "label"];
 const WORK = [...TAKE_PART, "task.claim"];
-const PRESETS = [
+export const PRESETS = [
   ["No access", []],
   ["Read only", ["read"]],
   ["Take part", TAKE_PART],

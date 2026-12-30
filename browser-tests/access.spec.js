@@ -174,6 +174,8 @@ test("an expired grant is shown as expired", async ({ page, pageErrors, networkB
   const expired = group(page, "docs and everything under it").getByRole("listitem");
   await expect(expired).toContainText("Expired ");
   await expect(expired).toHaveClass(/expired/);
+  await expect(expired.getByRole("button", { name: /^Change access/ })).toHaveCount(0);
+  await expect(expired.getByRole("button", { name: /^Remove access/ })).toBeVisible();
 });
 
 const setHidden = (page, hidden) =>
