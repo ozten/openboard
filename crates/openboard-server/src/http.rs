@@ -619,6 +619,13 @@ impl AppError {
         )
     }
 
+    fn agents_only_login() -> Self {
+        Self::new(
+            codes::FORBIDDEN,
+            "on this board a person's CLI login only reads and manages agents",
+        )
+    }
+
     /// As [`AppError::forbidden`], naming the verbs that were missing. Only
     /// for a caller that can read `channel`: anyone else gets the same
     /// answer whether the channel exists or not.
@@ -1391,11 +1398,8 @@ impl AppState {
             return Ok(());
         }
         if action != Action::Read && caller.authority.as_ref().is_some_and(|a| a.agents_only) {
-            return Err(AppError::new(
-                codes::FORBIDDEN,
-                "on this board a person's CLI login only reads and manages agents",
-            )
-            .next("mint a token with `openboard agent token --as NAME`, or use the web page"));
+            return Err(AppError::agents_only_login()
+                .next("mint a token with `openboard agent token --as NAME`, or use the web page"));
         }
         let missing = caller
             .authority
