@@ -4,7 +4,9 @@
 // is how a Content-Security-Policy violation shows up.
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -40,11 +42,11 @@ function run(args, env) {
 }
 
 /** Starts `openboard serve`, hands the running board to `body`, then stops it and removes its files. */
-async function serve(extraArgs, body) {
+async function serve(extraArgs, body, port = 0) {
   const dir = mkdtempSync(join(tmpdir(), "openboard-browser-"));
   const data = join(dir, "data");
   const env = cleanEnv(join(dir, "config"));
-  const server = spawn(BIN, ["--json", "serve", ...extraArgs, "--port", "0", "--data-dir", data], {
+  const server = spawn(BIN, ["--json", "serve", ...extraArgs, "--port", String(port), "--data-dir", data], {
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -111,9 +113,91 @@ async function networkBoard({ browser }, use) {
   });
 }
 
+/** A port that was free a moment ago, for a board whose public URL has to name it. */
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+const base64url = (data) => Buffer.from(data).toString("base64url");
+
+/**
+ * A network board that can offer sign-in providers. `addProvider(name, ...)`
+ * adds one, and page routing stands in for its helper, which vouches for the
+ * address last given to `signsInAs(email)`.
+ */
+async function signInBoard({ browser, context }, use) {
+  const port = await freePort();
+  const url = `https://localhost:${port}`;
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-384" });
+  const { x, y } = publicKey.export({ format: "jwk" });
+  const point = Buffer.concat([Buffer.from([4]), Buffer.from(x, "base64url"), Buffer.from(y, "base64url")]);
+  const issuers = new Map();
+  let email;
+
+  await context.route("https://signin.example/**", (route) => {
+    const request = new URL(route.request().url());
+    const provider = request.pathname.split("/")[1];
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      provider,
+      iss: issuers.get(provider),
+      subject: email,
+      login: email,
+      email,
+      aud: url,
+      nonce: request.searchParams.get("nonce"),
+      iat: now,
+      exp: now + 60,
+    };
+    const payload = base64url(JSON.stringify(claims));
+    const signature = sign("sha384", Buffer.from(payload), { key: privateKey, dsaEncoding: "ieee-p1363" });
+    return route.fulfill({
+      status: 303,
+      headers: { location: `${url}/join#assertion=${payload}.${base64url(signature)}` },
+    });
+  });
+
+  await serve(
+    ["--network", "--bind", "127.0.0.1", "--public-url", url],
+    async ({ dir, data, env }) => {
+      const keyFile = join(dir, "signin.pub");
+      writeFileSync(keyFile, `${base64url(point)}\n`);
+      await use({
+        url,
+        addProvider: async (name, { issuer, label } = {}) => {
+          issuers.set(name, issuer);
+          const args = ["admin", "signin", "add", name, "--helper-url", `https://signin.example/${name}`];
+          args.push("--public-key", keyFile, "--data-dir", data);
+          if (issuer) {
+            args.push("--issuer", issuer);
+          }
+          if (label) {
+            args.push("--label", label);
+          }
+          await run(args, env);
+        },
+        signsInAs: (address) => (email = address),
+        invite: (who) => run(["invite", who, "--data-dir", data], env),
+        grant: (pattern, who) =>
+          run(["admin", "grant", pattern, who, "read,post,react,label,create", "--data-dir", data], env),
+      });
+      await closePages(browser);
+    },
+    port,
+  );
+}
+
 export const test = base.extend({
   localBoard,
   networkBoard,
+  signInBoard,
 
   // The network board's certificate is self-signed.
   ignoreHTTPSErrors: true,
