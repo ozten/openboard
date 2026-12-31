@@ -30,6 +30,7 @@ use crate::authz::Principal;
 use crate::chain::hex;
 use crate::names::handle_key;
 use crate::store::manifests::Of;
+use crate::store::person_invites;
 use crate::store::skills;
 use crate::store::StoreError;
 use crate::time::{now_rfc3339, rfc3339_from_ms};
@@ -102,6 +103,10 @@ pub mod log_kinds {
     pub const SIGNIN_LINKED: &str = "signin.person.linked";
     /// An operator removed a person's link, or waiting link, at a provider.
     pub const SIGNIN_UNLINKED: &str = "signin.person.unlinked";
+    /// A manager invited a person.
+    pub const PERSON_INVITE_CREATED: &str = "person_invite.created";
+    /// An invite a manager made was used, cancelled or ended.
+    pub const PERSON_INVITE_ENDED: &str = "person_invite.ended";
     pub const SKILLS_APPROVED: &str = "skills.approved";
     pub const SKILLS_WITHDRAWN: &str = "skills.withdrawn";
     pub const AUTH_FAILED: &str = "auth.failed";
@@ -1357,6 +1362,28 @@ impl InviteKind {
     }
 }
 
+pub(crate) fn create_principal(
+    conn: &Connection,
+    handle: &str,
+    kind: ActorKind,
+    now_ms: i64,
+) -> Result<String, String> {
+    let id = format!("prn_{}", random_hex(12)?);
+    conn.execute(
+        "INSERT INTO principals (id, kind, handle, handle_key, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            id,
+            actor_kind_name(kind),
+            handle,
+            handle_key(handle),
+            now_ms
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
 /// Creates an invite for the principal `name`, creating the principal when
 /// the name is new. An agent's name must already have passed
 /// [`crate::names::validate_handle`], and a person's must be what
@@ -1390,19 +1417,7 @@ pub(crate) fn create_invite(
         }
         Some((id, handle, true)) => (id, handle, false),
         None => {
-            let id = format!("prn_{}", random_hex(12)?);
-            conn.execute(
-                "INSERT INTO principals (id, kind, handle, handle_key, created_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    id,
-                    actor_kind_name(kind.actor_kind()),
-                    name,
-                    handle_key(name),
-                    now_ms
-                ],
-            )
-            .map_err(sql)?;
+            let id = create_principal(conn, name, kind.actor_kind(), now_ms)?;
             (id, name.to_owned(), true)
         }
     };
@@ -1571,6 +1586,7 @@ pub(crate) struct RevokedIds {
     pub handle: String,
     pub credentials: Vec<String>,
     pub invites: Vec<String>,
+    pub person_invites: Vec<person_invites::Ended>,
 }
 
 /// Revokes every live credential and withdraws every pending invite of the
@@ -1664,11 +1680,13 @@ pub(crate) fn revoke_principal(
             },
         )?;
     }
+    let person_invites = person_invites::end_by_inviter(conn, &principal_id, now_ms)?;
     Ok(Some(RevokedIds {
         principal_id,
         handle,
         credentials,
         invites,
+        person_invites,
     }))
 }
 

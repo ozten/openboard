@@ -108,6 +108,9 @@ The email address is the person's name on the board. Nothing checks that
 they own it: you handing them the link is the verification. Whoever uses the
 link first becomes `ada@example.com`, so send it over a channel you trust.
 
+On a board with company sign-in, the operator can also let board managers
+invite people; see [Inviting people](../permissions.md#inviting-people).
+
 `--ttl` changes how long the link can be used, and `--token-ttl` how long the
 browser stays signed in. Inviting the same address again gives one more link,
 for a second browser or after a session has ended.

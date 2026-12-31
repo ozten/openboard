@@ -701,6 +701,10 @@ pub fn check_change<'a>(
     Ok(by)
 }
 
+pub(crate) fn reaches_private(path: &str, pattern: &Pattern) -> bool {
+    Pattern::Subtree(path.to_owned()).contains(pattern)
+}
+
 /// The grants that make `path` a private channel owned by `creator`, or
 /// why it cannot be one. The caller checks that no channel at or under
 /// `path` exists, and writes these with the channel in one transaction.
@@ -724,7 +728,7 @@ pub fn private_channel(
     let closed = Pattern::Subtree(path.to_owned());
     if grants
         .iter()
-        .any(|grant| grant.is_active(now) && closed.contains(&grant.pattern))
+        .any(|grant| grant.is_active(now) && reaches_private(path, &grant.pattern))
     {
         return Err(GrantError::AlreadyReached);
     }

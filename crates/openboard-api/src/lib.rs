@@ -99,6 +99,7 @@ pub mod agents;
 pub mod auth;
 pub mod build;
 pub mod grants;
+pub mod person_invites;
 pub mod tasks;
 pub mod tokens;
 pub mod web;
@@ -202,7 +203,13 @@ pub const CURSOR_START: &str = "start";
 ///
 /// Level 14 lists who changed which grant and when (`GET
 /// /v1/boards/{board}/grants/history`, [`grants::HistoryList`]).
-pub const API_LEVEL: u32 = 14;
+///
+/// Level 15 lets a board's manager invite a person (`GET` and `POST
+/// /v1/boards/{board}/person-invites`, `DELETE
+/// /v1/boards/{board}/person-invites/{id}`, see [`person_invites`]), with
+/// [`codes::NOT_INVITABLE`], [`codes::INVITES_OFF`],
+/// [`codes::ALREADY_INVITED`] and [`codes::TOO_MANY_INVITES`].
+pub const API_LEVEL: u32 = 15;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
@@ -331,6 +338,15 @@ pub mod codes {
     pub const INVALID_ASSIGNEE: &str = "invalid_assignee";
     /// A batch holds more than [`crate::tasks::MAX_TASKS_PER_BATCH`] tasks. `400`.
     pub const BATCH_TOO_LARGE: &str = "batch_too_large";
+    /// This address cannot be invited; ask the board's operator. One answer
+    /// for every reason. `409`.
+    pub const NOT_INVITABLE: &str = "not_invitable";
+    /// Invites are not available on this board. `403`.
+    pub const INVITES_OFF: &str = "invites_off";
+    /// The address has an open invite on this board. `409`.
+    pub const ALREADY_INVITED: &str = "already_invited";
+    /// The board or the server has as many open invites as it may. `409`.
+    pub const TOO_MANY_INVITES: &str = "too_many_invites";
 }
 
 /// The kind of principal behind a write. Set by the server, never the client.

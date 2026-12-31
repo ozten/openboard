@@ -4338,6 +4338,73 @@ fn admin_signin_add_needs_a_board_started_with_its_public_url() {
 }
 
 #[test]
+fn admin_people_policy_shows_what_manager_invites_would_allow_before_saving() {
+    let board = NetBoard::start_with(|config| config.public_url = Some(PUBLIC_URL.into()));
+    let data_dir = board.data_dir();
+    let admin = |args: &[&str]| -> Output {
+        run(openboard()
+            .arg("admin")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data_dir))
+    };
+    let key = board.dir.path().join("helper.pub");
+    std::fs::write(&key, P384_GENERATOR).unwrap();
+    admin(&[
+        "signin",
+        "add",
+        "corp",
+        "--issuer",
+        "https://id.example/",
+        "--helper-url",
+        "https://signin.example/",
+        "--public-key",
+        key.to_str().unwrap(),
+    ])
+    .ok();
+    run(openboard()
+        .args(["invite", "mia@example.com", "--data-dir"])
+        .arg(&data_dir))
+    .ok();
+    admin(&["grant", "*", "mia@example.com", "all", "--board", "ops"]).ok();
+    admin(&["grant", "*", "people", "read", "--board", "ops"]).ok();
+    let on = [
+        "people-policy",
+        "--manager-invites",
+        "corp",
+        "--invite-domains",
+        "any",
+        "--invite-boards",
+        "ops",
+    ];
+
+    let preview = admin(&on).ok().stdout;
+    for needle in [
+        "on ops can invite: mia@example.com",
+        "read at * on ops",
+        "warning: any domain",
+        "nothing was saved",
+        "--yes",
+    ] {
+        assert!(preview.contains(needle), "{needle}: {preview}");
+    }
+    let shown = admin(&["people-policy"]).ok().stdout;
+    assert!(shown.contains("invites by managers: off"), "{shown}");
+
+    let mut yes = on.to_vec();
+    yes.push("--yes");
+    admin(&yes).ok();
+    let shown = admin(&["people-policy"]).ok().stdout;
+    assert!(
+        shown.contains("through corp, domains any, boards ops"),
+        "{shown}"
+    );
+    admin(&["people-policy", "--manager-invites", "off"]).ok();
+    let shown = admin(&["people-policy"]).ok().stdout;
+    assert!(shown.contains("invites by managers: off"), "{shown}");
+}
+
+#[test]
 fn admin_signin_adds_changes_lists_links_and_removes_providers() {
     let board = NetBoard::start_with(|config| config.public_url = Some(PUBLIC_URL.into()));
     let data_dir = board.data_dir();

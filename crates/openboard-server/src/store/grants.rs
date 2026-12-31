@@ -15,6 +15,7 @@ use crate::names::{self, board_key};
 use crate::time::now_ms;
 
 mod history;
+use super::person_invites;
 pub(crate) use history::{Entry as PastEntry, History};
 
 /// From `user_version` 4 to 5: grants. A removed grant keeps its row, with
@@ -423,6 +424,7 @@ pub(crate) fn remove_principal(
         .collect::<rusqlite::Result<_>>()?;
     let mut removed = Vec::new();
     for board_id in boards {
+        person_invites::end_lapsed(conn, board_id, OPERATOR, now)?;
         let (principals, general): (Vec<Grant>, Vec<Grant>) = list(conn, Some(board_id))?
             .into_iter()
             .map(|stored| stored.grant)
@@ -481,6 +483,7 @@ pub(crate) fn remove_principal(
                 }
             }
         }
+        person_invites::end_lapsed(conn, board_id, OPERATOR, now)?;
     }
     let kept = list(conn, None)?
         .into_iter()
@@ -597,7 +600,7 @@ pub(crate) enum GrantFailure {
     LeavesUnmanaged,
 }
 
-fn refused(error: crate::grants::GrantError) -> super::StoreError {
+pub(super) fn refused(error: crate::grants::GrantError) -> super::StoreError {
     use crate::grants::GrantError as E;
     super::StoreError::Grant(match error {
         E::DerivedToken | E::NoAuthority { .. } | E::OutlivesAuthority { .. } => {
@@ -1213,7 +1216,9 @@ impl super::Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
+        person_invites::end_lapsed(&tx, board.id, &by.actor.handle, now)?;
         let applied = apply(&tx, board.id, by, issuer, request, names, now)?;
+        person_invites::end_lapsed(&tx, board.id, &by.actor.handle, now)?;
         if let Some(until) = managed_until {
             if unmanaged_from(&tx, &applied, now)?.is_some_and(|from| from < until) {
                 return Err(super::StoreError::Grant(GrantFailure::LeavesUnmanaged));
@@ -1486,6 +1491,7 @@ impl super::Store {
         }
         let mut made = Vec::new();
         if private {
+            person_invites::end_lapsed(&tx, board.id, &by.actor.handle, now_ms())?;
             let held: Vec<Grant> = board_grants(&tx, board.id)?
                 .into_iter()
                 .map(|stored| stored.grant)
@@ -1517,6 +1523,8 @@ impl super::Store {
                 .into_iter()
                 .filter(|stored| ids.contains(&stored.grant.id))
                 .collect();
+            person_invites::end_lapsed(&tx, board.id, &by.actor.handle, now_ms())?;
+            person_invites::end_reached(&tx, board.id, path, &by.actor.handle, now_ms())?;
         }
         let now = crate::time::now_rfc3339();
         tx.execute(

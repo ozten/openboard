@@ -73,6 +73,7 @@ mod access;
 mod agents_routes;
 mod authenticate;
 mod grants_routes;
+mod person_invite_routes;
 mod presence_routes;
 mod signin_routes;
 mod skills_routes;
@@ -147,6 +148,7 @@ pub(crate) struct AppState {
     /// Failed enrolment and sign-in attempts per client address.
     joins: RateTable<IpAddr>,
     signin_starts: RateTable<IpAddr>,
+    person_invite_tries: RateTable<String>,
     /// Failed authentications per client address.
     auth_failures: RateTable<IpAddr>,
     /// Failure entries written to the security log, over all clients.
@@ -260,6 +262,7 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         unknown_mentions: Budget::new(),
         joins: RateTable::new(),
         signin_starts: RateTable::new(),
+        person_invite_tries: RateTable::every(Duration::from_secs(60 * 60)),
         auth_failures: RateTable::new(),
         failure_log: RateTable::new(),
         failure_log_by_address: RateTable::new(),
@@ -348,6 +351,14 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
             post(grants_routes::preview_grant),
         )
         .route("/v1/boards/{board}/explain", get(grants_routes::explain))
+        .route(
+            "/v1/boards/{board}/person-invites",
+            get(person_invite_routes::list).post(person_invite_routes::create),
+        )
+        .route(
+            "/v1/boards/{board}/person-invites/{id}",
+            delete(person_invite_routes::cancel),
+        )
         .route(
             "/v1/boards/{board}/channels/mode",
             post(grants_routes::set_channel_mode),
@@ -520,6 +531,7 @@ impl AppError {
             | codes::CSRF_FAILED
             | codes::NOT_TASK_CREATOR
             | codes::NO_AUTHORITY
+            | codes::INVITES_OFF
             | codes::DERIVED_TOKEN => StatusCode::FORBIDDEN,
             codes::INTAKE_CHANNEL => StatusCode::CONFLICT,
             codes::UNAUTHENTICATED => StatusCode::UNAUTHORIZED,
@@ -539,7 +551,10 @@ impl AppError {
             | codes::CLAIM_LOST
             | codes::CLAIM_NOT_HELD
             | codes::CHANNEL_EXISTS
-            | codes::LEAVES_UNMANAGED => StatusCode::CONFLICT,
+            | codes::LEAVES_UNMANAGED
+            | codes::NOT_INVITABLE
+            | codes::ALREADY_INVITED
+            | codes::TOO_MANY_INVITES => StatusCode::CONFLICT,
             codes::MESSAGE_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
             codes::INTERNAL => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
@@ -752,6 +767,7 @@ impl From<StoreError> for AppError {
             StoreError::UnknownNames(over) => AppError::too_many_unknown_names(over.retry_after),
             StoreError::Task(error) => tasks::task_error(error),
             StoreError::Grant(error) => grants_routes::grant_error(error),
+            StoreError::Invite(error) => person_invite_routes::invite_error(error),
             StoreError::Vouch(error) => skills_routes::vouch_error(error),
             other => AppError::internal(&other),
         }

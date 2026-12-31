@@ -6,7 +6,7 @@ use super::{open, open_network, OperatorError, Result};
 use crate::identity::{self, log_kinds, LogEntry};
 use crate::names::{handle_key, validate_email};
 use crate::signin::{self, Provider, ProviderKind};
-use crate::store::{signin as queries, SCHEMA_VERSION};
+use crate::store::{person_invites, signin as queries, SCHEMA_VERSION};
 use crate::time::now_ms;
 
 /// What [`add_signin_provider`] records.
@@ -68,11 +68,11 @@ pub struct SignInUnlinked {
     pub sessions: Vec<String>,
 }
 
-fn refused(reason: impl Into<String>) -> OperatorError {
+pub(super) fn refused(reason: impl Into<String>) -> OperatorError {
     OperatorError::SignIn(reason.into())
 }
 
-fn require_current(conn: &Connection) -> Result<()> {
+pub(super) fn require_current(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < SCHEMA_VERSION {
         return Err(OperatorError::SignInNeedsStart);
@@ -80,7 +80,7 @@ fn require_current(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn open_current(data_dir: &Path, write: bool) -> Result<Connection> {
+pub(super) fn open_current(data_dir: &Path, write: bool) -> Result<Connection> {
     let (conn, _) = open(data_dir, write)?;
     require_current(&conn)?;
     Ok(conn)
@@ -345,6 +345,15 @@ pub fn link_signin(
         )));
     }
     queries::save_prelink(&tx, &provider.issuer, &account, &person_key, now_ms())?;
+    if provider.kind == ProviderKind::Oidc {
+        person_invites::end_address(
+            &tx,
+            &account,
+            person_invites::Reason::AddressTaken,
+            crate::store::grants::OPERATOR,
+            now_ms(),
+        )?;
+    }
     identity::log(
         &tx,
         &LogEntry {
@@ -430,6 +439,7 @@ pub fn remove_signin_provider(data_dir: &Path, name: &str) -> Result<SignInRemov
         "by operator, with its sign-in provider",
         now_ms(),
     )?;
+    person_invites::provider_removed(&tx, &provider.issuer, now_ms())?;
     tx.execute("DELETE FROM signin_providers WHERE name = ?1", [name])?;
     queries::log_provider(&tx, log_kinds::SIGNIN_PROVIDER_REMOVED, name)?;
     tx.commit()?;

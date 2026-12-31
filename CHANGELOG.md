@@ -25,6 +25,15 @@ the machines that use it.
 
 ### Added
 
+- **Managers can invite people.** With `openboard admin people-policy
+  --manager-invites`, a person who manages a whole board can invite someone new,
+  who gets the account and the access at their first company sign-in. It is off
+  until the operator turns it on. This adds the server part; the page comes in a
+  later change. `GET` and `POST /v1/boards/{board}/person-invites` and `DELETE
+  …/person-invites/{id}`. API level 15. `admin invites`, `admin people` and
+  `admin revoke` show these invites, and `admin revoke` accepts an address that
+  only has one. See
+  [docs/permissions.md](docs/permissions.md#inviting-people).
 - **Company sign-in.** `openboard admin signin` adds GitHub or an OIDC
   provider, changes it, lists them, links a person's account before their first
   sign-in, unlinks it, and removes the provider. The sign-in page shows one
@@ -199,6 +208,10 @@ the machines that use it.
 
 ### Upgrade notes
 
+- The first start moves the database to schema 15, and writes a backup beside
+  it first. Going back means restoring that backup; see
+  [docs/upgrading.md](docs/upgrading.md). Invites by managers stay off until you
+  turn them on.
 - Scripts that run `openboard admin revoke <name>` to sign someone out and
   invite them again need `--keep-grants`, or their grants are removed.
 - Agents and people revoked before this version still have their grants. Run

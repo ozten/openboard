@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use openboard_api::auth::{CredentialInfo, DEFAULT_TOKEN_TTL_SECS};
 use openboard_api::ActorKind;
 use openboard_server::operator::{
-    self, Backup, BackupKind, InviteOptions, Invited, NewSignInProvider, OperatorError,
-    PersonInvite, PrincipalInfo, SignInProviderChange, SignInProviderInfo, UpgradeAction,
-    UpgradeCheck,
+    self, Backup, BackupKind, InviteOptions, Invited, ManagerInvites, ManagerInvitesChange,
+    ManagerInvitesReport, NewSignInProvider, OperatorError, PersonInvite, PrincipalInfo,
+    SignInProviderChange, SignInProviderInfo, UpgradeAction, UpgradeCheck,
 };
 use openboard_server::Mode;
 use serde::Serialize;
@@ -397,14 +397,22 @@ fn principals_document(key: &str, principals: &[PrincipalInfo]) -> serde_json::V
     let rows: Vec<serde_json::Value> = principals
         .iter()
         .map(|principal| {
-            json!({
+            let mut row = json!({
                 "id": principal.id,
                 "handle": principal.handle,
                 "kind": principal.kind,
                 "created_at": principal.created_at,
                 "active_credentials": principal.active_credentials,
                 "pending_invites": principal.pending_invites,
-            })
+            });
+            if !principal.invited_by.is_empty() {
+                row["invited_by"] = principal
+                    .invited_by
+                    .iter()
+                    .map(|by| json!({ "inviter": by.inviter, "board": by.board }))
+                    .collect();
+            }
+            row
         })
         .collect();
     json!({ key: rows })
@@ -423,6 +431,135 @@ fn status_of(credential: &CredentialInfo, now: &str) -> &'static str {
     } else {
         "active"
     }
+}
+
+fn manager_invites_json(setting: &ManagerInvites) -> serde_json::Value {
+    let domains = match &setting.domains {
+        Some(domains) => json!(domains),
+        None => json!("any"),
+    };
+    json!({
+        "provider": setting.provider,
+        "issuer": setting.issuer,
+        "domains": domains,
+        "boards": setting.boards,
+    })
+}
+
+fn manager_invites_line(setting: Option<&ManagerInvites>) -> String {
+    match setting {
+        None => "invites by managers: off".to_owned(),
+        Some(setting) => format!(
+            "invites by managers: through {}, domains {}, boards {}",
+            setting.provider,
+            setting
+                .domains
+                .as_ref()
+                .map_or_else(|| "any".to_owned(), |domains| domains.join(", ")),
+            render::safe(&setting.boards.join(", "))
+        ),
+    }
+}
+
+fn ended_invite_json(invite: &operator::EndedPersonInvite) -> serde_json::Value {
+    json!({ "id": invite.id, "email": invite.email, "board": invite.board })
+}
+
+const ANY_DOMAIN_WARNING: &str = "any domain is allowed: a manager can invite any address the \
+                                  provider confirms, a second one of their own included";
+const ADDRESS_LIMITS: [&str; 2] = [
+    "a manager can invite a second address of their own",
+    "a confirmed address shows who controls it at the provider, not that they still work at the \
+     company",
+];
+
+fn invites_report_json(report: &ManagerInvitesReport) -> serde_json::Value {
+    let any = report
+        .setting
+        .as_ref()
+        .is_some_and(|setting| setting.domains.is_none());
+    json!({
+        "saved": report.saved,
+        "manager_invites": report.setting.as_ref().map(manager_invites_json),
+        "inviters": report.inviters.iter().map(|at| json!({
+            "board": at.board,
+            "people": at.people,
+            "blocked": at.blocked,
+        })).collect::<Vec<_>>(),
+        "people_grants": report.people_grants.iter().map(grant_json).collect::<Vec<_>>(),
+        "warnings": if any { vec![ANY_DOMAIN_WARNING] } else { Vec::new() },
+        "ended_person_invites": report.ended.iter().map(ended_invite_json).collect::<Vec<_>>(),
+    })
+}
+
+fn invites_report(
+    report: &ManagerInvitesReport,
+    change: &ManagerInvitesChange,
+    dir: &Path,
+) -> String {
+    let mut lines = vec![manager_invites_line(report.setting.as_ref())];
+    if let Some(setting) = &report.setting {
+        for at in &report.inviters {
+            let board = render::safe(&at.board);
+            lines.push(match (at.blocked, at.people.as_slice()) {
+                (true, _) => {
+                    format!("on {board} nobody can invite: all people can manage access there")
+                }
+                (false, []) => format!("on {board} nobody can invite yet"),
+                (false, people) => format!("on {board} can invite: {}", people.join(", ")),
+            });
+        }
+        if report.people_grants.is_empty() {
+            lines.push("no grant gives all people access".to_owned());
+        } else {
+            lines.push("whoever is invited also gets what all people have:".to_owned());
+            lines.extend(report.people_grants.iter().map(|grant| {
+                format!(
+                    "  {} at {} on {}",
+                    grant.verbs,
+                    grant.pattern,
+                    render::safe(&grant.board)
+                )
+            }));
+        }
+        if setting.domains.is_none() {
+            lines.push(format!("warning: {ANY_DOMAIN_WARNING}"));
+        }
+        lines.push("limits of what a confirmed address proves:".to_owned());
+        lines.extend(ADDRESS_LIMITS.map(|limit| format!("  {limit}")));
+    }
+    if !report.ended.is_empty() {
+        let ended: Vec<String> = report
+            .ended
+            .iter()
+            .map(|invite| format!("{} ({})", invite.id, invite.email))
+            .collect();
+        lines.push(format!("ended open invite(s): {}", ended.join(", ")));
+    }
+    if !report.saved {
+        let mut again = "openboard admin people-policy".to_owned();
+        let flags = [
+            ("--manager-invites", change.provider.clone()),
+            (
+                "--invite-domains",
+                change.domains.as_ref().map(|domains| domains.join(",")),
+            ),
+            (
+                "--invite-boards",
+                change.boards.as_ref().map(|boards| boards.join(",")),
+            ),
+        ];
+        for (flag, value) in flags {
+            if let Some(value) = value {
+                again.push_str(&format!(" {flag} {}", shell_quote(&value)));
+            }
+        }
+        lines.push(format!(
+            "nothing was saved; to save it: {again} --yes --data-dir {}",
+            shell_quote(&dir.display().to_string())
+        ));
+    }
+    lines.join("\n")
 }
 
 fn data_dir_of(command: &AdminCommand) -> PathBuf {
@@ -1119,7 +1256,7 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
         }
         AdminCommand::People(_) => {
             let people = operate(&dir, operator::list_people).await?;
-            let rows: Vec<Vec<String>> = people
+            let mut rows: Vec<Vec<String>> = people
                 .iter()
                 .map(|person| {
                     vec![
@@ -1131,22 +1268,33 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     ]
                 })
                 .collect();
+            let mut header = vec![
+                "EMAIL",
+                "ACTIVE SESSIONS",
+                "PENDING SIGN-IN LINKS",
+                "CREATED",
+                "ID",
+            ];
+            if people.iter().any(|person| !person.invited_by.is_empty()) {
+                header.push("INVITED BY");
+                for (row, person) in rows.iter_mut().zip(&people) {
+                    row.push(match person.invited_by.as_slice() {
+                        [] => "-".to_owned(),
+                        by => by
+                            .iter()
+                            .map(|by| format!("{} ({})", by.inviter, render::safe(&by.board)))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    });
+                }
+            }
             let human = if rows.is_empty() {
                 nothing(
                     "people have been invited; invite one with `openboard invite <email>`",
                     info.mode,
                 )
             } else {
-                render::table(
-                    &[
-                        "EMAIL",
-                        "ACTIVE SESSIONS",
-                        "PENDING SIGN-IN LINKS",
-                        "CREATED",
-                        "ID",
-                    ],
-                    &rows,
-                )
+                render::table(&header, &rows)
             };
             print(principals_document("people", &people), human)
         }
@@ -1198,14 +1346,15 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
         }
         AdminCommand::Invites(_) => {
             let invites = operate(&dir, operator::list_invites).await?;
-            let rows: Vec<Vec<String>> = invites
+            let mut rows: Vec<Vec<String>> = invites
                 .iter()
                 .map(|invite| {
                     vec![
                         invite.id.clone(),
-                        match invite.kind {
-                            ActorKind::Person => "sign-in link".to_owned(),
-                            _ => "agent invite".to_owned(),
+                        match (&invite.manager_invite, invite.kind) {
+                            (Some(_), _) => "manager invite".to_owned(),
+                            (None, ActorKind::Person) => "sign-in link".to_owned(),
+                            (None, _) => "agent invite".to_owned(),
                         },
                         invite.principal.clone(),
                         invite.created_at.clone(),
@@ -1213,19 +1362,46 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     ]
                 })
                 .collect();
+            let mut header = vec!["ID", "KIND", "NAME", "CREATED", "EXPIRES"];
+            if invites.iter().any(|invite| invite.manager_invite.is_some()) {
+                header.push("INVITED BY");
+                for (row, invite) in rows.iter_mut().zip(&invites) {
+                    row.push(match &invite.manager_invite {
+                        Some(by) => format!(
+                            "{}: {} at {} on {}",
+                            by.inviter,
+                            by.verbs,
+                            by.pattern,
+                            render::safe(&by.board)
+                        ),
+                        None => "-".to_owned(),
+                    });
+                }
+            }
             let document = json!({
-                "invites": invites.iter().map(|invite| json!({
-                    "id": invite.id,
-                    "principal": invite.principal,
-                    "kind": invite.kind,
-                    "created_at": invite.created_at,
-                    "expires_at": invite.expires_at,
-                })).collect::<Vec<_>>(),
+                "invites": invites.iter().map(|invite| {
+                    let mut row = json!({
+                        "id": invite.id,
+                        "principal": invite.principal,
+                        "kind": invite.kind,
+                        "created_at": invite.created_at,
+                        "expires_at": invite.expires_at,
+                    });
+                    if let Some(by) = &invite.manager_invite {
+                        row["manager_invite"] = json!({
+                            "invited_by": by.inviter,
+                            "board": by.board,
+                            "pattern": by.pattern,
+                            "verbs": by.verbs,
+                        });
+                    }
+                    row
+                }).collect::<Vec<_>>(),
             });
             let human = if rows.is_empty() {
                 nothing("invites are pending", info.mode)
             } else {
-                render::table(&["ID", "KIND", "NAME", "CREATED", "EXPIRES"], &rows)
+                render::table(&header, &rows)
             };
             print(document, human)
         }
@@ -1264,9 +1440,13 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     "credential {} of {agent} was already revoked; nothing changed",
                     render::safe(&args.target)
                 ),
-                (false, true, true) if revoked.grants.is_empty() => format!(
-                    "{agent} had no usable credentials and no pending invites; nothing changed"
-                ),
+                (false, true, true)
+                    if revoked.grants.is_empty() && revoked.ended_person_invites.is_empty() =>
+                {
+                    format!(
+                        "{agent} had no usable credentials and no pending invites; nothing changed"
+                    )
+                }
                 (false, _, _) => {
                     let mut parts = Vec::new();
                     if !revoked.credentials.is_empty() {
@@ -1281,6 +1461,23 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                             "withdrew {} pending invite(s) for {agent}: {}",
                             revoked.invites.len(),
                             revoked.invites.join(", ")
+                        ));
+                    }
+                    if !revoked.ended_person_invites.is_empty() {
+                        parts.push(format!(
+                            "ended {} invite(s) made by or for {agent}: {}",
+                            revoked.ended_person_invites.len(),
+                            revoked
+                                .ended_person_invites
+                                .iter()
+                                .map(|invite| format!(
+                                    "{} ({} on {})",
+                                    invite.id,
+                                    invite.email,
+                                    render::safe(&invite.board)
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ));
                     }
                     if !revoked.grants.is_empty() {
@@ -1300,6 +1497,28 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     revoked.kept.join(", ")
                 ));
             }
+            if !revoked.came_through.is_empty() {
+                human.push_str(&format!(
+                    "\ncame in through {agent}, directly or through others:",
+                ));
+                for came in &revoked.came_through {
+                    let manages = match came.manages.as_slice() {
+                        [] => "manages nothing".to_owned(),
+                        held => format!(
+                            "manages {}",
+                            held.iter()
+                                .map(|at| format!("{} on {}", at.pattern, render::safe(&at.board)))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    };
+                    human.push_str(&format!(
+                        "\n  {}, invited by {}: {manages}",
+                        came.person,
+                        came.invited_by.join(", ")
+                    ));
+                }
+            }
             // A person's handle is an email address, and no agent's name
             // holds an `@`.
             let person = revoked.principal.contains('@');
@@ -1312,21 +1531,40 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                      open waits within a few seconds"
                 });
             }
-            print(
-                json!({
-                    "principal": revoked.principal,
-                    "revoked": match (by_id, person) {
-                        (true, _) => "credential",
-                        (false, true) => "person",
-                        (false, false) => "agent",
-                    },
-                    "credentials": revoked.credentials,
-                    "invites": revoked.invites,
-                    "grants": revoked.grants,
-                    "kept_grants": (!by_id && !keep_grants).then_some(revoked.kept),
-                }),
-                human,
-            )
+            let mut document = json!({
+                "principal": revoked.principal,
+                "revoked": match (by_id, person) {
+                    (true, _) => "credential",
+                    (false, true) => "person",
+                    (false, false) => "agent",
+                },
+                "credentials": revoked.credentials,
+                "invites": revoked.invites,
+                "grants": revoked.grants,
+                "kept_grants": (!by_id && !keep_grants).then_some(revoked.kept),
+            });
+            if !by_id {
+                document["ended_person_invites"] = revoked
+                    .ended_person_invites
+                    .iter()
+                    .map(ended_invite_json)
+                    .collect();
+                document["came_through"] = revoked
+                    .came_through
+                    .iter()
+                    .map(|came| {
+                        json!({
+                            "person": came.person,
+                            "invited_by": came.invited_by,
+                            "manages": came.manages.iter().map(|at| json!({
+                                "board": at.board,
+                                "pattern": at.pattern,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+            }
+            print(document, human)
         }
         AdminCommand::SecurityLog(args) => {
             let limit = args.limit;
@@ -1483,7 +1721,33 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
             };
             print(json!({ "access": access.as_str() }), human.to_owned())
         }
+        AdminCommand::PeoplePolicy(args)
+            if args.manager_invites.is_some()
+                || args.invite_domains.is_some()
+                || args.invite_boards.is_some() =>
+        {
+            let change = ManagerInvitesChange {
+                provider: args.manager_invites.clone(),
+                domains: args.invite_domains.clone(),
+                boards: args.invite_boards.clone(),
+            };
+            let yes = args.yes;
+            let asked = change.clone();
+            let report = operate(&dir, move |dir| {
+                operator::set_manager_invites(dir, &asked, yes)
+            })
+            .await?;
+            print(
+                invites_report_json(&report),
+                invites_report(&report, &change, &dir),
+            )
+        }
         AdminCommand::PeoplePolicy(args) => {
+            if args.yes {
+                return Err(Failure::usage(
+                    "--yes goes with --manager-invites, --invite-domains or --invite-boards",
+                ));
+            }
             let max = args.agent_ttl_max.map(|ttl| ttl.as_secs());
             let only = args.cli_login.as_deref().map(|mode| mode == "agents-only");
             let settings = if max.is_none() && only.is_none() {
@@ -1502,12 +1766,17 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
             let ttl = crate::cli::format_duration(std::time::Duration::from_secs(
                 settings.agent_max_ttl_secs,
             ));
+            let invites = operate(&dir, operator::manager_invites).await?;
             print(
                 json!({
                     "agent_max_ttl_secs": settings.agent_max_ttl_secs,
                     "cli_login": cli_login,
+                    "manager_invites": invites.as_ref().map(manager_invites_json),
                 }),
-                format!("agent tokens last at most: {ttl}\nCLI login: {cli_login} ({means})"),
+                format!(
+                    "agent tokens last at most: {ttl}\nCLI login: {cli_login} ({means})\n{}",
+                    manager_invites_line(invites.as_ref())
+                ),
             )
         }
         AdminCommand::Signin(command) => signin(json_output, &dir, command).await,

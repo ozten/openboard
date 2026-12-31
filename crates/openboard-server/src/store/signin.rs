@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
-use super::{replace_session, Result, Store, StoreError};
+use super::{person_invites, replace_session, Result, Store, StoreError};
 use crate::identity::{self, log_kinds, Credential, InviteKind, LogEntry};
 use crate::signin::{
     Import, Provider, ProviderKind, VerifiedSignIn, CHALLENGE_LIFETIME, DEFAULT_SESSION_TTL_MS,
@@ -171,6 +171,13 @@ impl Store {
             )?;
             if !linked {
                 save_prelink(&tx, GITHUB_ISSUER, account, person_key, now)?;
+                person_invites::end_address(
+                    &tx,
+                    person_key,
+                    person_invites::Reason::AddressTaken,
+                    super::grants::OPERATOR,
+                    now,
+                )?;
             }
         }
         log_provider(&tx, kind, GITHUB)?;
@@ -197,6 +204,15 @@ impl Store {
             return Ok(None);
         };
         let issuer = provider.issuer.as_str();
+        tx.execute("DELETE FROM signin_nonces WHERE expires_ms <= ?1", [now])?;
+        if tx.execute(
+            "INSERT INTO signin_nonces (nonce, expires_ms) VALUES (?1, ?2)
+             ON CONFLICT (nonce) DO NOTHING",
+            params![sign_in.nonce, now + CHALLENGE_LIFETIME * 1000],
+        )? == 0
+        {
+            return Ok(None);
+        }
         let linked: Option<(String, bool)> = tx
             .query_row(
                 "SELECT person_id, disabled FROM person_identities
@@ -260,8 +276,25 @@ impl Store {
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                let Some((id, person)) = person else {
-                    return Ok(None);
+                let (id, person) = match person {
+                    Some(found) => found,
+                    None => {
+                        if prelinked.is_some() || identity::find_principal(&tx, handle)?.is_some() {
+                            return Ok(None);
+                        }
+                        let Some(accepted) = person_invites::accept(&tx, &provider, handle, now)?
+                        else {
+                            // Keeps what was ended, and leaves the challenge unspent
+                            // as for any refusal.
+                            tx.execute(
+                                "DELETE FROM signin_nonces WHERE nonce = ?1",
+                                [&sign_in.nonce],
+                            )?;
+                            tx.commit()?;
+                            return Ok(None);
+                        };
+                        (accepted, handle.clone())
+                    }
                 };
                 tx.execute(
                     "INSERT INTO person_identities (issuer, subject, person_id) VALUES (?1, ?2, ?3)",
@@ -286,15 +319,6 @@ impl Store {
                 id
             }
         };
-        tx.execute("DELETE FROM signin_nonces WHERE expires_ms <= ?1", [now])?;
-        if tx.execute(
-            "INSERT INTO signin_nonces (nonce, expires_ms) VALUES (?1, ?2)
-             ON CONFLICT (nonce) DO NOTHING",
-            params![sign_in.nonce, now + CHALLENGE_LIFETIME * 1000],
-        )? == 0
-        {
-            return Ok(None);
-        }
         let (secret, credential) = identity::issue_credential(
             &tx,
             InviteKind::Person,

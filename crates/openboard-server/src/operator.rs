@@ -51,6 +51,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use crate::identity::{self, InviteKind, LogEntry};
 use crate::names;
 use crate::store::manifests::{self, Of};
+use crate::store::person_invites::{self as invites, Reason};
 use crate::store::skills::{self, VouchError, VouchLog};
 use crate::store::{
     CopyError, BACKUP_PREFIX, DB_FILE_NAME, OLDEST_IDENTITY_SCHEMA, ON_DEMAND_BACKUP_PREFIX,
@@ -61,8 +62,13 @@ use crate::Mode;
 
 pub use crate::identity::{log_kinds, PeopleSettings};
 
+mod person_invites;
 mod signin;
 
+pub use person_invites::{
+    manager_invites, set_manager_invites, EndedPersonInvite, Inviters, ManagerInvites,
+    ManagerInvitesChange, ManagerInvitesReport,
+};
 pub use signin::{
     add_signin_provider, link_signin, list_signin_providers, remove_signin_provider,
     set_signin_provider, unlink_signin, NewSignInProvider, SignInLink, SignInProviderChange,
@@ -317,6 +323,16 @@ pub struct PrincipalInfo {
     pub active_credentials: u64,
     /// Invites, or for a person sign-in links, that can still be used.
     pub pending_invites: u64,
+    /// Who invited a person who came by a manager's invite, one for each
+    /// invite used.
+    pub invited_by: Vec<InvitedBy>,
+}
+
+/// A manager who invited a person, and the board they invited them to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitedBy {
+    pub inviter: String,
+    pub board: String,
 }
 
 /// An invite or a sign-in link that can still be used. Never holds its
@@ -332,6 +348,33 @@ pub struct PendingInvite {
     /// RFC 3339 timestamps in UTC.
     pub created_at: String,
     pub expires_at: String,
+    /// Set for an invite a manager made: nothing exists for the address until
+    /// the first sign-in.
+    pub manager_invite: Option<ManagerInvite>,
+}
+
+/// What an invite a manager made would give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerInvite {
+    pub inviter: String,
+    pub board: String,
+    pub pattern: String,
+    pub verbs: String,
+}
+
+/// Someone who came in through a person, directly or through others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameThrough {
+    pub person: String,
+    pub invited_by: Vec<String>,
+    /// Where they hold `grant.manage` now.
+    pub manages: Vec<Managed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Managed {
+    pub board: String,
+    pub pattern: String,
 }
 
 /// What a revocation changed.
@@ -349,6 +392,10 @@ pub struct Revoked {
     /// IDs of the principal's grants still in force after this call removed
     /// grants.
     pub kept: Vec<String>,
+    /// The invites made by or for this principal that this call ended.
+    pub ended_person_invites: Vec<EndedPersonInvite>,
+    /// Everyone who came in through this person.
+    pub came_through: Vec<CameThrough>,
 }
 
 /// One security log entry. Never holds a token, a code or message text.
@@ -584,6 +631,13 @@ fn new_invite(
     }
     if kind == InviteKind::Person {
         signin::refuse_waiting_address(&tx, name)?;
+        invites::end_address(
+            &tx,
+            name,
+            Reason::AddressTaken,
+            crate::store::grants::OPERATOR,
+            now_ms(),
+        )?;
     }
     let created = identity::create_invite(
         &tx,
@@ -786,9 +840,16 @@ pub fn list_principals(data_dir: &Path) -> Result<Vec<PrincipalInfo>> {
     if matches!(schema, Schema::Old) {
         return Ok(Vec::new());
     }
+    let mut invited_by = invites::invited_by(&conn)?;
     Ok(identity::list_principals(&conn, now_ms())?
         .into_iter()
         .map(|row| PrincipalInfo {
+            invited_by: invited_by
+                .remove(&row.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(inviter, board)| InvitedBy { inviter, board })
+                .collect(),
             id: row.id,
             handle: row.handle,
             kind: row.kind,
@@ -821,7 +882,8 @@ pub fn list_invites(data_dir: &Path) -> Result<Vec<PendingInvite>> {
     if matches!(schema, Schema::Old) {
         return Ok(Vec::new());
     }
-    Ok(identity::list_pending_invites(&conn, now_ms())?
+    let now = now_ms();
+    let mut pending: Vec<PendingInvite> = identity::list_pending_invites(&conn, now)?
         .into_iter()
         .map(|row| PendingInvite {
             id: row.id,
@@ -829,8 +891,27 @@ pub fn list_invites(data_dir: &Path) -> Result<Vec<PendingInvite>> {
             kind: row.kind,
             created_at: rfc3339_from_ms(row.created_ms),
             expires_at: rfc3339_from_ms(row.expires_ms),
+            manager_invite: None,
         })
-        .collect())
+        .collect();
+    pending.extend(
+        invites::open(&conn, now)?
+            .into_iter()
+            .map(|invite| PendingInvite {
+                id: invite.id,
+                principal: invite.email,
+                kind: ActorKind::Person,
+                created_at: rfc3339_from_ms(invite.created_ms),
+                expires_at: rfc3339_from_ms(invite.expires_ms),
+                manager_invite: Some(ManagerInvite {
+                    inviter: invite.inviter,
+                    board: invite.board,
+                    pattern: invite.pattern,
+                    verbs: invite.verbs,
+                }),
+            }),
+    );
+    Ok(pending)
 }
 
 /// Revokes one credential by its ID: a token or a browser session. Revoking
@@ -865,6 +946,8 @@ pub fn revoke_credential(data_dir: &Path, credential_id: &str) -> Result<Revoked
         invites: Vec::new(),
         grants: Vec::new(),
         kept: Vec::new(),
+        ended_person_invites: Vec::new(),
+        came_through: Vec::new(),
     })
 }
 
@@ -887,14 +970,35 @@ fn revoke_named(data_dir: &Path, name: &str, keep_grants: bool) -> Result<Revoke
     let (mut conn, _, _) = open_network(data_dir)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_ms();
+    let mut ended = invites::end_address(
+        &tx,
+        name,
+        Reason::AddressRemoved,
+        crate::store::grants::OPERATOR,
+        now,
+    )?;
     let Some(revoked) = identity::revoke_principal(&tx, name, now)? else {
-        return Err(OperatorError::NoSuchPrincipal(name.to_owned()));
+        if ended.is_empty() {
+            return Err(OperatorError::NoSuchPrincipal(name.to_owned()));
+        }
+        tx.commit()?;
+        return Ok(Revoked {
+            principal: names::handle_key(name),
+            credentials: Vec::new(),
+            invites: Vec::new(),
+            grants: Vec::new(),
+            kept: Vec::new(),
+            ended_person_invites: ended.into_iter().map(Into::into).collect(),
+            came_through: Vec::new(),
+        });
     };
+    ended.extend(revoked.person_invites);
     let grants = if keep_grants {
         Default::default()
     } else {
         crate::store::grants::remove_principal(&tx, &revoked.principal_id, now)?
     };
+    let came_through = came_through(&tx, &revoked.principal_id, now)?;
     tx.commit()?;
     Ok(Revoked {
         principal: revoked.handle,
@@ -902,7 +1006,46 @@ fn revoke_named(data_dir: &Path, name: &str, keep_grants: bool) -> Result<Revoke
         invites: revoked.invites,
         grants: grants.removed,
         kept: grants.kept,
+        ended_person_invites: ended.into_iter().map(Into::into).collect(),
+        came_through,
     })
+}
+
+fn came_through(conn: &Connection, root: &str, now: i64) -> Result<Vec<CameThrough>> {
+    use crate::grants::{Grantee, Group, Verb};
+    let people = invites::came_through(conn, root)?;
+    if people.is_empty() {
+        return Ok(Vec::new());
+    }
+    let held = crate::store::grants::list(conn, None)?;
+    Ok(people
+        .into_iter()
+        .map(|(id, person, invited_by)| {
+            let mut manages: Vec<Managed> = held
+                .iter()
+                .filter(|stored| {
+                    let grant = &stored.grant;
+                    let theirs = match &grant.grantee {
+                        Grantee::Principal(holder) => *holder == id,
+                        Grantee::Group(group) => *group == Group::People,
+                        Grantee::Everyone => false,
+                    };
+                    theirs && grant.verbs.contains(Verb::GrantManage) && grant.is_active(now)
+                })
+                .map(|stored| Managed {
+                    board: stored.board.clone(),
+                    pattern: stored.grant.pattern.to_string(),
+                })
+                .collect();
+            manages.sort_by(|a, b| (&a.board, &a.pattern).cmp(&(&b.board, &b.pattern)));
+            manages.dedup();
+            CameThrough {
+                person,
+                invited_by,
+                manages,
+            }
+        })
+        .collect())
 }
 
 /// The security log, oldest entry first. With `limit`, only the newest
@@ -1379,6 +1522,7 @@ pub fn grant(
     .map_err(|error| OperatorError::InvalidGrant(error.to_string()))?;
     let board_id = crate::store::ensure_board_for_operator(&tx, board)
         .map_err(|error| OperatorError::Storage(error.to_string()))?;
+    invites::end_lapsed(&tx, board_id, crate::store::grants::OPERATOR, now)?;
     let id = crate::store::grants::insert(
         &tx,
         board_id,
@@ -1392,6 +1536,7 @@ pub fn grant(
         .into_iter()
         .find(|stored| stored.grant.id == id)
         .ok_or_else(|| OperatorError::Storage("the new grant vanished".to_owned()))?;
+    invites::end_lapsed(&tx, board_id, crate::store::grants::OPERATOR, now)?;
     tx.commit()?;
     Ok(grant_info(&stored, now))
 }
@@ -1411,7 +1556,9 @@ pub fn ungrant(data_dir: &Path, id: &str) -> Result<GrantInfo> {
     let board_id: i64 = tx.query_row("SELECT board_id FROM grants WHERE id = ?1", [id], |row| {
         row.get(0)
     })?;
+    invites::end_lapsed(&tx, board_id, crate::store::grants::OPERATOR, now)?;
     crate::store::grants::remove(&tx, board_id, id, crate::store::grants::OPERATOR)?;
+    invites::end_lapsed(&tx, board_id, crate::store::grants::OPERATOR, now)?;
     tx.commit()?;
     Ok(grant_info(&stored, now))
 }
