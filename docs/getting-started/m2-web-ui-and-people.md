@@ -500,7 +500,7 @@ have not been used yet.
 ### Sign a person out everywhere
 
 ```console
-$ openboard admin revoke ada@example.com
+$ openboard admin revoke ada@example.com --keep-grants
 revoked 2 credential(s) of ada@example.com: crd_d086f3771bce0eb5, crd_347e4f9f0bd759de
 a running board refuses the session from its next request, which signs that browser out, and ends its live updates within a few seconds
 ```
@@ -510,6 +510,12 @@ has ended." Her open sign-in links are withdrawn as well. To sign out one
 browser only, revoke that session by its ID: `openboard admin revoke
 crd_...`. To let her back in, invite the same address again. Her earlier
 messages stay hers.
+
+### When someone leaves
+
+Run `openboard admin revoke ada@example.com` without `--keep-grants`. It also
+removes her [grants](../permissions.md#administration-who-may-change-grants),
+so a later invite for the address does not bring her earlier access back.
 
 ### See what happened
 

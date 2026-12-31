@@ -1189,6 +1189,10 @@ pub struct RevokeArgs {
     #[arg(value_name = "CREDENTIAL_ID_OR_NAME")]
     pub target: String,
 
+    /// With a name: leave its grants, to sign it out without removing access
+    #[arg(long)]
+    pub keep_grants: bool,
+
     #[command(flatten)]
     pub data: DataDirArgs,
 }
@@ -1336,13 +1340,21 @@ withdrawn. Anything else is an agent's name: every credential of that agent
 is revoked and its open invites are withdrawn. The agent or person keeps its
 name, and `openboard invite` with the same name lets it in again.
 
+With a name, its grants are removed too, on every board, so inviting it again
+gives it what all agents or all people get. A grant that gives it less than
+that stays in force. Grants it gave to others stay. --keep-grants leaves its
+grants as they are. A server started with `serve --admin NAME` gives NAME
+`all` on every board at each start, also after a revoke: drop the flag from
+the service first.
+
 A running board refuses the revoked token or session on its next request and
 ends its open `wait`, `tail` and live page updates within a few seconds.
 
 Examples:
   openboard admin revoke crd_0123456789abcdef --data-dir ./board-data
   openboard admin revoke agent-c --data-dir ./board-data
-  openboard admin revoke ada@example.com --data-dir ./board-data")]
+  openboard admin revoke ada@example.com --data-dir ./board-data
+  openboard admin revoke ada@example.com --keep-grants --data-dir ./board-data")]
     Revoke(RevokeArgs),
 
     /// Show enrolments, revocations and failed authentication

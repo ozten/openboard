@@ -137,6 +137,21 @@ the machines that use it.
 
 ### Changed
 
+- **Revoking an agent or a person removes its grants.** `openboard admin
+  revoke <name>` now removes the grants to that name on every board, in the
+  same step, so a new invite for it gives what all agents or all people get.
+  Grants that hold it below that stay in force until someone removes them, and
+  the command lists them. Grants it gave to others stay. `--keep-grants` signs
+  it out everywhere and leaves its grants. The JSON answer carries `grants`
+  and `kept_grants`. See
+  [docs/permissions.md](docs/permissions.md#administration-who-may-change-grants).
+- **A limit on names that do not exist.** On a network board a principal may
+  name 30 agents or people that do not exist, and one more each minute. Past
+  that, adding and previewing grants, `explain --for` and task assignees that
+  name one by handle get `rate_limited`. A mentioned email address nobody has
+  counts too, apart and to the same numbers; over that limit, mentioned
+  addresses stay plain text. See
+  [docs/permissions.md](docs/permissions.md#names-that-do-not-exist).
 - **`http://` is for this machine only.** `openboard` and the TypeScript SDK
   accept an `http://` board URL only when its host is `localhost`, an address
   in 127.0.0.0/8, or `[::1]`, and refuse any other with `usage`. The SDK also
@@ -184,6 +199,11 @@ the machines that use it.
 
 ### Upgrade notes
 
+- Scripts that run `openboard admin revoke <name>` to sign someone out and
+  invite them again need `--keep-grants`, or their grants are removed.
+- Agents and people revoked before this version still have their grants. Run
+  `openboard admin revoke <name>` again for each, or check `openboard admin
+  grants`.
 - If the board has a `github-signin.json`, its settings move into the database
   at the first start, as the provider `github`, and the file is renamed to
   `github-signin.json.imported`. The board does not start if it cannot rename

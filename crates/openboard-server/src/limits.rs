@@ -5,6 +5,7 @@
 //! is still full a new key is refused rather than tracked, so an attacker
 //! who invents addresses cannot grow the server's memory.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
@@ -33,6 +34,12 @@ pub struct Limits {
     /// Requests with a missing or bad token one client address may make per
     /// minute before it is told to slow down instead.
     pub auth_failures_per_minute: u32,
+    /// Network mode: how many times one principal may name an agent or
+    /// person that does not exist before its requests that name one by
+    /// handle are answered with `rate_limited`. One more is given back each
+    /// minute. Addresses a text mentions are counted apart, to the same
+    /// number.
+    pub unknown_names: u32,
     /// Long-polls plus event streams one credential may hold open at once.
     pub max_waiters: u32,
     /// The longest a long-poll or event stream goes without re-reading its
@@ -93,7 +100,8 @@ pub struct Limits {
 
 impl Default for Limits {
     /// 1200 requests a minute per credential, 10 failed enrolments and 30
-    /// failed authentications a minute per client address, 32 open
+    /// failed authentications a minute per client address, 30 names that do
+    /// not exist per principal and one more each minute, 32 open
     /// long-polls and streams per credential, re-checked every 5 seconds,
     /// last-used times a minute apart; presence live for 2 minutes after a
     /// request, recent for 15 and listed for 30 days; 200 connections, 128 per client
@@ -105,6 +113,7 @@ impl Default for Limits {
             requests_per_minute: 1200,
             joins_per_minute: 10,
             auth_failures_per_minute: 30,
+            unknown_names: 30,
             max_waiters: 32,
             credential_recheck: Duration::from_secs(5),
             last_used_interval: Duration::from_secs(60),
@@ -234,6 +243,166 @@ impl<K: Hash + Eq> RateTable<K> {
                 first: slot.count == limit.saturating_add(1),
             }
         }
+    }
+}
+
+struct Bucket {
+    spent: u32,
+    /// Units come back one per [`WINDOW`] counted from here.
+    since: Instant,
+    refused: bool,
+}
+
+impl Bucket {
+    fn refill(&mut self, now: Instant) {
+        let back = now.duration_since(self.since).as_secs() / WINDOW.as_secs();
+        let back = u32::try_from(back).unwrap_or(u32::MAX);
+        self.spent = self.spent.saturating_sub(back);
+        if self.spent == 0 {
+            self.since = now;
+            self.refused = false;
+        } else {
+            self.since += WINDOW * back;
+        }
+    }
+}
+
+/// Units taken before the work they pay for and given back when it turns out
+/// to cost nothing. A key has `limit` of them and gets one back each minute.
+pub(crate) struct Budget<K> {
+    max_keys: usize,
+    buckets: Mutex<HashMap<K, Bucket>>,
+}
+
+impl<K: Hash + Eq> Budget<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            max_keys: MAX_KEYS,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn take_at(&self, key: K, limit: u32, now: Instant) -> Hit {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !buckets.contains_key(&key) && buckets.len() >= self.max_keys {
+            buckets.retain(|_, bucket| {
+                bucket.refill(now);
+                bucket.spent > 0
+            });
+            if buckets.len() >= self.max_keys {
+                return Hit::Limited {
+                    retry_after: WINDOW.as_secs(),
+                    first: false,
+                };
+            }
+        }
+        let bucket = buckets.entry(key).or_insert(Bucket {
+            spent: 0,
+            since: now,
+            refused: false,
+        });
+        bucket.refill(now);
+        if bucket.spent < limit {
+            bucket.spent += 1;
+            Hit::Allowed
+        } else {
+            let left = WINDOW.saturating_sub(now.duration_since(bucket.since));
+            Hit::Limited {
+                retry_after: left.as_secs_f64().ceil().max(1.0) as u64,
+                first: !std::mem::replace(&mut bucket.refused, true),
+            }
+        }
+    }
+
+    fn give_back(&self, key: &K) {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(bucket) = buckets.get_mut(key) {
+            bucket.spent = bucket.spent.saturating_sub(1);
+        }
+    }
+}
+
+/// A lookup refused because its caller has named too many that do not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverBudget {
+    pub retry_after: u64,
+}
+
+/// One caller's budgets for naming principals that do not exist: one for the
+/// names a request gives by handle, one for the addresses a text mentions.
+pub(crate) struct NameBudget<'a> {
+    of: Option<([&'a Budget<String>; 2], &'a str, u32)>,
+    first_refusal: Cell<bool>,
+}
+
+impl<'a> NameBudget<'a> {
+    pub(crate) fn of(
+        named: &'a Budget<String>,
+        mentioned: &'a Budget<String>,
+        principal_id: &'a str,
+        limit: u32,
+    ) -> Self {
+        Self {
+            of: Some(([named, mentioned], principal_id, limit)),
+            first_refusal: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn unlimited() -> Self {
+        Self {
+            of: None,
+            first_refusal: Cell::new(false),
+        }
+    }
+
+    /// Whether a lookup here was the first one the budget refused.
+    pub(crate) fn first_refused(&self) -> bool {
+        self.first_refusal.get()
+    }
+
+    /// Runs one lookup of a name, which costs a unit only when it returns
+    /// `Ok(None)`. Over the budget, the name is not looked up.
+    pub(crate) fn find<T, E: From<OverBudget>>(
+        &self,
+        look_up: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        self.find_in(0, look_up)
+    }
+
+    /// As [`NameBudget::find`], for an address a text mentions.
+    pub(crate) fn find_mentioned<T, E: From<OverBudget>>(
+        &self,
+        look_up: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        self.find_in(1, look_up)
+    }
+
+    fn find_in<T, E: From<OverBudget>>(
+        &self,
+        which: usize,
+        look_up: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let Some((budgets, principal, limit)) = self.of else {
+            return look_up();
+        };
+        let budget = budgets[which];
+        if let Hit::Limited { retry_after, first } =
+            budget.take_at(principal.to_owned(), limit, Instant::now())
+        {
+            self.first_refusal.set(self.first_refusal.get() || first);
+            return Err(OverBudget { retry_after }.into());
+        }
+        let found = look_up();
+        if !matches!(found, Ok(None)) {
+            budget.give_back(&principal.to_owned());
+        }
+        found
     }
 }
 
@@ -492,5 +661,25 @@ mod tests {
         assert_eq!(counts.total, 3);
         assert_eq!(counts.by_address.get(&a), Some(&(1, 1)));
         assert_eq!(counts.by_address.len(), 3);
+    }
+
+    #[test]
+    fn a_budget_refills_one_a_minute() {
+        let budget = Budget::new();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let limited = |retry_after, first| Hit::Limited { retry_after, first };
+        assert!(budget.take_at("a", 2, at(0)).is_allowed());
+        assert!(budget.take_at("a", 2, at(10)).is_allowed());
+        assert_eq!(budget.take_at("a", 2, at(20)), limited(40, true));
+        assert_eq!(budget.take_at("a", 2, at(30)), limited(30, false));
+        assert!(budget.take_at("b", 2, at(30)).is_allowed());
+        assert!(budget.take_at("a", 2, at(60)).is_allowed());
+        assert_eq!(budget.take_at("a", 2, at(61)), limited(59, false));
+        budget.give_back(&"a");
+        assert!(budget.take_at("a", 2, at(62)).is_allowed());
+        assert!(budget.take_at("a", 2, at(600)).is_allowed());
+        assert!(budget.take_at("a", 2, at(600)).is_allowed());
+        assert_eq!(budget.take_at("a", 2, at(600)), limited(60, true));
     }
 }

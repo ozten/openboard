@@ -909,7 +909,7 @@ async fn revoking_a_standalone_agent_ends_its_approvals() {
         .declared(&lead, &skilled("1", &[("review", "text")]))
         .await;
     approve_as_operator(&board, "lead", "review");
-    operator::revoke_principal(&dir, "lead").unwrap();
+    operator::revoke_principal_keeping_grants(&dir, "lead").unwrap();
 
     let again = board.enrol("lead").await;
     assert!(operator::agent_skills(&dir, "lead")

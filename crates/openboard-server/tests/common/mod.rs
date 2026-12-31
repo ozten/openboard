@@ -104,6 +104,10 @@ impl Board {
     }
 
     pub async fn start(open: bool) -> Self {
+        Self::start_with(open, |_| {}).await
+    }
+
+    pub async fn start_with(open: bool, limit: impl FnOnce(&mut Limits)) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = TempDir::new().unwrap();
         let mut config = Config::new(dir.path().join("data"));
@@ -117,6 +121,7 @@ impl Board {
             credential_recheck: Duration::from_millis(100),
             ..Limits::default()
         };
+        limit(&mut config.limits);
         let server = openboard_server::bind(config).await.unwrap();
         let addr = server.local_addr();
         let http = pinned_client(server.fingerprint().unwrap());

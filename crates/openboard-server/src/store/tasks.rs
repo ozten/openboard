@@ -30,6 +30,7 @@ use super::{
 use crate::authz::Action;
 use crate::authz::Principal;
 use crate::identity::parse_actor_kind;
+use crate::limits::NameBudget;
 use crate::names::{handle_key, ChannelSel};
 use crate::time::{now_ms, now_rfc3339, rfc3339_from_ms};
 
@@ -569,6 +570,7 @@ fn resolve_assignee(
     conn: &Connection,
     spec: &AssigneeSpec,
     creator_principal: &str,
+    names: &NameBudget<'_>,
     local: bool,
 ) -> Result<Assignee> {
     match spec {
@@ -581,8 +583,9 @@ fn resolve_assignee(
             })
         }
         AssigneeSpec::Handle { handle, profile } => {
-            let principal =
-                find_principal(conn, handle, local)?.ok_or(TaskError::InvalidAssignee)?;
+            let principal = names
+                .find(|| find_principal(conn, handle, local))?
+                .ok_or(TaskError::InvalidAssignee)?;
             Ok(Assignee {
                 handle: match profile {
                     Some(profile) => format!("{}/{profile}", principal.handle),
@@ -880,6 +883,7 @@ impl Store {
         by: &Writer,
         issuer: Option<&IssuerSpec>,
         task: NewTask,
+        names: &NameBudget<'_>,
         local: bool,
     ) -> Result<TaskCreated> {
         let mut conn = self.conn();
@@ -918,7 +922,7 @@ impl Store {
         }
         check_needs(&tx, &board, None, &task.needs)?;
         let assignee = match &task.assignee {
-            Some(spec) => Some(resolve_assignee(&tx, spec, &by.principal_id, local)?),
+            Some(spec) => Some(resolve_assignee(&tx, spec, &by.principal_id, names, local)?),
             None => None,
         };
         let (id, channel, revision) = match task.brief {
@@ -927,7 +931,8 @@ impl Store {
                 text,
                 mentions,
             } => {
-                let inserted = insert_message(&tx, &board, &channel, None, by, &text, &mentions)?;
+                let inserted =
+                    insert_message(&tx, &board, &channel, None, by, &text, &mentions, names)?;
                 (inserted.id, channel, 1)
             }
             Brief::Thread(message_id) => {
@@ -1009,6 +1014,7 @@ impl Store {
         channel: &str,
         entries: Vec<BatchEntry>,
         idempotency: Option<(String, String)>,
+        names: &NameBudget<'_>,
         local: bool,
     ) -> Result<TasksCreated> {
         let mut conn = self.conn();
@@ -1109,15 +1115,31 @@ impl Store {
             return Err(TaskError::InvalidNeeds("the batch's needs make a cycle".into()).into());
         }
 
+        let assignees = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .assignee
+                    .as_ref()
+                    .map(|spec| resolve_assignee(&tx, spec, &by.principal_id, names, local))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let mut ids: Vec<String> = Vec::with_capacity(entries.len());
         let mut seq = head(&tx, board.id)?;
         for (index, entry) in entries.iter().enumerate() {
-            let assignee = match &entry.assignee {
-                Some(spec) => Some(resolve_assignee(&tx, spec, &by.principal_id, local)?),
-                None => None,
-            };
-            let inserted =
-                insert_message(&tx, &board, channel, None, by, &entry.text, &entry.mentions)?;
+            let assignee = &assignees[index];
+            let inserted = insert_message(
+                &tx,
+                &board,
+                channel,
+                None,
+                by,
+                &entry.text,
+                &entry.mentions,
+                names,
+            )?;
             set_labels(&tx, &inserted.id, &entry.labels)?;
             let waiting = !internal[index].is_empty()
                 || external[index].iter().try_fold(false, |waiting, need| {
@@ -1326,6 +1348,7 @@ impl Store {
     /// Applies one change to a task. `manage` is whether the caller holds
     /// the task-manage permission in the task's channel, which stands in
     /// for creatorship.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn task_act(
         &self,
         board: &BoardRef,
@@ -1333,6 +1356,7 @@ impl Store {
         id: &str,
         act: Act,
         manage: &dyn Fn(&str) -> bool,
+        names: &NameBudget<'_>,
         local: bool,
     ) -> Result<TaskChanged> {
         let mut conn = self.conn();
@@ -1475,9 +1499,13 @@ impl Store {
                     return Err(TaskError::Finished.into());
                 }
                 let assignee = match &spec {
-                    Some(spec) => {
-                        Some(resolve_assignee(&tx, spec, &task.creator_principal, local)?)
-                    }
+                    Some(spec) => Some(resolve_assignee(
+                        &tx,
+                        spec,
+                        &task.creator_principal,
+                        names,
+                        local,
+                    )?),
                     None => None,
                 };
                 tx.execute(

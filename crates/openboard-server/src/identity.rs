@@ -1567,6 +1567,7 @@ pub(crate) fn issue_credential(
 /// What a revocation changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RevokedIds {
+    pub principal_id: String,
     pub handle: String,
     pub credentials: Vec<String>,
     pub invites: Vec<String>,
@@ -1664,6 +1665,7 @@ pub(crate) fn revoke_principal(
         )?;
     }
     Ok(Some(RevokedIds {
+        principal_id,
         handle,
         credentials,
         invites,

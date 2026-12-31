@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::authz::Action;
 use crate::grants::{Grant, Grantee, Group, Pattern, Verbs};
 use crate::identity;
+use crate::limits::NameBudget;
 use crate::names::{self, board_key};
 use crate::time::now_ms;
 
@@ -215,6 +216,14 @@ pub(crate) fn remove(
     )? == 1)
 }
 
+fn record_replaced(conn: &Connection, id: &str, replaced: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE grants SET replaces = ?1 WHERE id = ?2",
+        [replaced, id],
+    )?;
+    Ok(())
+}
+
 fn grantee_text(grantee: &Grantee) -> String {
     match grantee {
         Grantee::Principal(id) => format!("principal:{id}"),
@@ -369,6 +378,117 @@ pub(crate) fn principal_by_handle(
             identity::parse_actor_kind(&kind).map(|kind| (id, kind, handle))
         })
     })
+}
+
+/// What [`remove_principal`] did, by grant ID.
+#[derive(Debug, Default)]
+pub(crate) struct Removal {
+    pub removed: Vec<String>,
+    /// The principal's grants in force afterwards.
+    pub kept: Vec<String>,
+}
+
+/// Takes the grants of `principal_id` off every board. At a pattern where
+/// they hold it below what its kind gets from group and `everyone` grants,
+/// each stays with the verbs the kind always gets there, and its own end.
+pub(crate) fn remove_principal(
+    conn: &Connection,
+    principal_id: &str,
+    now: i64,
+) -> rusqlite::Result<Removal> {
+    // Offline operator commands can open databases before migration.
+    if !conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'grants')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(Removal::default());
+    }
+    let records_replaced: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('grants') WHERE name = 'replaces')",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(kind) = principal_kind(conn, principal_id)? else {
+        return Ok(Removal::default());
+    };
+    let subject = crate::grants::Subject {
+        id: principal_id.to_owned(),
+        kind,
+    };
+    let own = Grantee::Principal(principal_id.to_owned());
+    let boards: Vec<i64> = conn
+        .prepare("SELECT id FROM boards ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut removed = Vec::new();
+    for board_id in boards {
+        let (principals, general): (Vec<Grant>, Vec<Grant>) = list(conn, Some(board_id))?
+            .into_iter()
+            .map(|stored| stored.grant)
+            .filter(|grant| grant.is_active(now))
+            .partition(|grant| matches!(grant.grantee, Grantee::Principal(_)));
+        let mut places: Vec<(Pattern, Vec<Grant>)> = Vec::new();
+        for grant in principals.into_iter().filter(|grant| grant.grantee == own) {
+            match places.iter_mut().find(|(place, _)| *place == grant.pattern) {
+                Some((_, held)) => held.push(grant),
+                None => places.push((grant.pattern.clone(), vec![grant])),
+            }
+        }
+        for (pattern, held) in places {
+            let at = crate::grants::probe(&pattern);
+            let ends = |grants: &[Grant]| -> Vec<i64> {
+                grants
+                    .iter()
+                    .filter_map(|grant| grant.expires_at)
+                    .filter(|end| *end > now)
+                    .collect()
+            };
+            let mut held_down = held.iter().any(|grant| grant.verbs.is_empty());
+            let mut always = Verbs::all();
+            for moment in [vec![now], ends(&held), ends(&general)].concat() {
+                let given = crate::grants::evaluate(&general, &subject, &at, moment).verbs;
+                always = always.intersect(given);
+                let mut active = held
+                    .iter()
+                    .filter(|grant| grant.is_active(moment))
+                    .peekable();
+                if active.peek().is_some() {
+                    let union = active.fold(Verbs::NONE, |set, grant| set.union(grant.verbs));
+                    held_down |= !union.contains_all(given);
+                }
+            }
+            for grant in &held {
+                let keep = held_down.then(|| grant.verbs.intersect(always));
+                if keep == Some(grant.verbs) {
+                    continue;
+                }
+                remove(conn, board_id, &grant.id, OPERATOR)?;
+                removed.push(grant.id.clone());
+                if let Some(keep) = keep {
+                    let id = insert(
+                        conn,
+                        board_id,
+                        &pattern,
+                        &own,
+                        keep,
+                        grant.expires_at,
+                        OPERATOR,
+                    )?;
+                    if records_replaced {
+                        record_replaced(conn, &id, &grant.id)?;
+                    }
+                }
+            }
+        }
+    }
+    let kept = list(conn, None)?
+        .into_iter()
+        .map(|stored| stored.grant)
+        .filter(|grant| grant.grantee == own && grant.is_active(now))
+        .map(|grant| grant.id)
+        .collect();
+    Ok(Removal { removed, kept })
 }
 
 /// The most principals a preview names besides the grantee and the caller.
@@ -760,6 +880,7 @@ fn apply(
     by: &super::Writer,
     issuer: &IssuerSpec,
     request: &GrantRequest,
+    names: &NameBudget<'_>,
     now: i64,
 ) -> super::Result<Applied> {
     super::require_usable(tx, issuer.credential_id.as_deref(), now)?;
@@ -795,27 +916,35 @@ fn apply(
             let grantee = match who {
                 Who::Everyone => Grantee::Everyone,
                 Who::Group(group) => Grantee::Group(*group),
-                Who::Handle(handle) => match principal_by_handle(tx, handle)? {
-                    Some((id, _, _)) => Grantee::Principal(id),
-                    None => {
-                        issuer
-                            .check(|iss| {
-                                crate::grants::check_issue(
-                                    &before,
-                                    iss,
-                                    pattern,
-                                    *verbs,
-                                    *expires_at,
-                                    now,
-                                )
-                                .map(drop)
-                            })
-                            .map_err(refused)?;
+                Who::Handle(handle) => {
+                    let found = names.find::<_, super::StoreError>(|| {
+                        let found = principal_by_handle(tx, handle)?;
+                        if found.is_none() {
+                            // Authority is judged before saying that there
+                            // is no such name.
+                            issuer
+                                .check(|iss| {
+                                    crate::grants::check_issue(
+                                        &before,
+                                        iss,
+                                        pattern,
+                                        *verbs,
+                                        *expires_at,
+                                        now,
+                                    )
+                                    .map(drop)
+                                })
+                                .map_err(refused)?;
+                        }
+                        Ok(found)
+                    })?;
+                    let Some((id, _, _)) = found else {
                         return Err(super::StoreError::Grant(GrantFailure::NoSuchPrincipal(
                             handle.clone(),
                         )));
-                    }
-                },
+                    };
+                    Grantee::Principal(id)
+                }
             };
             let mut new = Grant {
                 id: String::new(),
@@ -853,10 +982,7 @@ fn apply(
                 .map_err(refused)?;
             remove(tx, board_id, id, &by.actor.handle)?;
             new.id = write(&new)?;
-            tx.execute(
-                "UPDATE grants SET replaces = ?1 WHERE id = ?2",
-                [id, &new.id],
-            )?;
+            record_replaced(tx, &new.id, id)?;
             let grant = read_back(&new.id)?;
             after.retain(|grant| grant.id != *id);
             after.push(new);
@@ -1053,6 +1179,7 @@ fn post_notices(
                 candidates: Vec::new(),
                 local: false,
             },
+            &NameBudget::unlimited(),
         )?;
         tx.execute(
             "INSERT INTO labels (message_id, thread_id, key, value) VALUES (?1, ?1, ?2, ?3)",
@@ -1080,12 +1207,13 @@ impl super::Store {
         by: &super::Writer,
         issuer: &IssuerSpec,
         request: &GrantRequest,
+        names: &NameBudget<'_>,
         managed_until: Option<i64>,
     ) -> super::Result<GrantOutcome> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
-        let applied = apply(&tx, board.id, by, issuer, request, now)?;
+        let applied = apply(&tx, board.id, by, issuer, request, names, now)?;
         if let Some(until) = managed_until {
             if unmanaged_from(&tx, &applied, now)?.is_some_and(|from| from < until) {
                 return Err(super::StoreError::Grant(GrantFailure::LeavesUnmanaged));
@@ -1111,12 +1239,13 @@ impl super::Store {
         by: &super::Writer,
         issuer: &IssuerSpec,
         request: &GrantRequest,
+        names: &NameBudget<'_>,
     ) -> super::Result<GrantForecast> {
         let draft = {
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_ms();
-            let applied = apply(&tx, board.id, by, issuer, request, now)?;
+            let applied = apply(&tx, board.id, by, issuer, request, names, now)?;
             Draft::read(&tx, applied, &issuer.subject.id, now)?
         };
         let removes = matches!(request, GrantRequest::Remove { .. });
@@ -1184,8 +1313,11 @@ impl super::Store {
     pub(crate) fn principal_named(
         &self,
         handle: &str,
+        names: &NameBudget<'_>,
     ) -> super::Result<Option<(crate::grants::Subject, String)>> {
-        Ok(principal_by_handle(&self.conn(), handle)?
+        let conn = self.conn();
+        Ok(names
+            .find::<_, super::StoreError>(|| Ok(principal_by_handle(&conn, handle)?))?
             .map(|(id, kind, handle)| (crate::grants::Subject { id, kind }, handle)))
     }
 

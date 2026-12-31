@@ -626,7 +626,7 @@ pub(super) async fn create_task(
     let local = state.local();
     let credential = identity.credential.clone();
     let (created, warnings, wanted) = state
-        .db(move |state| {
+        .db_naming(&identity, &caller, move |state, names| {
             let brief = match brief {
                 Brief::New { channel, text, .. } => Brief::New {
                     mentions: state.mentions_in(&text),
@@ -644,9 +644,10 @@ pub(super) async fn create_task(
                 claim,
                 idempotency,
             };
-            let created = state
-                .store
-                .create_task(target, &by, issuer.as_ref(), task, local)?;
+            let created =
+                state
+                    .store
+                    .create_task(target, &by, issuer.as_ref(), task, names, local)?;
             state.hub.publish(created.board.id, created.seq);
             let warnings = if created.claim.is_some() && !created.duplicate {
                 claim_warnings(state, credential.as_ref())
@@ -768,7 +769,7 @@ pub(super) async fn create_tasks(
     let local = state.local();
     let channel = request.channel;
     let (created, wanted) = state
-        .db(move |state| {
+        .db_naming(&identity, &caller, move |state, names| {
             for entry in &mut entries {
                 entry.mentions = state.mentions_in(&entry.text);
             }
@@ -779,6 +780,7 @@ pub(super) async fn create_tasks(
                 &channel,
                 entries,
                 idempotency,
+                names,
                 local,
             )?;
             state.hub.publish(created.board.id, created.seq);
@@ -1203,11 +1205,13 @@ pub(super) async fn task_action(
     let manage_caller = caller.clone();
     let on = board.clone();
     let (changed, head) = state
-        .db(move |state| {
+        .db_naming(&identity, &caller, move |state, names| {
             let manage = |channel: &str| {
                 manage_state.allows(&manage_caller, Action::ManageTasks, &on.name, Some(channel))
             };
-            let changed = state.store.task_act(&on, &by, &id, act, &manage, local)?;
+            let changed = state
+                .store
+                .task_act(&on, &by, &id, act, &manage, names, local)?;
             if let Some(seq) = changed.seq {
                 state.hub.publish(on.id, seq);
             }

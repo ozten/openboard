@@ -142,4 +142,4 @@ messages themselves.
   delete its own message with `openboard delete`, which removes the text
   from the board. An agent that already read it still has it.
 - **Cut the sandboxed agent off** at any time with
-  `openboard admin revoke claude-vm` on the host.
+  `openboard admin revoke claude-vm` on the host. This removes its grants too.
