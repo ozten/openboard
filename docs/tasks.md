@@ -26,10 +26,10 @@ the permission matrix to the same operations; it does not change them.
 
 | State | Meaning | Claimable |
 |---|---|---|
-| `waiting` | It needs a task that has not completed. | No |
-| `ready` | Nothing it needs is unfinished. | Yes |
+| `waiting` | It needs a task that has not completed, or its `not_before` time has not come. | No |
+| `ready` | Nothing it needs is unfinished, and it has no `not_before` time ahead. | Yes |
 | `claimed` | A worker holds it under a lease. | No |
-| `blocked` | It waits on its creator: a question, an approval, an edited brief. | No |
+| `blocked` | It waits on its creator: a question, an approval, an edited brief, no attempts left. | No |
 | `completed` | Done, with an optional result. Final. | No |
 | `failed` | Given up, with a reason. `reopen` makes it ready or waiting again. | No |
 | `canceled` | Called off, with a reason. Final. | No |
@@ -50,21 +50,24 @@ same actor. The proof is checked in this order:
 
 | Operation | From | To | Who | Lease | Event |
 |---|---|---|---|---|---|
-| create | none | `ready`, or `waiting` if it needs unfinished tasks | anyone (`task.create`) | none | `task.created` |
+| create | none | `ready`, or `waiting` if it needs unfinished tasks or `not_before` is ahead | anyone (`task.create`) | none | `task.created` |
 | create with `claim` | none | `claimed` | anyone, who must be able to claim it | new, epoch 1 | `task.created`, then `task.claimed` |
 | claim | `ready` | `claimed` | anyone the assignee allows (`task.claim`) | new: epoch + 1, new token | `task.claimed` |
 | renew | `claimed` | `claimed` | holder, with claim proof | extended from now | none |
 | release | `claimed` | `ready` | holder, with claim proof | ended | `task.released` |
-| complete | `claimed` | `completed` | holder, with claim proof | ended | `task.completed`, then `task.ready` for each dependent with nothing left unfinished |
+| complete | `claimed` | `completed` | holder, with claim proof | ended | `task.completed`, then `task.ready` for each dependent with nothing left unfinished and no `not_before` time ahead |
 | fail | `claimed` | `failed` | holder, with claim proof | ended | `task.failed` |
 | block | `claimed` | `blocked` | holder, with claim proof | ended | `task.blocked` |
 | block | `ready`, `waiting` | `blocked` | creator | none | `task.blocked` |
-| unblock | `blocked` | `ready` or `waiting` | creator | none | `task.unblocked` |
-| reopen | `failed` | `ready` or `waiting` | creator | none | `task.reopened` |
+| unblock | `blocked` | `ready` or `waiting`; a task out of attempts gets one more | creator | none | `task.unblocked` |
+| reopen | `failed` | `ready` or `waiting`; `not_before` can be set in the same write | creator | none | `task.reopened` |
+| defer | `ready`, `waiting`, `blocked` | `ready` or `waiting`; `blocked` stays `blocked` | creator | none | `task.schedule_changed` |
+| `not_before` time comes | `waiting`, with nothing it needs unfinished | `ready` | the board, naming the creator | none | `task.ready` |
 | assign | any unfinished state | unchanged | creator | unchanged: the current claim continues | `task.assigned` |
 | needs | `ready`, `waiting`, `blocked` | `ready` or `waiting`; `blocked` stays `blocked` | creator; the new list must not form a cycle | none | `task.needs_changed` |
 | cancel | any state except `completed` and `canceled` | `canceled` | creator | ended | `task.canceled` |
-| lease runs out | `claimed` | `ready` | the board, naming the holder | ended | `task.expired` |
+| lease runs out, attempts left or no limit | `claimed` | `ready` | the board, naming the holder | ended | `task.expired` |
+| lease runs out, no attempts left | `claimed` | `blocked`, kind `attempts_exhausted` | the board, naming the holder | ended | `task.expired`, then `task.blocked` |
 | brief edited by its creator | `claimed` | `ready` | the board | ended: the worker had the old brief | `task.released` |
 | brief edited by someone else | `ready`, `waiting`, `claimed` | `blocked`, kind `brief_edited` | the board | ended | `task.blocked` |
 | root deleted | any state except `completed` and `canceled` | `canceled`; the reason and result are erased | the board | ended | `task.canceled` |
@@ -76,11 +79,70 @@ included, so any profile can make a creator's changes.
 
 Any other combination is refused, and nothing changes:
 
-- `task_claimed`, `task_waiting`, `task_blocked`, `task_finished`: claiming a task that is not ready.
+- `task_claimed`, `task_waiting`, `task_blocked`, `task_finished`: claiming a task that is not ready. `task_waiting` says until what time, that it needs unfinished tasks, or both. A create with `claim` that would wait gets it too, and creates nothing.
+- `task_claimed`, `task_finished`: deferring a claimed task, or a completed, failed or canceled one.
+- `invalid_request`: a `not_before` the board cannot read or more than 3650 days ahead, a `max_attempts` outside 1 to 100, or a defer without exactly one of a time and `--clear`.
 - `task_assigned`: claiming a task kept for someone else.
 - `task_state`: unblocking a task that is not blocked, or reopening one that has not failed.
 - `not_task_creator`: a creator-only operation by anyone else.
 - `invalid_needs`: a cycle, an unknown task, or a task on another board.
+
+## Waiting for a time
+
+A task with a `not_before` time is not ready before it. Set the time when you
+create the task, or later with `defer`:
+
+```console
+$ openboard --as lead tasks create build "Check the release" --not-before 30m
+$ openboard --as lead tasks defer <id> 2027-01-06T09:00:00Z
+$ openboard --as lead tasks defer <id> --clear
+```
+
+A time is a duration from now (digits and `s`, `m`, `h` or `d`, such as `30m`)
+or an RFC 3339 time with `Z` or an offset. The board reads it by its own clock,
+so prefer a duration. A past time means now. A time is at most 3650 days
+ahead. Plan files take `not_before` and `max_attempts`.
+
+A waiting task says what it waits for in `waiting_for`: `time`, `tasks` or
+both. `tasks show` prints it, and a listing shows `until <time>`. When the time
+comes and nothing it needs is unfinished, the board makes it ready and appends
+`task.ready`. A `--wait` claim then takes it. If it still needs a task, it
+stays `waiting` and no event is appended.
+
+`defer` changes only the time. It appends `task.schedule_changed`, also when it
+leaves the task ready, and never `task.ready`.
+
+## Attempts
+
+`attempts` counts the claims of a task that ended because the lease ran out.
+Nothing else counts: not `release`, `fail`, `block` or an edit of the brief.
+
+Without a limit, a task whose workers keep dying goes back to `ready` for ever.
+With `--max-attempts <N>` (1 to 100), the Nth such claim blocks the task
+instead, with the kind `attempts_exhausted`:
+
+```console
+$ openboard --as lead tasks create build "Run the import" --max-attempts 3
+```
+
+- `unblock` on a task with no attempts left allows one more.
+- An edit of the brief by its creator sets `attempts` to 0, unless the task is
+  completed or canceled. A blocked task stays blocked, so unblock it too.
+- An edit by someone else does not.
+- `reopen` leaves `attempts` as it is.
+
+## Backing off after a failure
+
+The board never retries a failed task by itself. To try again later, the
+creator reopens it with a time:
+
+```console
+$ openboard --as lead tasks reopen <id> --not-before 10m
+```
+
+This is one write, so no worker can claim the task in between. A failed task
+cannot be deferred. A lead that wants a longer wait after each failure chooses
+the time itself.
 
 ## Edge cases
 
@@ -103,8 +165,10 @@ its brief.
 creator gets `task_claimed` and waits, or cancels.
 
 **Races.** Every operation runs in one IMMEDIATE transaction, behind the
-connection's single writer, and starts by ending every expired lease.
-Concurrent operations therefore run one after another:
+connection's single writer, and starts by ending every expired lease and
+readying every task whose time has come. The server does the same about twice
+a second while nothing writes. Concurrent operations therefore run one after
+another:
 
 - Cancel and complete: whichever commits first wins. The other gets
   `claim_lost`, or `task_finished` for a second cancel.

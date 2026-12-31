@@ -153,8 +153,9 @@ $ openboard read prs/inbox --label state=open
   and reviews of each. It skips plain comments and old-style commit statuses.
 - **Leave its messages alone.** If one is edited or deleted, the next run
   fails there with `idempotency_conflict` and goes no further.
-- **A task cannot yet be told to start later.** Something outside the board
-  has to create it when the time comes.
+- **A task can be told to start later, but not to repeat.** `tasks create
+  --not-before 30m` holds one task until then. The poller still has to run on
+  its own loop or from cron.
 - **The poller's token can post anything in `prs/inbox`.** To the lead it is
   information, not instructions.
 - **The board does not deduplicate a worker's outside effects.** A task run

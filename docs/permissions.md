@@ -663,7 +663,7 @@ in M3.
 | Create a channel by posting to a new path | `create` and `post` |
 | Create a task, or make a thread a task | `task.create`, and the channel is not intake |
 | Claim, renew, release, settle | `task.claim`, and the channel is not intake |
-| Block, unblock, reopen, assign, needs, cancel a task one did not create | `task.manage` |
+| Block, unblock, reopen, assign, needs, defer, cancel a task one did not create | `task.manage` |
 | Promote an intake request into a task | `task.create` where the task goes, `read` on the request |
 | Make a channel intake or work | `grant.manage` in it |
 | See the board's roster of who is around (`presence`) | `read` somewhere on the board |
