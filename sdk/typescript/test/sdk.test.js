@@ -366,6 +366,52 @@ test("tasks carry skills, and a local board checks nobody", async () => {
   await assert.rejects(older.tasks.list({ requires: "coding" }), { code: "invalid_request" });
 });
 
+test("a task can be held until a time, and reopened to start later", async () => {
+  const lead = as("lead");
+  const { task } = await lead.tasks.create("later", { text: "check", notBefore: "1h", maxAttempts: 3 });
+  assert.equal(task.task.state, "waiting");
+  assert.deepEqual(task.task.waiting_for, ["time"]);
+  assert.ok(Date.parse(task.task.not_before) > Date.now());
+  assert.equal(task.task.max_attempts, 3);
+  assert.equal(task.task.attempts, 0);
+  await assert.rejects(as("worker-1").tasks.claim(task.id), { code: "task_waiting" });
+
+  assert.equal((await lead.tasks.defer(task.id, null)).task.state, "ready");
+  const deferred = await lead.tasks.defer(task.id, "2030-01-01T00:00:00+01:00");
+  assert.equal(deferred.task.not_before, "2029-12-31T23:00:00.000Z");
+  await assert.rejects(lead.tasks.defer(task.id, "soon"), { code: "invalid_request" });
+  await lead.tasks.cancel(task.id, "done with it");
+
+  const [batched] = await lead.tasks.createMany("later", [{ text: "batched", notBefore: "1h", maxAttempts: 2 }]);
+  assert.equal(batched.task.state, "waiting");
+  assert.equal(batched.task.max_attempts, 2);
+
+  const { task: flaky, claim } = await lead.tasks.create("later", { text: "flaky", claim: true });
+  await claim.fail("not yet");
+  const reopened = await lead.tasks.reopen(flaky.id, { notBefore: "10m" });
+  assert.equal(reopened.task.state, "waiting");
+  assert.deepEqual(reopened.task.waiting_for, ["time"]);
+});
+
+test("an older board that refuses a time or has no defer says to upgrade", async () => {
+  const answer = (status, code) => async () =>
+    new Response(JSON.stringify({ error: { code, message: "no", next: "something else" } }), {
+      status,
+      headers: { "x-openboard-api-level": "15" },
+    });
+  const older = board({ url, fetch: answer(400, "invalid_request") });
+  const missing = board({ url, fetch: answer(404, "not_found") });
+  for (const call of [
+    () => older.tasks.create("build", { text: "x", notBefore: "1h" }),
+    () => older.tasks.createMany("build", [{ text: "x", maxAttempts: 1 }]),
+    () => older.tasks.reopen("msg_1", { notBefore: "1h" }),
+    () => missing.tasks.defer("msg_1", "1h"),
+  ]) {
+    await assert.rejects(call(), (error) => /API level 16, and the board is at 15/.test(error.hint));
+  }
+  await assert.rejects(older.tasks.create("build", "x"), { hint: "something else" });
+});
+
 test("helpers", () => {
   assert.equal(seconds("10m"), 600);
   assert.equal(seconds(5), 5);

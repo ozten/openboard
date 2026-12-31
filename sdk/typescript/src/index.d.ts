@@ -47,6 +47,14 @@ export interface Task {
   /** Rises with every claim. */
   epoch: number;
   needs: string[];
+  /** The task is not ready before this time, RFC 3339. */
+  not_before?: string;
+  /** While waiting: what for. */
+  waiting_for?: Array<"time" | "tasks">;
+  /** Claims that ended because the lease ran out. Absent below API level 16. */
+  attempts?: number;
+  /** The number of such claims that blocks the task. */
+  max_attempts?: number;
   /** Skills a claimer must hold, each `skill:level`. Routes work; hides nothing. */
   requires?: string[];
   prefers?: string[];
@@ -216,7 +224,7 @@ export interface BoardSkills {
 
 export interface BoardEvent {
   cursor: string;
-  /** Such as `message.posted` or `task.completed`. */
+  /** Such as `message.posted`, `task.completed` or `task.schedule_changed`. */
   type: string;
   board: string;
   channel: string;
@@ -361,6 +369,13 @@ export interface NewTaskOptions {
   prefers?: string[];
   /** A profile of your login, or `@name[/profile]`. */
   for?: string;
+  /**
+   * Hold the task until then: a duration such as `"30m"`, or an RFC 3339 time
+   * with `Z` or an offset. Needs API level 16.
+   */
+  notBefore?: string;
+  /** Block the task after this many claims end with the lease running out. Needs API level 16. */
+  maxAttempts?: number;
   /** Claim it yourself in the same write. */
   claim?: boolean;
   lease?: Duration;
@@ -376,6 +391,8 @@ export interface TaskInBatch {
   requires?: string[];
   prefers?: string[];
   for?: string;
+  notBefore?: string;
+  maxAttempts?: number;
 }
 
 export interface TaskList {
@@ -425,7 +442,9 @@ export declare class Tasks {
   held(id: string, claim: { epoch: number; token: string }): HeldTask;
   block(id: string, reason: string, options?: { kind?: string }): Promise<Message>;
   unblock(id: string): Promise<Message>;
-  reopen(id: string): Promise<Message>;
+  reopen(id: string, options?: { notBefore?: string }): Promise<Message>;
+  /** With null, removes the time. */
+  defer(id: string, when: string | null): Promise<Message>;
   assign(id: string, actor: string | null): Promise<Message>;
   needs(id: string, needs: string[]): Promise<Message>;
   cancel(id: string, reason: string): Promise<Message>;

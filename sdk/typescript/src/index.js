@@ -23,9 +23,16 @@ const PROFILE_HEADER = "x-board-profile";
 const API_LEVEL_HEADER = "x-openboard-client-api-level";
 const BOARD_LEVEL_HEADER = "x-openboard-api-level";
 const SKILLS_LEVEL = 10;
+const SCHEDULING_LEVEL = 16;
 const RATE_LIMIT_RETRIES = 4;
 const RENEWAL_LOOKS = 30;
 const RENEWAL_LOOK_MS = 100;
+
+const UPGRADE_HINT = "ask the board's operator to upgrade the server";
+
+function tooOld(minLevel, level) {
+  return `this needs a board at API level ${minLevel}, and the board is at ${level}`;
+}
 
 /** A failure, from the board (`origin: "board"`) or decided here (`"handle"`). */
 export class BoardError extends Error {
@@ -349,13 +356,13 @@ export class Board {
           origin: "handle",
         });
       }
+      const level = Number(response.headers.get(BOARD_LEVEL_HEADER)) || 0;
       if (response.ok) {
-        const level = Number(response.headers.get(BOARD_LEVEL_HEADER)) || 0;
         if (minLevel && level < minLevel) {
           throw new BoardError({
             code: "invalid_request",
-            message: `this needs a board at API level ${minLevel}, and the board is at ${level}`,
-            hint: "ask the board's operator to upgrade the server",
+            message: tooOld(minLevel, level),
+            hint: UPGRADE_HINT,
             origin: "handle",
           });
         }
@@ -366,7 +373,11 @@ export class Board {
       const failure = new BoardError({
         code: error.code ?? "bad_response",
         message: error.message ?? `the board answered ${response.status}`,
-        hint: error.next ?? null,
+        // An older board refuses a field or a route it does not have.
+        hint:
+          minLevel && level && level < minLevel && (error.code === "not_found" || error.code === "invalid_request")
+            ? `${tooOld(minLevel, level)}; ${UPGRADE_HINT}`
+            : (error.next ?? null),
         status: response.status,
         retryAfter,
       });
@@ -591,6 +602,19 @@ export class Board {
 // Tasks
 // ---------------------------------------------------------------------------
 
+/** A batch entry as the board takes it. */
+function batchEntry({ notBefore, maxAttempts, ...entry }) {
+  return {
+    ...entry,
+    ...(notBefore != null && { not_before: notBefore }),
+    ...(maxAttempts != null && { max_attempts: maxAttempts }),
+  };
+}
+
+function scheduled(entry) {
+  return entry.not_before != null || entry.max_attempts != null;
+}
+
 /** What creating a task takes besides its text. */
 function taskFields(options) {
   return {
@@ -599,6 +623,8 @@ function taskFields(options) {
     requires: options.requires,
     prefers: options.prefers,
     for: options.for,
+    not_before: options.notBefore,
+    max_attempts: options.maxAttempts,
     claim: options.claim || undefined,
     lease_secs: seconds(options.lease, "lease"),
     idempotency_key: options.id,
@@ -612,8 +638,8 @@ export class Tasks {
     this.#board = owner;
   }
 
-  #act(id, action, body = {}, signal) {
-    return this.#board.request("POST", `/tasks/${encodeURIComponent(id)}/${action}`, { body, signal });
+  #act(id, action, body = {}, signal, minLevel) {
+    return this.#board.request("POST", `/tasks/${encodeURIComponent(id)}/${action}`, { body, signal, minLevel });
   }
 
   /**
@@ -621,13 +647,20 @@ export class Tasks {
    * thread holding that message. `input` is the brief, or an object with
    * `text`, `labels`, `needs` (task IDs), `for` (a profile, or
    * `@name[/profile]`), `claim: true` and `id` (an idempotency key).
+   * `notBefore` (a duration such as `30m`, or an RFC 3339 time) holds the
+   * task until then, and `maxAttempts` blocks it after that many claims end
+   * with the lease running out. Both need API level 16.
    * `requires` (`skill[:level]`) and `prefers` (skill IDs) route work and
    * hide nothing. Returns `{ task, claim?, warnings }`.
    */
   async create(target, input = {}) {
     const options = typeof input === "string" ? { text: input } : input;
     const place = typeof target === "string" ? { channel: target, text: options.text } : { thread_id: target.re };
-    const response = await this.#board.request("POST", "/tasks", { body: { ...place, ...taskFields(options) } });
+    const body = { ...place, ...taskFields(options) };
+    const response = await this.#board.request("POST", "/tasks", {
+      body,
+      minLevel: scheduled(body) ? SCHEDULING_LEVEL : undefined,
+    });
     return {
       task: response.task,
       claim: response.claim ? new ClaimedTask(this, response.claim) : undefined,
@@ -643,8 +676,10 @@ export class Tasks {
    * With `id` the call is idempotent. Returns the tasks in order.
    */
   async createMany(channel, tasks, { id } = {}) {
+    const entries = tasks.map(batchEntry);
     const response = await this.#board.request("POST", "/tasks/batch", {
-      body: { channel, tasks, idempotency_key: id },
+      body: { channel, tasks: entries, idempotency_key: id },
+      minLevel: entries.some(scheduled) ? SCHEDULING_LEVEL : undefined,
     });
     return response.tasks;
   }
@@ -713,9 +748,22 @@ export class Tasks {
     return (await this.#act(id, "unblock")).task;
   }
 
-  /** Makes a failed task ready again. Creator only. */
-  async reopen(id) {
-    return (await this.#act(id, "reopen")).task;
+  /**
+   * Makes a failed task ready again, or with `notBefore` holds it until then,
+   * in the same write. Creator only.
+   */
+  async reopen(id, { notBefore } = {}) {
+    const level = notBefore == null ? undefined : SCHEDULING_LEVEL;
+    return (await this.#act(id, "reopen", { not_before: notBefore }, undefined, level)).task;
+  }
+
+  /**
+   * Holds a task until `when`, a duration such as `30m` or an RFC 3339 time,
+   * or with null removes the time. Creator only. Needs API level 16.
+   */
+  async defer(id, when) {
+    const body = when == null ? { clear: true } : { not_before: when };
+    return (await this.#act(id, "defer", body, undefined, SCHEDULING_LEVEL)).task;
   }
 
   /** Keeps a task for `actor` (a profile, or `@name[/profile]`), or for anyone with null. Creator only. */

@@ -35,6 +35,15 @@ async function worker(): Promise<void> {
   const unmet: string[] = made.warnings.map((warning) => warning.code);
   void unmet;
   await lead.tasks.list({ requires: "coding" });
+  const later = await lead.tasks.create("build", { text: "check", notBefore: "30m", maxAttempts: 3 });
+  const reasons: string[] = later.task.task?.waiting_for ?? [];
+  void reasons;
+  const tried: number = later.task.task?.attempts ?? 0;
+  void tried;
+  await lead.tasks.createMany("build", [{ text: "x", notBefore: "1h", maxAttempts: 2 }]);
+  await lead.tasks.defer(later.task.id, "2h");
+  await lead.tasks.defer(later.task.id, null);
+  await lead.tasks.reopen(later.task.id, { notBefore: "10m" });
   await team.tasks.claim({ channel: "build", requires: "coding" });
   const { wanted, wanted_more } = await lead.skills();
   const more: boolean | undefined = wanted_more;
