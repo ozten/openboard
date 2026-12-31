@@ -199,7 +199,10 @@ pub const CURSOR_START: &str = "start";
 /// Level 13 changes a grant in one step (`PUT /v1/boards/{board}/grants/{id}`,
 /// [`grants::ChangeGrant`]) and previews a change without making it (`POST
 /// /v1/boards/{board}/grants/preview`, [`grants::GrantPreview`]).
-pub const API_LEVEL: u32 = 13;
+///
+/// Level 14 lists who changed which grant and when (`GET
+/// /v1/boards/{board}/grants/history`, [`grants::HistoryList`]).
+pub const API_LEVEL: u32 = 14;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";

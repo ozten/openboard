@@ -111,9 +111,13 @@ screenshots.
    person in one channel.
 2. **Change access.** Add, change and remove, with the preview and the
    confirmations.
-3. **History and private channels.** Who changed what and when, and a
-   **Private** option in **New channel**. Whoever creates a private channel
-   manages it, with no operator involved.
+3. **History and private channels.** A **History** section below the grants
+   says who changed what and when, from the grants the board already keeps. A
+   change made from then on records which grant it replaced, so it reads as one
+   entry. Each person sees the entries for what they manage now. A **Private**
+   option in the thread form creates the channel private and posts to it only
+   once it is known to be private. Whoever creates a private channel manages
+   it, with no operator involved.
 
 **Inviting people comes next.** An invite creates a sign-in link, so it needs
 its own rules and its own design. For example, a manager must never be able to

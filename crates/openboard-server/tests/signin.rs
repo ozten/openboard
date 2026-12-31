@@ -378,6 +378,8 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
          DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
+         DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
+         ALTER TABLE grants DROP COLUMN replaces;
          PRAGMA user_version = 6;",
     )
     .unwrap();
@@ -455,6 +457,8 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
          DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
+         DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
+         ALTER TABLE grants DROP COLUMN replaces;
          PRAGMA user_version = 7;",
     )
     .unwrap();
@@ -1243,6 +1247,8 @@ async fn upgrading_from_schema_12_adds_providers() {
         "DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
+         DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
+         ALTER TABLE grants DROP COLUMN replaces;
          PRAGMA user_version = 12;",
     )
     .unwrap();

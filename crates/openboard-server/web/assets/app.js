@@ -6,6 +6,7 @@ import { createAgentsView } from "./agents.js";
 import * as api from "./api.js";
 import { TASK_LABEL, h, keepFocus, kindBadge, refreshTimes, snippet, taskBadge, timeElement } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
+import { createPrivateChoice } from "./private-channel.js";
 import { createPresenceView } from "./presence.js";
 import { createTasksView } from "./tasks.js";
 import { createThreadView } from "./thread.js";
@@ -311,6 +312,7 @@ function endSession(lead) {
   el.boardSelect.replaceChildren();
   el.newThreadChannel.value = "";
   el.newThreadText.value = "";
+  privateChoice.reset();
   closeNewThread();
   renderChannels();
   el.meKind.replaceChildren();
@@ -593,6 +595,7 @@ async function applyRoute({ initial = false } = {}) {
     state.nextCursor = null;
     if (route.channel && !el.newThreadForm.hidden) {
       el.newThreadChannel.value = route.channel;
+      privateChoice.render();
     }
   }
   const threadChanged = route.thread !== state.threadId;
@@ -766,6 +769,7 @@ function renderChannels() {
     el.channelList.replaceChildren(...state.channels.map(channelItem));
   });
   el.channelsEmpty.hidden = !state.channelsLoaded || state.channels.length > 0;
+  privateChoice.render();
 }
 
 function channelItem(channel) {
@@ -906,10 +910,18 @@ function threadItem(summary) {
 
 // ----- Starting a thread -------------------------------------------------
 
+const privateChoice = createPrivateChoice({
+  getBoard: () => state.board,
+  getChannels: () => state.channels,
+  getSession: () => state.session,
+  onMade: () => scheduleRefresh({ channels: true, access: true }, 0),
+});
+
 function openNewThread(channel) {
   el.newThreadForm.hidden = false;
   el.newThread.setAttribute("aria-expanded", "true");
   el.newThreadChannel.value = channel;
+  privateChoice.render();
   updateView();
   renderThreads();
   (channel ? el.newThreadText : el.newThreadChannel).focus();
@@ -932,10 +944,14 @@ bindSendForm({
       (channel ? el.newThreadText : el.newThreadChannel).focus();
       return null;
     }
-    return { board: state.board, channel, text: el.newThreadText.value };
+    if (privateChoice.refuses()) {
+      return null;
+    }
+    return { board: state.board, channel, text: el.newThreadText.value, private: privateChoice.wanted() };
   },
   send: async (draft, key) => {
-    const posted = await api.postMessage(draft.board, { channel: draft.channel }, draft.text, key);
+    const post = () => api.postMessage(draft.board, { channel: draft.channel }, draft.text, key);
+    const posted = await (draft.private ? privateChoice.post(draft.board, draft.channel, post) : post());
     el.newThreadText.value = "";
     closeNewThread();
     scheduleRefresh({ channels: true, threads: true });
