@@ -742,6 +742,8 @@ async fn a_change_of_setting_or_provider_ends_what_no_longer_fits() {
     let preview = operator::set_manager_invites(dir, &narrowed, false).unwrap();
     assert!(!preview.saved);
     assert_eq!(preview.inviters[0].people, [MIA]);
+    let would_end: Vec<&str> = preview.ended.iter().map(|end| end.email.as_str()).collect();
+    assert_eq!(would_end, ["b@example.com"]);
     assert_eq!(board.endings("b@example.com"), ["open"]);
     operator::set_manager_invites(dir, &narrowed, true).unwrap();
     assert_eq!(board.endings("a@example.com"), ["open"]);
@@ -784,7 +786,7 @@ async fn the_setting_takes_only_domains_boards_and_providers_that_exist() {
         assert!(
             matches!(
                 operator::set_manager_invites(dir, &bad, true),
-                Err(OperatorError::SignIn(_))
+                Err(OperatorError::ManagerInvites(_))
             ),
             "{bad:?}"
         );
@@ -999,7 +1001,8 @@ async fn upgrading_from_schema_14_adds_invites() {
     board
         .db()
         .execute_batch(
-            "DROP TABLE person_invites; DELETE FROM meta WHERE key = 'manager_invites';
+            "DROP TABLE person_invites; DROP TABLE signin_linked_addresses;
+             DELETE FROM meta WHERE key = 'manager_invites';
              PRAGMA user_version = 14;",
         )
         .unwrap();
@@ -1014,4 +1017,130 @@ async fn upgrading_from_schema_14_adds_invites() {
     assert_eq!(board.count("PRAGMA user_version"), 15);
     assert_eq!(operator::manager_invites(&dir).unwrap(), None);
     board.stop().await;
+}
+
+#[tokio::test]
+async fn a_linked_address_stays_with_the_operator() {
+    let board = TestBoard::start().await;
+    let dir = board.dir.path();
+    let ada = "ada@example.com";
+    let linked = "ada.l@example.com";
+    operator::create_person_invite(dir, ada, &InviteOptions::default()).unwrap();
+    operator::link_signin(dir, ada, "corp", linked).unwrap();
+    session_of(board.sign_in("s-ada", linked).await).await;
+    assert_eq!(board.count("SELECT count(*) FROM signin_prelinks"), 0);
+    let mia = board.link_login(MIA).await;
+    let answered = || async {
+        let (_, body) = board.invite(&mia, "ops", ask(linked)).await;
+        assert_eq!(code(&body), codes::NOT_INVITABLE, "{body}");
+    };
+    answered().await;
+    operator::unlink_signin(dir, ada, "corp").unwrap();
+    answered().await;
+
+    let side = signer();
+    operator::add_signin_provider(dir, &provider("side", &issuer_of("side"), &side)).unwrap();
+    operator::set_manager_invites(dir, &change(Some("side"), None, None), true).unwrap();
+    operator::revoke_principal(dir, ada).unwrap();
+    operator::remove_signin_provider(dir, "corp").unwrap();
+    answered().await;
+}
+
+#[tokio::test]
+async fn upgrading_keeps_the_addresses_of_waiting_links() {
+    let mut board = TestBoard::start().await;
+    let dir = board.dir.path().to_path_buf();
+    operator::create_person_invite(&dir, "ada@example.com", &InviteOptions::default()).unwrap();
+    operator::link_signin(&dir, "ada@example.com", "corp", "ada.l@example.com").unwrap();
+    board.stop().await;
+    board
+        .db()
+        .execute_batch(
+            "DROP TABLE person_invites; DROP TABLE signin_linked_addresses;
+             PRAGMA user_version = 14;",
+        )
+        .unwrap();
+    board.serve(100_000).await;
+    operator::unlink_signin(&dir, "ada@example.com", "corp").unwrap();
+    assert_eq!(
+        board.count(
+            "SELECT count(*) FROM signin_linked_addresses WHERE address = 'ada.l@example.com'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_invite_is_open_no_longer_than_the_access_it_gives() {
+    let board = TestBoard::start().await;
+    let mia = board.link_login(MIA).await;
+    let mut brief = ask(NEW);
+    brief["expires_in_secs"] = json!(3600);
+    let (_, made) = board.invite(&mia, "ops", brief).await;
+    assert_eq!(
+        made["invite"]["expires_at"],
+        made["invite"]["grant_expires_at"]
+    );
+    let mut long = ask("other@example.com");
+    long["expires_in_secs"] = json!(30 * 24 * 60 * 60);
+    board.invite(&mia, "ops", long).await;
+    assert_eq!(
+        board.count(
+            "SELECT expires_ms - created_ms FROM person_invites
+              WHERE email = 'other@example.com'"
+        ),
+        7 * 24 * 60 * 60 * 1000
+    );
+}
+
+#[tokio::test]
+async fn invites_of_a_lapsed_right_are_neither_listed_nor_counted() {
+    let board = TestBoard::start().await;
+    let dir = board.dir.path();
+    let wim = "wim@example.com";
+    operator::create_person_invite(dir, wim, &InviteOptions::default()).unwrap();
+    board.grant("web", "*", wim, "all");
+    let wim_session = board.link_login(wim).await;
+    let mia = board.link_login(MIA).await;
+    board.invited(&wim_session, "web", "a@example.com").await;
+    board
+        .db()
+        .execute(
+            "UPDATE grants SET expires_ms = 1 WHERE grantee =
+                 (SELECT 'principal:' || id FROM principals WHERE handle = ?1)",
+            [wim],
+        )
+        .unwrap();
+    let listed = operator::list_invites(dir).unwrap();
+    assert!(listed.iter().all(|invite| invite.manager_invite.is_none()));
+    assert_eq!(board.endings("a@example.com"), ["open"]);
+    board.invited(&mia, "ops", NEW).await;
+    assert_eq!(board.endings("a@example.com"), ["inviter_lost_access"]);
+}
+
+#[tokio::test]
+async fn a_board_name_with_a_comma_can_be_named() {
+    let board = TestBoard::start().await;
+    let dir = board.dir.path();
+    board.grant("a,b", "*", MIA, "all");
+    let named = |values: &[&str]| {
+        operator::set_manager_invites(dir, &change(None, None, Some(values)), false)
+            .unwrap()
+            .setting
+            .unwrap()
+            .boards
+    };
+    assert_eq!(named(&["a,b"]), ["a,b"]);
+    assert_eq!(named(&["ops,web"]), ["ops", "web"]);
+    assert_eq!(named(&["a,b", "ops"]), ["a,b", "ops"]);
+}
+
+#[tokio::test]
+async fn no_provider_is_added_under_the_name_off() {
+    let board = TestBoard::start().await;
+    let added = operator::add_signin_provider(
+        board.dir.path(),
+        &provider("off", &issuer_of("off"), &signer()),
+    );
+    assert!(matches!(added, Err(OperatorError::SignIn(_))), "{added:?}");
 }

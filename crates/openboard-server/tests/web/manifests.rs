@@ -670,7 +670,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
              DROP TABLE agent_skills;
              DROP TABLE task_skills;
              ALTER TABLE principals DROP COLUMN contact;
-             DROP TABLE person_invites; DROP TABLE signin_providers;
+             DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
              ALTER TABLE invites DROP COLUMN signin_issuer;

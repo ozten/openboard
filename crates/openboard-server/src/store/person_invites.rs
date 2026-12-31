@@ -2,7 +2,7 @@
 //! at the first sign-in. `docs/permissions.md`, "Inviting people", has the
 //! rules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use openboard_api::ActorKind;
 use rusqlite::{params, Connection, Row, TransactionBehavior};
@@ -40,6 +40,11 @@ CREATE UNIQUE INDEX person_invites_open ON person_invites(board_id, email_key)
 CREATE INDEX person_invites_by_email ON person_invites(email_key);
 CREATE INDEX person_invites_by_inviter ON person_invites(inviter_id);
 CREATE INDEX person_invites_by_person ON person_invites(person_id);
+CREATE TABLE signin_linked_addresses (
+    address TEXT PRIMARY KEY
+);
+INSERT INTO signin_linked_addresses
+    SELECT DISTINCT account FROM signin_prelinks WHERE account LIKE '%@%';
 ";
 
 const LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -323,8 +328,12 @@ pub(super) fn end_reached(
 }
 
 /// Whether `person_id` holds a grant of their own to manage the whole board.
-fn holds_board(grants: &[StoredGrant], person_id: &str, now: i64) -> bool {
-    grants.iter().any(|stored| {
+fn holds_board<'a>(
+    grants: impl IntoIterator<Item = &'a StoredGrant>,
+    person_id: &str,
+    now: i64,
+) -> bool {
+    grants.into_iter().any(|stored| {
         let grant = &stored.grant;
         grant.pattern == Pattern::Board
             && matches!(&grant.grantee, Grantee::Principal(id) if id == person_id)
@@ -360,8 +369,31 @@ pub(crate) fn end_lapsed(
     Ok(())
 }
 
+/// The open invites whose inviter still manages the board, for a reader.
+pub(crate) fn standing(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Open>> {
+    let mut invites = open(conn, now)?;
+    let held = if invites.is_empty() {
+        Vec::new()
+    } else {
+        grants::list(conn, None)?
+    };
+    invites.retain(|invite| {
+        holds_board(
+            held.iter().filter(|stored| stored.board == invite.board),
+            &invite.inviter_id,
+            now,
+        )
+    });
+    Ok(invites)
+}
+
 pub(crate) fn setting(conn: &Connection) -> rusqlite::Result<Option<Setting>> {
     Ok(identity::meta_get(conn, META_SETTING)?.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+/// Whether an open invite has no place under `setting`.
+pub(crate) fn outside(setting: Option<&Setting>, invite: &Open) -> bool {
+    !setting.is_some_and(|setting| setting.fits(invite))
 }
 
 /// Records the setting and ends the open invites that no longer fit it.
@@ -382,7 +414,7 @@ pub(crate) fn save_setting(
         Reason::SettingChanged,
         Some(grants::OPERATOR),
         now,
-        |invite| !new.is_some_and(|new| new.fits(invite)),
+        |invite| outside(new, invite),
     )
 }
 
@@ -457,7 +489,8 @@ fn check_grant(
 fn unknown_address(conn: &Connection, email: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM principals WHERE handle_key = ?1)
-            AND NOT EXISTS (SELECT 1 FROM signin_prelinks WHERE account = ?1 OR person_key = ?1)",
+            AND NOT EXISTS (SELECT 1 FROM signin_prelinks WHERE account = ?1 OR person_key = ?1)
+            AND NOT EXISTS (SELECT 1 FROM signin_linked_addresses WHERE address = ?1)",
         [email],
         |row| row.get(0),
     )
@@ -632,7 +665,13 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
         require_usable(&tx, issuer.credential_id.as_deref(), now)?;
-        end_lapsed(&tx, board.id, by, now)?;
+        let invited: BTreeSet<i64> = sweep(&tx, now)?
+            .iter()
+            .map(|invite| invite.board_id)
+            .collect();
+        for board_id in invited {
+            end_lapsed(&tx, board_id, by, now)?;
+        }
         let held = grants::list(&tx, Some(board.id))?;
         let inviter = &issuer.subject.id;
         let (setting, provider) = may_invite(&tx, board.id, inviter, &held, now)?;
@@ -692,7 +731,7 @@ impl Store {
                 grant_expires_ms,
                 inviter,
                 now,
-                now + LIFETIME_MS,
+                grant_expires_ms.map_or(now + LIFETIME_MS, |end| end.min(now + LIFETIME_MS)),
             ],
         )?;
         let made = tx.query_row(&format!("{SELECT} AND i.id = ?1"), [&id], open_from_row)?;
@@ -722,10 +761,8 @@ impl Store {
         if crate::grants::authority(&grants, &caller, &Pattern::Board, Verbs::NONE, now).is_err() {
             return Ok(None);
         }
-        let mut invites = open(&conn, now)?;
-        invites.retain(|invite| {
-            invite.board_id == board.id && holds_board(&held, &invite.inviter_id, now)
-        });
+        let mut invites = standing(&conn, now)?;
+        invites.retain(|invite| invite.board_id == board.id);
         let offered = offered(&conn, board.id)?;
         Ok(Some(Listing {
             may_invite: in_browser

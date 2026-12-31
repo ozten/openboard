@@ -597,7 +597,7 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
              DROP TABLE agent_skills;
              DROP TABLE task_skills;
              ALTER TABLE principals DROP COLUMN contact;
-             DROP TABLE person_invites; DROP TABLE signin_providers;
+             DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
              ALTER TABLE invites DROP COLUMN signin_issuer;

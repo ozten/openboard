@@ -1867,8 +1867,8 @@ pub struct AdminPeoplePolicyArgs {
     /// The email domains that may be invited, comma-separated, or `any`
     #[arg(long, value_name = "DOMAINS", value_delimiter = ',', conflicts_with_all = ["agent_ttl_max", "cli_login"])]
     pub invite_domains: Option<Vec<String>>,
-    /// The boards that may invite, comma-separated
-    #[arg(long, value_name = "BOARDS", value_delimiter = ',', conflicts_with_all = ["agent_ttl_max", "cli_login"])]
+    /// A board that may invite; repeat it, or separate names with commas
+    #[arg(long, value_name = "BOARDS", conflicts_with_all = ["agent_ttl_max", "cli_login"])]
     pub invite_boards: Option<Vec<String>>,
     /// Save the change of who managers may invite
     #[arg(long)]

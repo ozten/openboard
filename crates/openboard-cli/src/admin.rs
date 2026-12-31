@@ -96,6 +96,9 @@ fn failure_of(error: OperatorError, data_dir: &Path) -> Failure {
                  with `openboard admin people --data-dir {dir}`; to revoke one credential, pass \
                  its ID, which starts with `{CREDENTIAL_ID_PREFIX}`"
             )),
+        OperatorError::ManagerInvites(_) => {
+            Failure::usage(message).next("see `openboard admin people-policy --help`")
+        }
         OperatorError::SignIn(_) => {
             Failure::usage(message).next("see `openboard admin signin --help`")
         }
@@ -488,7 +491,8 @@ fn invites_report_json(report: &ManagerInvitesReport) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         "people_grants": report.people_grants.iter().map(grant_json).collect::<Vec<_>>(),
         "warnings": if any { vec![ANY_DOMAIN_WARNING] } else { Vec::new() },
-        "ended_person_invites": report.ended.iter().map(ended_invite_json).collect::<Vec<_>>(),
+        (if report.saved { "ended_person_invites" } else { "would_end_person_invites" }):
+            report.ended.iter().map(ended_invite_json).collect::<Vec<_>>(),
     })
 }
 
@@ -534,25 +538,31 @@ fn invites_report(
             .iter()
             .map(|invite| format!("{} ({})", invite.id, invite.email))
             .collect();
-        lines.push(format!("ended open invite(s): {}", ended.join(", ")));
+        let did = if report.saved {
+            "ended"
+        } else {
+            "saving would end"
+        };
+        lines.push(format!("{did} open invite(s): {}", ended.join(", ")));
     }
     if !report.saved {
         let mut again = "openboard admin people-policy".to_owned();
-        let flags = [
-            ("--manager-invites", change.provider.clone()),
-            (
-                "--invite-domains",
-                change.domains.as_ref().map(|domains| domains.join(",")),
-            ),
-            (
-                "--invite-boards",
-                change.boards.as_ref().map(|boards| boards.join(",")),
-            ),
-        ];
+        let domains = change.domains.as_ref().map(|domains| domains.join(","));
+        let flags = (change
+            .provider
+            .iter()
+            .map(|name| ("--manager-invites", name)))
+        .chain(domains.iter().map(|domains| ("--invite-domains", domains)))
+        .chain(
+            change
+                .boards
+                .iter()
+                .flatten()
+                .map(|board| ("--invite-boards", board)),
+        );
         for (flag, value) in flags {
-            if let Some(value) = value {
-                again.push_str(&format!(" {flag} {}", shell_quote(&value)));
-            }
+            let joined = if value.starts_with('-') { '=' } else { ' ' };
+            again.push_str(&format!(" {flag}{joined}{}", shell_quote(value)));
         }
         lines.push(format!(
             "nothing was saved; to save it: {again} --yes --data-dir {}",

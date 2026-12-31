@@ -165,6 +165,11 @@ pub(super) fn refuse_waiting_address(conn: &Connection, email: &str) -> Result<(
 /// Adds a sign-in provider. A running server offers it from its next request.
 pub fn add_signin_provider(data_dir: &Path, new: &NewSignInProvider) -> Result<SignInProviderInfo> {
     signin::validate_name(&new.name).map_err(refused)?;
+    if new.name == "off" {
+        return Err(refused(
+            "no provider may be named off, which turns invites off in `people-policy`",
+        ));
+    }
     let (kind, issuer) = match (new.name == signin::GITHUB, &new.issuer) {
         (true, None) => (ProviderKind::Github, signin::GITHUB_ISSUER.to_owned()),
         (true, Some(_)) => return Err(refused("the github provider takes no issuer")),

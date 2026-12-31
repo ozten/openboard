@@ -1,6 +1,6 @@
 # Inviting people from the Access page
 
-31 December 2026 · Design, nothing is built yet
+31 December 2026 · Design. The server part is built, the page is not
 
 Today only the operator can add a person, with `openboard invite` on the
 server. This design lets someone who manages a board invite a new person from

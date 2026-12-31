@@ -107,6 +107,9 @@ pub enum OperatorError {
     BackupNotWritten(PathBuf, String),
     InvalidContact(&'static str),
     ContactNeedsMigration,
+    /// A change to who managers may invite that is not accepted. Holds the
+    /// reason.
+    ManagerInvites(String),
     /// A sign-in provider or link that is not accepted. Holds the reason.
     SignIn(String),
     /// No sign-in provider has this name.
@@ -144,7 +147,9 @@ impl fmt::Display for OperatorError {
                 "this data directory cannot record a contact yet: start this version of the \
                  server on it once first",
             ),
-            OperatorError::SignIn(reason) => f.write_str(reason),
+            OperatorError::SignIn(reason) | OperatorError::ManagerInvites(reason) => {
+                f.write_str(reason)
+            }
             OperatorError::NoSuchSignInProvider(name) => {
                 write!(f, "no sign-in provider is named {name}")
             }
@@ -895,7 +900,7 @@ pub fn list_invites(data_dir: &Path) -> Result<Vec<PendingInvite>> {
         })
         .collect();
     pending.extend(
-        invites::open(&conn, now)?
+        invites::standing(&conn, now)?
             .into_iter()
             .map(|invite| PendingInvite {
                 id: invite.id,

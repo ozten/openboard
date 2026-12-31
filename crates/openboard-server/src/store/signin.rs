@@ -110,6 +110,12 @@ pub(crate) fn save_prelink(
          VALUES (?1, ?2, ?3, ?4)",
         params![issuer, account, person_key, now_ms],
     )?;
+    if account.contains('@') {
+        conn.execute(
+            "INSERT OR IGNORE INTO signin_linked_addresses (address) VALUES (?1)",
+            [account],
+        )?;
+    }
     Ok(())
 }
 

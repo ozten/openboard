@@ -537,6 +537,8 @@ take it over.
 - **Whom.** An address in an allowed domain, compared as the whole part after
   `@`, that has no account on the server and that the operator has not linked
   to a sign-in. Every other address gets the same answer, `not_invitable`.
+  An address the operator linked to a sign-in stays with the operator after the
+  link is used or removed. Links used before this version are not known.
 - **What.** One grant that the manager could add, without `grant.manage`. It
   can have an end. With `create`, the person can make private channels and
   manage them.
@@ -560,7 +562,8 @@ the sign-in is refused as for any unknown person.
 
 ### When an invite ends
 
-An invite lasts 7 days. It ends earlier when it is used or cancelled, and:
+An invite lasts 7 days, or until the access it gives ends if that is sooner. It
+ends earlier when it is used or cancelled, and:
 
 - when its inviter is revoked, or no longer holds their own `*` grant with
   `grant.manage`, even if they hold it again later;

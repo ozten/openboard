@@ -4394,6 +4394,29 @@ fn admin_people_policy_shows_what_manager_invites_would_allow_before_saving() {
     let mut yes = on.to_vec();
     yes.push("--yes");
     admin(&yes).ok();
+
+    admin(&["grant", "*", "mia@example.com", "all", "--board", "a,b"]).ok();
+    let two = admin(&[
+        "people-policy",
+        "--invite-boards",
+        "a,b",
+        "--invite-boards",
+        "ops",
+    ])
+    .ok()
+    .stdout;
+    assert!(
+        two.contains("--invite-boards 'a,b' --invite-boards ops --yes")
+            || two.contains("--invite-boards a,b --invite-boards ops --yes"),
+        "{two}"
+    );
+    let refused = run(openboard()
+        .args(["--json", "admin", "people-policy", "--invite-boards", "no"])
+        .arg("--data-dir")
+        .arg(&data_dir))
+    .error(2, "usage");
+    let next = refused.next.unwrap();
+    assert!(next.contains("admin people-policy --help"), "{next}");
     let shown = admin(&["people-policy"]).ok().stdout;
     assert!(
         shown.contains("through corp, domains any, boards ops"),

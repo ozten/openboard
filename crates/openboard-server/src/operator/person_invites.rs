@@ -4,8 +4,8 @@ use std::path::Path;
 
 use rusqlite::{Connection, TransactionBehavior};
 
-use super::signin::{open_current, refused};
-use super::{grant_info, open, GrantInfo, Result};
+use super::signin::open_current;
+use super::{grant_info, GrantInfo, OperatorError, Result};
 use crate::grants::{Grantee, Group, Pattern, Verb};
 use crate::names::{board_key, validate_email};
 use crate::store::person_invites::{self as invites, Setting};
@@ -16,6 +16,10 @@ use crate::time::now_ms;
 const OFF: &str = "off";
 const ANY: &str = "any";
 
+fn refused(reason: impl Into<String>) -> OperatorError {
+    OperatorError::ManagerInvites(reason.into())
+}
+
 /// What [`set_manager_invites`] changes; `None` keeps what is there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagerInvitesChange {
@@ -23,7 +27,7 @@ pub struct ManagerInvitesChange {
     pub provider: Option<String>,
     /// Email domains, or `any` alone.
     pub domains: Option<Vec<String>>,
-    /// Board names.
+    /// Board names. A value that is no board's name is split at commas.
     pub boards: Option<Vec<String>>,
 }
 
@@ -73,6 +77,7 @@ pub struct ManagerInvitesReport {
     pub inviters: Vec<Inviters>,
     /// Every grant in force to all people, on any board.
     pub people_grants: Vec<GrantInfo>,
+    /// The invites saving ended, or without saving would end.
     pub ended: Vec<EndedPersonInvite>,
 }
 
@@ -97,7 +102,7 @@ fn view(conn: &Connection, setting: Setting) -> Result<ManagerInvites> {
 
 /// The setting, or `None` when managers cannot invite.
 pub fn manager_invites(data_dir: &Path) -> Result<Option<ManagerInvites>> {
-    let (conn, _) = open(data_dir, false)?;
+    let conn = open_current(data_dir, false)?;
     invites::setting(&conn)?
         .map(|setting| view(&conn, setting))
         .transpose()
@@ -144,7 +149,7 @@ fn changed(conn: &Connection, change: &ManagerInvitesChange) -> Result<Option<Se
         ));
     };
     let provider = providers::find_provider(conn, &name)?
-        .ok_or_else(|| super::OperatorError::NoSuchSignInProvider(name.clone()))?;
+        .ok_or_else(|| OperatorError::NoSuchSignInProvider(name.clone()))?;
     let domains = match (&change.domains, &current) {
         (Some(given), _) => domains(given)?,
         (None, Some(current)) => current.domains.clone(),
@@ -154,12 +159,22 @@ fn changed(conn: &Connection, change: &ManagerInvitesChange) -> Result<Option<Se
         (Some(given), _) => {
             let known = boards(conn)?;
             let mut ids = Vec::new();
-            for name in given {
-                let (id, _) = known
+            let find = |name: &str| {
+                known
                     .iter()
                     .find(|(_, board)| board_key(board) == board_key(name))
-                    .ok_or_else(|| refused(format!("no board is named {name}")))?;
-                ids.push(*id);
+                    .map(|(id, _)| *id)
+            };
+            for value in given {
+                if let Some(id) = find(value) {
+                    ids.push(id);
+                    continue;
+                }
+                for name in value.split(',') {
+                    ids.push(
+                        find(name).ok_or_else(|| refused(format!("no board is named {name}")))?,
+                    );
+                }
             }
             ids.sort_unstable();
             ids.dedup();
@@ -245,10 +260,21 @@ pub fn set_manager_invites(
         })
         .map(|stored| grant_info(stored, now))
         .collect();
-    let ended = if save {
+    let ended: Vec<EndedPersonInvite> = if save {
         invites::save_setting(&tx, new.as_ref(), now)?
+            .into_iter()
+            .map(Into::into)
+            .collect()
     } else {
-        Vec::new()
+        invites::open(&tx, now)?
+            .into_iter()
+            .filter(|invite| invites::outside(new.as_ref(), invite))
+            .map(|invite| EndedPersonInvite {
+                id: invite.id,
+                email: invite.email,
+                board: invite.board,
+            })
+            .collect()
     };
     let setting = new.map(|new| view(&tx, new)).transpose()?;
     if save {
@@ -259,6 +285,6 @@ pub fn set_manager_invites(
         setting,
         inviters,
         people_grants,
-        ended: ended.into_iter().map(Into::into).collect(),
+        ended,
     })
 }
