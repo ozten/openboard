@@ -50,6 +50,9 @@ pub struct PersonInviteCreated {
     pub invite: PersonInvite,
     /// The label of the sign-in button the invited person uses.
     pub provider: String,
+    /// The board's public URL, where that button works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,5 +63,8 @@ pub struct PersonInviteList {
     /// caller manages it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The board's public URL, given with `provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub invites: Vec<PersonInvite>,
 }

@@ -1,5 +1,5 @@
 import { UNSURE } from "./access-edit.js";
-import { patternTitle, presetName, verbList, verbsText } from "./access-groups.js";
+import { groupGrants, patternTitle, presetName, verbList, verbsText } from "./access-groups.js";
 import * as api from "./api.js";
 import { focusKey, h, keepFocus, timeElement } from "./dom.js";
 import { showError } from "./forms.js";
@@ -15,17 +15,57 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
 });
 const ADDRESS = /^[^@/\s]+@[^@/\s]+$/;
 
-const offered = (listing) => (listing?.may_invite ? listing.provider : null);
-
 function accessText(verbs) {
-  return `${presetName(verbs)} (${verbsText(verbs)})`;
+  const preset = presetName(verbs);
+  return preset === "No access" ? preset : `${preset} (${verbsText(verbs)})`;
+}
+
+/** Whether every channel of the pattern `inner` is one of `outer`'s. */
+function covers(outer, inner) {
+  if (outer === "*" || outer === inner) {
+    return true;
+  }
+  return outer.endsWith("/") && (inner.startsWith(outer) || inner === outer.slice(0, -1));
+}
+
+/**
+ * What the grants to All people still give someone invited at `pattern`:
+ * a grant of their own beats one at that pattern, and a narrower one beats
+ * theirs.
+ */
+function peopleLines(pattern, grants) {
+  const people = grants.filter((grant) => grant.grantee === "people" && !grant.expired && grant.pattern !== pattern);
+  const inside = people.filter((grant) => covers(pattern, grant.pattern));
+  const outside = people.filter((grant) => !inside.includes(grant));
+  const gives = (grant) => grant.verbs !== "none";
+  const elsewhere = outside.filter(
+    (grant) => gives(grant) || outside.some((wider) => gives(wider) && covers(wider.pattern, grant.pattern)),
+  );
+  const listed = (title, some) =>
+    some.length === 0
+      ? []
+      : [
+          h("p", { text: title }),
+          h(
+            "ul",
+            null,
+            groupGrants(some).flatMap(({ title: place, grants }) =>
+              grants.map((grant) => h("li", { text: `${place}: ${accessText(grant.verbs)}` })),
+            ),
+          ),
+        ];
+  return [
+    ...listed("They also get what All people has elsewhere:", elsewhere),
+    ...listed("All people's access replaces this one in:", inside),
+  ];
 }
 
 /**
  * The open invites of a board and the offer to make one. `reload` reads the
- * grants again, and `onOffer` hears that what can be offered changed.
+ * grants again, `onStale` asks for that later, and `onOffer` hears that what
+ * can be offered may have changed.
  */
-export function createInvites({ getBoard, reload, onOffer }) {
+export function createInvites({ getBoard, reload, onStale, onOffer }) {
   const byId = (id) => document.getElementById(id);
   const el = {
     title: byId("threads-title"),
@@ -41,6 +81,7 @@ export function createInvites({ getBoard, reload, onOffer }) {
   let cancelling = null;
 
   const invites = () => listing?.invites || [];
+  const offers = () => Boolean(listing?.may_invite && listing.provider && listing.url);
 
   function leave() {
     visit += 1;
@@ -67,7 +108,10 @@ export function createInvites({ getBoard, reload, onOffer }) {
     let answer;
     try {
       answer = await api.listPersonInvites(getBoard());
-    } catch {
+    } catch (error) {
+      if (turn === latest && error.transient) {
+        throw error;
+      }
       return;
     }
     if (turn === latest) {
@@ -76,7 +120,7 @@ export function createInvites({ getBoard, reload, onOffer }) {
   }
 
   function show(next) {
-    const before = listing;
+    const changed = JSON.stringify(listing) !== JSON.stringify(next);
     listing = next;
     const recovered = cancelling?.unsure;
     if (recovered) {
@@ -90,55 +134,71 @@ export function createInvites({ getBoard, reload, onOffer }) {
         el.title.focus();
       }
     }
-    if (recovered || JSON.stringify(before) !== JSON.stringify(next)) {
+    const panel = el.made.firstElementChild;
+    if (panel && !invites().some((invite) => invite.id === panel.dataset.invite)) {
+      const held = panel.contains(document.activeElement);
+      el.made.replaceChildren();
+      if (held) {
+        el.title.focus();
+      }
+    }
+    if (recovered || changed) {
       render();
     }
-    if (offered(before) !== offered(next)) {
+    if (changed) {
       onOffer();
     }
   }
 
   /** What to say about `add`, a grant to a name nobody has, or null. */
-  function offer({ grantee, verbs }, grants) {
-    const provider = offered(listing);
-    if (!provider || !ADDRESS.test(grantee)) {
+  function offer({ grantee, pattern, verbs, expires_in_secs: lasts }, grants) {
+    if (!offers() || !ADDRESS.test(grantee)) {
       return null;
     }
     const line = (text) => h("p", { text });
+    const refused = (...texts) => ({ ready: false, parts: texts.map(line) });
+    if (invites().some((invite) => invite.email === grantee.toLowerCase())) {
+      return refused("This address already has an open invite. Cancel it to make another.");
+    }
     const unknown = "Nobody here has this address yet.";
     const held = verbList(verbs);
-    const refusal =
-      (held.length === 0 && "An invite has to give some access.") ||
-      (held.includes("grant.manage") &&
-        "An invite cannot give the right to manage access. Give it after they have signed in.");
-    if (refusal) {
-      return { ready: false, parts: [line(unknown), line(refusal)] };
+    if (held.length === 0) {
+      return refused(unknown, "An invite has to give some access.");
     }
-    const people = grants.filter((grant) => grant.grantee === "people" && !grant.expired && grant.verbs !== "none");
+    if (held.includes("grant.manage")) {
+      return refused(unknown, "An invite cannot give the right to manage access. Give it after they have signed in.");
+    }
+    const end = lasts && timeElement(new Date(Date.now() + lasts * 1000).toISOString(), "clock").title;
     return {
       ready: true,
       parts: [
-        line(`${unknown} You can invite them: they sign in with ${provider}, and get this access at their first sign-in.`),
+        line(
+          `${unknown} You can invite them: they sign in with ${listing.provider}, and get this access at their first sign-in.`,
+        ),
+        end && line(`The access ends ${end}, counted from now, also if they sign in later.`),
         held.includes("create") && line("They can make private channels and manage them."),
-        people.length > 0 && line("They also get what All people has here:"),
-        people.length > 0 &&
-          h(
-            "ul",
-            null,
-            people.map((grant) => h("li", { text: `${patternTitle(grant.pattern)}: ${accessText(grant.verbs)}` })),
-          ),
+        ...peopleLines(pattern, grants),
       ].filter(Boolean),
     };
   }
 
-  function create({ grantee, ...access }) {
-    return api.createPersonInvite(getBoard(), { email: grantee, ...access });
+  /** The list is read again however this ends, for as long as the board is the same. */
+  async function create({ grantee, ...access }) {
+    const board = getBoard();
+    try {
+      return await api.createPersonInvite(board, { email: grantee, ...access });
+    } finally {
+      if (getBoard() === board) {
+        read().catch(onStale);
+      }
+    }
   }
 
-  function invited({ invite, provider }) {
+  /** Shows the message to send. `back` is the `data-fk` that Done returns to. */
+  function showMessage({ invite, provider, url }, back = null) {
     const until = messageTime.format(new Date(invite.expires_at));
     const message =
-      `You're invited to ${getBoard()} on Open Board. Open ${location.origin} and choose ` +
+      `You're invited to ${getBoard()} on Openboard. Open ${url} and choose ` +
       `“Sign in with ${provider}”, using ${invite.email}. The invite is open until ${until}.`;
     const field = h("textarea", { readonly: true, rows: "4", "aria-label": "Message to send" });
     field.value = message;
@@ -156,7 +216,9 @@ export function createInvites({ getBoard, reload, onOffer }) {
     };
     const done = () => {
       el.made.replaceChildren();
-      (el.give.offsetParent ? el.give : el.title).focus();
+      if (!back || !focusKey(el.list, back)) {
+        (el.give.offsetParent ? el.give : el.title).focus();
+      }
     };
     el.made.replaceChildren(
       h(
@@ -183,9 +245,10 @@ export function createInvites({ getBoard, reload, onOffer }) {
   }
 
   function inviteItem(invite) {
+    const show = `invite-show ${invite.id}`;
     return h(
       "li",
-      { class: "access-grant" },
+      { class: "access-grant", dataset: { invite: invite.id } },
       h(
         "span",
         { class: "access-what" },
@@ -205,6 +268,14 @@ export function createInvites({ getBoard, reload, onOffer }) {
       h(
         "span",
         { class: "access-actions" },
+        offers() &&
+          h("button", {
+            type: "button",
+            text: "Show message",
+            "aria-label": `Show message for ${invite.email}`,
+            dataset: { fk: show },
+            on: { click: () => showMessage({ invite, provider: listing.provider, url: listing.url }, show) },
+          }),
         h("button", {
           type: "button",
           text: "Cancel invite",
@@ -275,11 +346,13 @@ export function createInvites({ getBoard, reload, onOffer }) {
       return;
     }
     mine.busy = false;
+    const row = document.activeElement.closest("li");
+    const held = document.activeElement === document.body || row?.dataset.invite === mine.id;
     if (failure && failure.code !== "not_found") {
-      mine.unsure = failure.transient;
-      mine.error = failure.transient ? { message: UNSURE, next: failure.message } : failure;
+      mine.unsure = failure.transient && failure.status !== 429;
+      mine.error = mine.unsure ? { message: UNSURE, next: failure.message } : failure;
       render();
-      if (mine === cancelling) {
+      if (held && mine === cancelling) {
         focusKey(el.list, `invite-keep ${mine.id}`);
       }
       await reload();
@@ -288,17 +361,16 @@ export function createInvites({ getBoard, reload, onOffer }) {
     if (mine === cancelling) {
       cancelling = null;
     }
-    if (el.made.firstElementChild?.dataset.invite === mine.id) {
-      el.made.replaceChildren();
-    }
-    if (listing) {
-      listing = { ...listing, invites: invites().filter((invite) => invite.id !== mine.id) };
-    }
     el.saved.textContent = failure ? GONE : "Invite cancelled.";
+    if (listing) {
+      show({ ...listing, invites: invites().filter((invite) => invite.id !== mine.id) });
+    }
     render();
-    (failure || !el.give.offsetParent ? el.title : el.give).focus();
+    if (held) {
+      (failure || !el.give.offsetParent ? el.title : el.give).focus();
+    }
     await reload();
   }
 
-  return { read, clear, reset, leave, offer, create, invited };
+  return { read, clear, reset, leave, offer, create, showMessage };
 }

@@ -254,6 +254,9 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
    * until the answer arrives.
    */
   function update(again = false) {
+    if (form && again) {
+      form.unknown = null;
+    }
     if (!form || busy) {
       return;
     }
@@ -287,6 +290,17 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
     if (key === form.key && !again) {
       return;
     }
+    if (operation.add) {
+      const offer = form.unknown === operation.add.grantee && invites.offer(operation.add, getGrants());
+      if (offer) {
+        forget();
+        offerInvite(operation, offer);
+        return;
+      }
+      if (form.unknown !== operation.add.grantee) {
+        form.unknown = null;
+      }
+    }
     if (key !== form.key) {
       forget();
     }
@@ -303,6 +317,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
     form.key = null;
     form.preview = null;
     form.operation = null;
+    form.refused = null;
     saveAs(false);
     el.effect.replaceChildren();
     clearError(el.error);
@@ -318,6 +333,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
   /** The form stands ready to invite the name that nobody has. */
   function offerInvite(operation, { ready, parts }) {
     saveAs(true);
+    form.unknown = operation.add.grantee;
     form.key = JSON.stringify(operation);
     form.operation = operation;
     el.effect.replaceChildren(...parts);
@@ -516,13 +532,11 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
         }
         return;
       }
-      if (!error.transient) {
+      if (!error.transient || (inviting && error.status === 429)) {
         showError(el.error, error);
         if (inviting) {
           form.key = JSON.stringify(operation);
-        }
-        if (error.code === "already_invited") {
-          await invites.read();
+          form.refused = error.code;
         }
         return;
       }
@@ -531,7 +545,8 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
       showError(el.unsure, { message: UNSURE, next: error.message });
       el.heading.focus();
       if (inviting) {
-        await invites.read();
+        // A failure here is met again, and retried, by the reload.
+        await invites.read().catch(() => {});
       }
       await reload();
       return;
@@ -543,7 +558,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
     if (inviting) {
       reset();
       redraw();
-      invites.invited(made);
+      invites.showMessage(made);
       await reload();
       return;
     }
@@ -817,5 +832,17 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
     }
   });
 
-  return { openForm, openRemoval, removalParts, listRead, reset, previewAgain: () => update(true) };
+  /** The invites were read anew. A refusal stays, unless the list explains it. */
+  function invitesRead() {
+    if (!form || form.grant) {
+      return;
+    }
+    if (!form.refused || form.refused === "already_invited") {
+      update(true);
+    } else {
+      form.unknown = null;
+    }
+  }
+
+  return { openForm, openRemoval, removalParts, listRead, reset, invitesRead };
 }

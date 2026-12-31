@@ -38,7 +38,7 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
         return false;
       },
     );
-  const invites = createInvites({ getBoard, reload, onOffer: () => editor.previewAgain() });
+  const invites = createInvites({ getBoard, reload, onStale, onOffer: () => editor.invitesRead() });
   const editor = createGrantEditor({
     invites,
     getBoard,
@@ -108,17 +108,14 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     if (changed) {
       render();
     }
-    if (managesBoard(listed, getSession()?.actor)) {
-      invites.read();
-    } else {
-      invites.clear();
-    }
+    const invitesRead = managesBoard(listed, getSession()?.actor) ? invites.read() : invites.clear();
     if (listed.length === 0) {
       history.reset();
     } else {
       history.refresh(JSON.stringify(ownGrants(listed)));
       refreshAgents(read, board);
     }
+    await invitesRead;
   }
 
   function ownGrants(listed) {

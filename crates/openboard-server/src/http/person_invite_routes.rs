@@ -162,6 +162,7 @@ pub(super) async fn create(
         Json(PersonInviteCreated {
             invite: view(made),
             provider,
+            url: state.signin_audience.clone(),
         }),
     ))
 }
@@ -187,10 +188,13 @@ pub(super) async fn list(
         return Ok(Json(PersonInviteList {
             may_invite: false,
             provider: None,
+            url: None,
             invites: Vec::new(),
         }));
     };
+    let url = found.provider.as_ref().and(state.signin_audience.clone());
     Ok(Json(PersonInviteList {
+        url,
         may_invite: found.may_invite,
         provider: found.provider,
         invites: found.invites.into_iter().map(view).collect(),

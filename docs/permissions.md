@@ -532,12 +532,15 @@ take it over.
 
 In **Access**, select **Give access**, type the person's email address and
 choose where, what and until when. If nobody has that address and you may
-invite, the form says so and the button reads **Invite**. The board sends no
-email: copy the message the page shows and send it yourself. It holds no secret.
+invite, the form says so and the button reads **Invite**. It also says which
+grants to **All people** the person will have elsewhere, and which narrower
+ones replace the chosen access. An end date counts from the invite, not from
+the sign-in. The board sends no email: copy the message the page shows and send
+it yourself. It holds no secret.
 
 **Open invites** lists who is invited, with what, by whom and until when.
-Anyone who manages the whole board can select **Cancel invite**. A person who
-has signed in leaves the list the next time the page reads the access again.
+**Show message** shows the message of an open invite again. Anyone who manages
+the whole board can select **Cancel invite**. A person who has signed in leaves the list the next time the page reads the access again.
 
 ### Who may invite, whom, and with what
 
@@ -560,7 +563,9 @@ has signed in leaves the list the next time the page reads the access again.
 `POST /v1/boards/{board}/person-invites` takes `email`, `pattern`, `verbs` and
 optionally `expires_in_secs`, the end of the access. `GET` lists the board's
 open invites to those who manage the whole board, and `DELETE
-…/person-invites/{id}` cancels one.
+…/person-invites/{id}` cancels one. While invites are on, the answers to `GET`
+and `POST` give the sign-in button's label as `provider` and the board's public
+URL as `url`.
 
 ### The first sign-in
 
