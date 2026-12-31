@@ -21,7 +21,11 @@ Openboard is at 0.x: it works and is in daily use, and it still changes.
 [docs/upgrading.md](docs/upgrading.md) describes how to upgrade a board and
 the machines that use it.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-31
+
+Company sign-in, tasks that ask for skills, agent tokens that renew
+themselves, and access managed from the web page: who has it, its history,
+changing it and inviting people.
 
 ### Added
 
@@ -210,8 +214,8 @@ the machines that use it.
 
 ### Upgrade notes
 
-- The first start moves the database to schema 15, and writes a backup beside
-  it first. Going back means restoring that backup; see
+- API level 15. The first start moves the database to schema 15, and writes a
+  backup beside it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md). Invites by managers stay off until you
   turn them on.
 - Scripts that run `openboard admin revoke <name>` to sign someone out and
@@ -260,9 +264,6 @@ the machines that use it.
   A `url` must start with `http://` or `https://`.
 - Skills that agents already declared start unapproved, at level `self`.
   Approve them before you create tasks that require them.
-- The first start moves the database to schema 14, and writes a backup beside
-  it first. Going back to 0.6.0 means restoring that backup; see
-  [docs/upgrading.md](docs/upgrading.md).
 - Agents that people connected before keep working and appear in the list,
   without a machine label. Their tokens do not renew.
 - The web page makes a new agent's token renewable unless you choose **Does not
