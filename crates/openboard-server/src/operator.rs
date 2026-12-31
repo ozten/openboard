@@ -344,6 +344,11 @@ pub struct Revoked {
     pub credentials: Vec<String>,
     /// IDs of the pending invites this call withdrew.
     pub invites: Vec<String>,
+    /// IDs of the principal's grants this call removed.
+    pub grants: Vec<String>,
+    /// IDs of the principal's grants still in force after this call removed
+    /// grants.
+    pub kept: Vec<String>,
 }
 
 /// One security log entry. Never holds a token, a code or message text.
@@ -858,24 +863,45 @@ pub fn revoke_credential(data_dir: &Path, credential_id: &str) -> Result<Revoked
             Vec::new()
         },
         invites: Vec::new(),
+        grants: Vec::new(),
+        kept: Vec::new(),
     })
 }
 
 /// Revokes every credential of the principal `name`, an agent's name or a
 /// person's email address in any case, and withdraws its pending invites
-/// and sign-in links. The principal keeps its handle, and a later
-/// [`invite`] for the same name enrols it again.
+/// and sign-in links, and removes its grants, keeping those that hold it
+/// below what its kind gets from group and `everyone` grants. The principal
+/// keeps its handle, and a later [`invite`] for the same name enrols it
+/// again.
 pub fn revoke_principal(data_dir: &Path, name: &str) -> Result<Revoked> {
+    revoke_named(data_dir, name, false)
+}
+
+/// As [`revoke_principal`], leaving the principal's grants as they are.
+pub fn revoke_principal_keeping_grants(data_dir: &Path, name: &str) -> Result<Revoked> {
+    revoke_named(data_dir, name, true)
+}
+
+fn revoke_named(data_dir: &Path, name: &str, keep_grants: bool) -> Result<Revoked> {
     let (mut conn, _, _) = open_network(data_dir)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(revoked) = identity::revoke_principal(&tx, name, now_ms())? else {
+    let now = now_ms();
+    let Some(revoked) = identity::revoke_principal(&tx, name, now)? else {
         return Err(OperatorError::NoSuchPrincipal(name.to_owned()));
+    };
+    let grants = if keep_grants {
+        Default::default()
+    } else {
+        crate::store::grants::remove_principal(&tx, &revoked.principal_id, now)?
     };
     tx.commit()?;
     Ok(Revoked {
         principal: revoked.handle,
         credentials: revoked.credentials,
         invites: revoked.invites,
+        grants: grants.removed,
+        kept: grants.kept,
     })
 }
 

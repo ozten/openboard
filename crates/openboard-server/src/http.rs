@@ -54,7 +54,9 @@ use crate::chain::hex;
 use crate::grants;
 use crate::identity::MAX_AGENTS_PER_PERSON;
 use crate::identity::{self, log_kinds, session_lookup_hash, Credential, InviteKind, LogEntry};
-use crate::limits::{address_key, Hit, Limits, LogRetention, RateTable, WaiterGuard, Waiters};
+use crate::limits::{
+    address_key, Budget, Hit, Limits, LogRetention, NameBudget, RateTable, WaiterGuard, Waiters,
+};
 use crate::markdown;
 use crate::names::{self, ChannelSel};
 use crate::pages;
@@ -137,6 +139,10 @@ pub(crate) struct AppState {
     limits: Limits,
     /// Requests per credential.
     requests: RateTable<String>,
+    /// Names that do not exist, per principal.
+    unknown_names: Budget<String>,
+    /// Mentioned addresses that do not exist, per principal.
+    unknown_mentions: Budget<String>,
     retention: LogRetention,
     /// Failed enrolment and sign-in attempts per client address.
     joins: RateTable<IpAddr>,
@@ -250,6 +256,8 @@ pub(crate) fn router(parts: Parts) -> (Router, Maintenance) {
         limits: parts.limits,
         retention: parts.retention,
         requests: RateTable::new(),
+        unknown_names: Budget::new(),
+        unknown_mentions: Budget::new(),
         joins: RateTable::new(),
         signin_starts: RateTable::new(),
         auth_failures: RateTable::new(),
@@ -591,6 +599,12 @@ impl AppError {
         error
     }
 
+    fn too_many_unknown_names(retry_after: u64) -> Self {
+        let mut error = Self::rate_limited(retry_after);
+        error.message = "too many of the names given do not exist".to_owned();
+        error
+    }
+
     fn status(mut self, status: StatusCode) -> Self {
         self.status = status;
         self
@@ -731,6 +745,7 @@ impl From<StoreError> for AppError {
                 ),
             )
             .next("use one of the reactions the message already has, or remove one first"),
+            StoreError::UnknownNames(over) => AppError::too_many_unknown_names(over.retry_after),
             StoreError::Task(error) => tasks::task_error(error),
             StoreError::Grant(error) => grants_routes::grant_error(error),
             StoreError::Vouch(error) => skills_routes::vouch_error(error),
@@ -1278,6 +1293,47 @@ impl AppState {
             Ok(result) => result.map_err(AppError::from),
             Err(join_error) => Err(AppError::internal(&join_error)),
         }
+    }
+
+    /// As [`AppState::db`], for work that looks up principals the caller
+    /// names by handle, on the caller's budget for names that do not exist.
+    async fn db_naming<T, F>(
+        self: &Arc<Self>,
+        identity: &Identity,
+        caller: &Caller,
+        work: F,
+    ) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&AppState, &NameBudget<'_>) -> Result<T, StoreError> + Send + 'static,
+    {
+        let principal = caller.principal.id.clone();
+        let (done, first_refusal) = self
+            .db(move |state| {
+                let names = match state.mode {
+                    Mode::Local => NameBudget::unlimited(),
+                    Mode::Network => NameBudget::of(
+                        &state.unknown_names,
+                        &state.unknown_mentions,
+                        &principal,
+                        state.limits.unknown_names,
+                    ),
+                };
+                let done = work(state, &names);
+                Ok((done, names.first_refused()))
+            })
+            .await?;
+        if first_refusal {
+            let credential = identity.credential.as_ref();
+            self.log_capped(
+                log_kinds::RATE_LIMITED,
+                credential,
+                identity.client,
+                "names that do not exist",
+            )
+            .await;
+        }
+        done.map_err(AppError::from)
     }
 
     /// The caller behind a request, with its authority on a network board.
@@ -2208,9 +2264,9 @@ async fn post_message(
     // retry announces the original position again, which wakes nobody who
     // has already seen it.
     let posted = state
-        .db(move |state| {
+        .db_naming(&identity, &caller, move |state, names| {
             post.mentions = state.mentions_in(&post.text);
-            let posted = state.store.post(target, post, issuer.as_ref())?;
+            let posted = state.store.post(target, post, issuer.as_ref(), names)?;
             state.hub.publish(posted.board.id, posted.seq);
             Ok(posted)
         })
@@ -2276,7 +2332,7 @@ async fn edit_message(
     require_author(&caller, &meta)?;
     let by = caller.writer();
     let changed = state
-        .db(move |state| {
+        .db_naming(&identity, &caller, move |state, names| {
             let mentions = state.mentions_in(&request.text);
             let changed = state.store.edit(
                 &board,
@@ -2285,6 +2341,7 @@ async fn edit_message(
                 &request.text,
                 request.revision,
                 &mentions,
+                names,
             )?;
             state.announce(&board, &changed);
             Ok(changed)

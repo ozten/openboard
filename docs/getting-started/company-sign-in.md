@@ -119,7 +119,7 @@ The board is not told when someone is removed from Okta. They cannot sign in aga
 openboard admin revoke ada@example.com --data-dir ./board-data
 ```
 
-A new invite lets them back in with a sign-in link. It does not turn an Okta account on again that was linked before. A link that was still waiting for its first sign-in stays, and works with a new invite. To drop it, use `openboard admin signin unlink`.
+This also [removes their grants](../permissions.md#administration-who-may-change-grants). A new invite lets them back in with a sign-in link. It does not turn an Okta account on again that was linked before. A link that was still waiting for its first sign-in stays, and works with a new invite. To drop it, use `openboard admin signin unlink`.
 
 ## Change or remove the provider
 

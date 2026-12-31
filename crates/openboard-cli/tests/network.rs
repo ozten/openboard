@@ -4934,3 +4934,38 @@ fn a_skills_name_cannot_pose_as_an_approval() {
     .stdout;
     assert!(own.contains(shown), "{own}");
 }
+
+#[test]
+fn revoking_a_name_removes_its_grants_unless_told_to_keep_them() {
+    let board = NetBoard::start();
+    board.enrol("agent-c");
+    let data = board.data_dir();
+    let id = operator::grant(&data, "general", "*", "agent-c", "all", None)
+        .unwrap()
+        .id;
+    let limit = operator::grant(&data, "general", "quiet", "agent-c", "none", None)
+        .unwrap()
+        .id;
+    let credential = operator::list_credentials(&data).unwrap()[0].id.clone();
+    let revoke = |args: &[&str]| {
+        run(openboard()
+            .args(["admin", "revoke", "--data-dir"])
+            .arg(&data)
+            .args(args))
+    };
+
+    let out = revoke(&["--json", "--keep-grants", &credential]);
+    out.error(2, "usage");
+    let kept = revoke(&["--keep-grants", "agent-c"]).ok();
+    assert!(!kept.stdout.contains("grant(s)"), "{kept:?}");
+    let untouched: serde_json::Value = revoke(&["--keep-grants", "agent-c", "--json"]).ok().json();
+    assert!(untouched["kept_grants"].is_null(), "{untouched}");
+    let stays = format!("1 grant(s) that limit agent-c stay: {limit}");
+    let removed = revoke(&["agent-c"]).ok();
+    let line = format!("removed 1 grant(s) of agent-c: {id}");
+    assert!(removed.stdout.contains(&line), "{removed:?}");
+    assert!(removed.stdout.contains(&stays), "{removed:?}");
+    let again: serde_json::Value = revoke(&["--json", "agent-c"]).ok().json();
+    assert_eq!(again["grants"], serde_json::json!([]));
+    assert_eq!(again["kept_grants"], serde_json::json!([limit]));
+}

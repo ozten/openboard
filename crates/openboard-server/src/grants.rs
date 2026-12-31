@@ -1052,7 +1052,7 @@ pub fn unmanaged_from(
 
 /// A channel name standing for a channel in `pattern`'s region that no
 /// narrower pattern matches. It contains a NUL, which no real channel does.
-fn probe(pattern: &Pattern) -> String {
+pub(crate) fn probe(pattern: &Pattern) -> String {
     match pattern {
         Pattern::Board => "\0".to_owned(),
         Pattern::Subtree(path) => format!("{path}/\0"),

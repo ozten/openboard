@@ -25,7 +25,7 @@ use crate::identity::{
     self, actor_kind_name, log_kinds, parse_actor_kind, AuthOutcome, Credential, InviteKind,
     LogEntry,
 };
-use crate::limits::LogRetention;
+use crate::limits::{LogRetention, NameBudget, OverBudget};
 use crate::markdown::Candidate;
 use crate::names::{board_key, handle_key, ChannelSel};
 use crate::time::{now_ms, now_rfc3339, rfc3339_from_ms};
@@ -472,6 +472,8 @@ pub(crate) enum StoreError {
     TooManyReactions,
     /// A task write was refused.
     Task(TaskError),
+    /// The caller has named too many principals that do not exist.
+    UnknownNames(OverBudget),
     /// A grant change or a channel creation was refused.
     Grant(grants::GrantFailure),
     CredentialNotUsable,
@@ -497,6 +499,7 @@ impl fmt::Display for StoreError {
             StoreError::TooManyLabels => f.write_str("too many labels"),
             StoreError::TooManyReactions => f.write_str("too many reactions"),
             StoreError::Task(error) => write!(f, "task: {error:?}"),
+            StoreError::UnknownNames(_) => f.write_str("too many unknown names"),
             StoreError::Grant(error) => write!(f, "grant: {error:?}"),
             StoreError::CredentialNotUsable => f.write_str("the credential is not usable"),
             StoreError::Forbidden => f.write_str("forbidden"),
@@ -506,6 +509,12 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
         }
+    }
+}
+
+impl From<OverBudget> for StoreError {
+    fn from(over: OverBudget) -> Self {
+        StoreError::UnknownNames(over)
     }
 }
 
@@ -1519,6 +1528,7 @@ impl Store {
         target: PostTarget,
         post: NewPost,
         issuer: Option<&grants::IssuerSpec>,
+        names: &NameBudget<'_>,
     ) -> Result<Posted> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1582,6 +1592,7 @@ impl Store {
             &by,
             &post.text,
             &post.mentions,
+            names,
         )?;
         let (id, thread_id, seq, now, mentions) = (
             inserted.id,
@@ -1628,6 +1639,7 @@ impl Store {
     /// Replaces a message's text. The earlier text is not kept: it is
     /// overwritten in the database file, and the digest of it that an
     /// idempotency key kept is removed, as [`Store::delete`] removes it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit(
         &self,
         board: &BoardRef,
@@ -1636,6 +1648,7 @@ impl Store {
         text: &str,
         revision: Option<u32>,
         mentions: &MentionInput,
+        names: &NameBudget<'_>,
     ) -> Result<Changed> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1653,7 +1666,7 @@ impl Store {
             "UPDATE messages SET text = ?1, revision = revision + 1, edited_at = ?2 WHERE id = ?3",
             params![text, now, message_id],
         )?;
-        let resolved = resolve_mentions(&tx, mentions)?;
+        let resolved = resolve_mentions(&tx, mentions, names)?;
         write_mentions(&tx, message_id, &resolved)?;
         forget_fingerprint(&tx, message_id)?;
         tasks::forget_task_fingerprint(&tx, board, message_id)?;
@@ -2781,6 +2794,7 @@ pub(crate) struct Inserted {
 /// Stores a new thread (`thread_id` is `None`) or a reply, with its
 /// mentions, the channel and thread bookkeeping and its `message.posted`
 /// event. The caller holds a write transaction.
+#[allow(clippy::too_many_arguments)]
 fn insert_message(
     conn: &Connection,
     board: &BoardRef,
@@ -2789,6 +2803,7 @@ fn insert_message(
     by: &Writer,
     text: &str,
     mentions: &MentionInput,
+    names: &NameBudget<'_>,
 ) -> Result<Inserted> {
     // The message records the position its event is about to take.
     let seq = head(conn, board.id)? + 1;
@@ -2814,7 +2829,7 @@ fn insert_message(
             by.credential_id
         ],
     )?;
-    let mentions = resolve_mentions(conn, mentions)?;
+    let mentions = resolve_mentions(conn, mentions, names)?;
     write_mentions(conn, &id, &mentions)?;
     conn.execute(
         "INSERT INTO channels (board_id, path, created_at, thread_count, last_activity_at)
@@ -2927,7 +2942,13 @@ fn append_event(
 /// Resolves mention candidates to the principals they name, in order,
 /// without repeats, at most [`MAX_MENTIONS_PER_MESSAGE`]. A candidate that
 /// names nobody is dropped. Returns each principal's ID with its mention.
-fn resolve_mentions(conn: &Connection, input: &MentionInput) -> Result<Vec<(String, Mention)>> {
+/// An address is looked up on the writer's budget for names that do not
+/// exist, and dropped once that is spent.
+fn resolve_mentions(
+    conn: &Connection,
+    input: &MentionInput,
+    names: &NameBudget<'_>,
+) -> Result<Vec<(String, Mention)>> {
     let mut known: std::collections::HashMap<String, Option<(String, Mention)>> =
         std::collections::HashMap::new();
     let mut resolved: Vec<(String, Mention)> = Vec::new();
@@ -2939,7 +2960,15 @@ fn resolve_mentions(conn: &Connection, input: &MentionInput) -> Result<Vec<(Stri
         let principal = match known.get(&key) {
             Some(found) => found.clone(),
             None => {
-                let found = find_mentioned(conn, &key, input.local)?;
+                let look_up = || find_mentioned(conn, &key, input.local);
+                let found = if key.contains('@') {
+                    match names.find_mentioned(look_up) {
+                        Err(StoreError::UnknownNames(_)) => None,
+                        found => found?,
+                    }
+                } else {
+                    look_up()?
+                };
                 known.insert(key, found.clone());
                 found
             }
@@ -3352,7 +3381,12 @@ mod tests {
             },
         };
         store
-            .post(PostTarget::Board(board.clone()), post, None)
+            .post(
+                PostTarget::Board(board.clone()),
+                post,
+                None,
+                &NameBudget::unlimited(),
+            )
             .unwrap()
             .message
     }
@@ -3525,8 +3559,16 @@ mod tests {
                 verbs: Verbs::of(&[Verb::Read]),
                 expires_at: None,
             };
-            let add =
-                |issuer: &IssuerSpec| store.change_grants(&board, &by, issuer, &addition, None);
+            let add = |issuer: &IssuerSpec| {
+                store.change_grants(
+                    &board,
+                    &by,
+                    issuer,
+                    &addition,
+                    &NameBudget::unlimited(),
+                    None,
+                )
+            };
             let removal = |id: &str| GrantRequest::Remove { id: id.to_owned() };
             let change = |id: &str| GrantRequest::Change {
                 id: id.to_owned(),
@@ -3569,13 +3611,27 @@ mod tests {
             let refusals = [
                 add(&stale).map(drop),
                 store
-                    .change_grants(&board, &by, &stale, &change(&removable), None)
+                    .change_grants(
+                        &board,
+                        &by,
+                        &stale,
+                        &change(&removable),
+                        &NameBudget::unlimited(),
+                        None,
+                    )
                     .map(drop),
                 store
-                    .change_grants(&board, &by, &stale, &removal(&removable), None)
+                    .change_grants(
+                        &board,
+                        &by,
+                        &stale,
+                        &removal(&removable),
+                        &NameBudget::unlimited(),
+                        None,
+                    )
                     .map(drop),
                 store
-                    .preview_grants(&board, &by, &stale, &addition)
+                    .preview_grants(&board, &by, &stale, &addition, &NameBudget::unlimited())
                     .map(drop),
                 create(&stale, "news", false).map(drop),
                 create(&stale, "secret", true).map(drop),
@@ -3597,13 +3653,33 @@ mod tests {
             live.credential_id = Some(other);
             add(&live).unwrap();
             store
-                .preview_grants(&board, &by, &live, &removal(&removable))
+                .preview_grants(
+                    &board,
+                    &by,
+                    &live,
+                    &removal(&removable),
+                    &NameBudget::unlimited(),
+                )
                 .unwrap();
             let changed = store
-                .change_grants(&board, &by, &live, &change(&removable), None)
+                .change_grants(
+                    &board,
+                    &by,
+                    &live,
+                    &change(&removable),
+                    &NameBudget::unlimited(),
+                    None,
+                )
                 .unwrap();
             store
-                .change_grants(&board, &by, &live, &removal(&changed.grant.grant.id), None)
+                .change_grants(
+                    &board,
+                    &by,
+                    &live,
+                    &removal(&changed.grant.grant.id),
+                    &NameBudget::unlimited(),
+                    None,
+                )
                 .unwrap();
             create(&live, "news", false).unwrap();
             create(&live, "secret", true).unwrap();
@@ -3644,6 +3720,7 @@ mod tests {
                         mentions: mentions(),
                     },
                     None,
+                    &NameBudget::unlimited(),
                 )
             };
             let task = |by: &Writer, target: PostTarget, key: &str| {
@@ -3660,7 +3737,7 @@ mod tests {
                     claim: None,
                     idempotency: Some((key.to_owned(), "same".to_owned())),
                 };
-                store.create_task(target, by, None, new, false)
+                store.create_task(target, by, None, new, &NameBudget::unlimited(), false)
             };
             let batch = |by: &Writer, target: PostTarget| {
                 let entry = tasks::BatchEntry {
@@ -3672,7 +3749,16 @@ mod tests {
                     assignee: None,
                     mentions: mentions(),
                 };
-                store.create_tasks(target, by, None, "dev", vec![entry], None, false)
+                store.create_tasks(
+                    target,
+                    by,
+                    None,
+                    "dev",
+                    vec![entry],
+                    None,
+                    &NameBudget::unlimited(),
+                    false,
+                )
             };
             let existing = || PostTarget::Board(board.clone());
             let new_board = |name: &str| PostTarget::NewBoard(name.to_owned());
@@ -3682,7 +3768,15 @@ mod tests {
             };
             let act = |by: &Writer, id: &str| {
                 let cancel = tasks::Act::Cancel("done with it".to_owned());
-                store.task_act(&board, by, id, cancel, &|_| true, false)
+                store.task_act(
+                    &board,
+                    by,
+                    id,
+                    cancel,
+                    &|_| true,
+                    &NameBudget::unlimited(),
+                    false,
+                )
             };
             let label = |by: &Writer, id: &str| {
                 let request = LabelsRequest {
@@ -3711,7 +3805,15 @@ mod tests {
                 post(&stale, existing(), "p").map(drop),
                 post(&stale, new_board("fresh"), "q").map(drop),
                 store
-                    .edit(&board, &message, &stale, "changed", None, &mentions())
+                    .edit(
+                        &board,
+                        &message,
+                        &stale,
+                        "changed",
+                        None,
+                        &mentions(),
+                        &NameBudget::unlimited(),
+                    )
                     .map(drop),
                 store.delete(&board, &message, &stale, None).map(drop),
                 label(&stale, &message).map(drop),
@@ -3738,7 +3840,15 @@ mod tests {
             let live = writer(&Some(other));
             post(&live, new_board("fresh"), "q").unwrap();
             store
-                .edit(&board, &message, &live, "changed", None, &mentions())
+                .edit(
+                    &board,
+                    &message,
+                    &live,
+                    "changed",
+                    None,
+                    &mentions(),
+                    &NameBudget::unlimited(),
+                )
                 .unwrap();
             label(&live, &message).unwrap();
             store
@@ -3781,7 +3891,12 @@ mod tests {
                 mentions: mentions(),
             };
             store
-                .post(target, new, Some(&current.borrow()))
+                .post(
+                    target,
+                    new,
+                    Some(&current.borrow()),
+                    &NameBudget::unlimited(),
+                )
                 .map(|posted| posted.message.id)
         };
         let task = |target: PostTarget, channel: &str, key: &str| {
@@ -3799,7 +3914,14 @@ mod tests {
                 idempotency: Some((key.to_owned(), "same".to_owned())),
             };
             store
-                .create_task(target, &by, Some(&current.borrow()), new, false)
+                .create_task(
+                    target,
+                    &by,
+                    Some(&current.borrow()),
+                    new,
+                    &NameBudget::unlimited(),
+                    false,
+                )
                 .map(|created| created.message.id)
         };
         let batch = |target: PostTarget, channel: &str| {
@@ -3820,6 +3942,7 @@ mod tests {
                     channel,
                     vec![entry],
                     None,
+                    &NameBudget::unlimited(),
                     false,
                 )
                 .map(drop)

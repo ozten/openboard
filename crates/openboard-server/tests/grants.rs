@@ -12,7 +12,7 @@ use openboard_api::grants::{
     ChannelCreated, Explained, Grant, GrantChanged, GrantEffect, GrantList, GrantPreview,
 };
 use openboard_api::{codes, Thread};
-use openboard_server::operator::{self, InviteOptions};
+use openboard_server::operator::{self, log_kinds, InviteOptions};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
@@ -1938,4 +1938,464 @@ async fn a_change_is_refused_when_the_board_would_be_unmanaged_too_early() {
     let response = board.http.put(board.at(&kept)).bearer_auth(&admin);
     let response = response.json(&change).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+// Removing a principal
+
+fn grant_on(board: &Board, name: &str, pattern: &str, who: &str, verbs: &str) -> String {
+    operator::grant(&board.data_dir(), name, pattern, who, verbs, None)
+        .unwrap()
+        .id
+}
+
+/// `pattern grantee verbs` of each grant of `board`, sorted.
+fn held(board: &Board, name: &str) -> Vec<String> {
+    let mut held: Vec<String> = operator::list_grants(&board.data_dir(), Some(name))
+        .unwrap()
+        .into_iter()
+        .map(|grant| format!("{} {} {}", grant.pattern, grant.grantee, grant.verbs))
+        .collect();
+    held.sort();
+    held
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn revoking_removes_grants_on_every_board_and_keeps_those_given() {
+    let board = Board::closed().await;
+    for name in ["general", "other"] {
+        grant_on(&board, name, "*", "agents", "read");
+    }
+    let lead = board.enrol("lead").await;
+    board.enrol("worker").await;
+    let theirs = [
+        board.grant("*", "lead", "all"),
+        grant_on(&board, "other", "build/", "lead", "read,post,create"),
+    ];
+    added_id_for(&board, &lead, "docs", "worker", "read,post").await;
+
+    let revoked = operator::revoke_principal(&board.data_dir(), "LEAD").unwrap();
+    assert_eq!(sorted(revoked.grants), sorted(theirs.to_vec()));
+    assert_eq!(
+        held(&board, "general"),
+        ["* agents read", "docs worker read,post"]
+    );
+    assert_eq!(held(&board, "other"), ["* agents read"]);
+
+    let back = board.enrol("lead").await;
+    board.grant("*", "worker", "post,create");
+    let response = board
+        .get(&back, "/v1/boards/general/explain?channel=docs")
+        .send()
+        .await
+        .unwrap();
+    let explained: Explained = response.json().await.unwrap();
+    assert_eq!(explained.verbs, "read");
+    let again = operator::revoke_principal(&board.data_dir(), "lead").unwrap();
+    assert!(again.grants.is_empty(), "{again:?}");
+}
+
+async fn added_id_for(board: &Board, token: &str, pattern: &str, who: &str, verbs: &str) {
+    let response = board.add_grant(token, pattern, who, verbs).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn revoking_keeps_what_holds_a_principal_below_its_group() {
+    let board = Board::closed().await;
+    board.grant("*", "agents", "read,post");
+    board.enrol("agent-a").await;
+    let closed = board.grant("secret/", "Agent-A", "none");
+    let narrower = board.grant("build/", "agent-a", "read");
+    let mixed = operator::grant(
+        &board.data_dir(),
+        "general",
+        "docs",
+        "agent-a",
+        "post,create",
+        Some(Duration::from_secs(3600)),
+    )
+    .unwrap();
+    let wider = board.grant("*", "agent-a", "read,post,react");
+    let same = board.grant("notes", "agent-a", "read,post");
+    // As narrow as the group grant there, which ends before it does.
+    operator::grant(
+        &board.data_dir(),
+        "general",
+        "temp/",
+        "agents",
+        "none",
+        Some(Duration::from_secs(3600)),
+    )
+    .unwrap();
+    board.grant("temp/", "agent-a", "none");
+
+    let revoked = operator::revoke_principal(&board.data_dir(), "AGENT-A").unwrap();
+    assert_eq!(sorted(revoked.grants), sorted(vec![mixed.id, wider, same]));
+    assert_eq!(
+        held(&board, "general"),
+        [
+            "* agents read,post",
+            "build/ agent-a read",
+            "docs agent-a post",
+            "secret/ agent-a none",
+            "temp/ agent-a none",
+            "temp/ agents none",
+        ]
+    );
+    let after = operator::list_grants(&board.data_dir(), Some("general")).unwrap();
+    for id in [closed, narrower] {
+        assert!(after.iter().any(|grant| grant.id == id), "{after:?}");
+    }
+    let docs = after.iter().find(|grant| grant.pattern == "docs").unwrap();
+    assert_eq!(docs.expires_at, mixed.expires_at);
+    let again = operator::revoke_principal(&board.data_dir(), "agent-a").unwrap();
+    assert!(again.grants.is_empty(), "{again:?}");
+}
+
+#[tokio::test]
+async fn revoking_can_keep_grants_and_a_later_run_removes_them() {
+    let board = Board::closed().await;
+    let email = "ada@example.com";
+    operator::create_person_invite(&board.data_dir(), email, &InviteOptions::default()).unwrap();
+    let id = board.grant("*", email, "read,post");
+
+    let kept =
+        operator::revoke_principal_keeping_grants(&board.data_dir(), "Ada@Example.com").unwrap();
+    assert_eq!((kept.invites.len(), kept.grants.len()), (1, 0));
+    assert_eq!(held(&board, "general"), [format!("* {email} read,post")]);
+
+    let revoked = operator::revoke_principal(&board.data_dir(), email).unwrap();
+    assert!(revoked.invites.is_empty(), "{revoked:?}");
+    assert_eq!(revoked.grants, [id]);
+    assert!(held(&board, "general").is_empty());
+}
+
+// Names that do not exist
+
+async fn few_names(budget: u32) -> Board {
+    Board::start_with(false, |limits| limits.unknown_names = budget).await
+}
+
+async fn explain_for(board: &Board, token: &str, who: &str) -> reqwest::Response {
+    let path = format!("/v1/boards/general/explain?channel=notes&for={who}");
+    board.get(token, &path).send().await.unwrap()
+}
+
+async fn task_for(board: &Board, token: &str, assignee: Option<&str>) -> reqwest::Response {
+    let body = json!({ "channel": "notes", "text": "a task", "for": assignee });
+    board
+        .post_json(token, "/v1/boards/general/tasks", body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn refused_for_names(response: reqwest::Response) {
+    assert!(response.headers().contains_key("retry-after"));
+    let body = error_of(response, StatusCode::TOO_MANY_REQUESTS, codes::RATE_LIMITED).await;
+    assert!(body.error.message.contains("do not exist"), "{body:?}");
+}
+
+#[tokio::test]
+async fn unknown_names_share_one_budget_across_routes_and_credentials() {
+    let board = few_names(5).await;
+    let admin = board.enrol("admin").await;
+    let second = board.enrol("admin").await;
+    let other = board.enrol("other").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "other", "all");
+    let made: Value = task_for(&board, &admin, None).await.json().await.unwrap();
+    let task = made["task"]["id"].as_str().unwrap().to_owned();
+    let act = format!("/v1/boards/general/tasks/{task}/assign");
+
+    let missing = StatusCode::NOT_FOUND;
+    let response = board.add_grant(&admin, "a", "nobody-1", "read").await;
+    error_of(response, missing, codes::NOT_FOUND).await;
+    let change = json!({ "add": { "pattern": "a", "grantee": "nobody-2", "verbs": "read" } });
+    error_of(
+        preview(&board, &second, change).await,
+        missing,
+        codes::NOT_FOUND,
+    )
+    .await;
+    let response = explain_for(&board, &second, "nobody-3").await;
+    error_of(response, missing, codes::NOT_FOUND).await;
+    let response = task_for(&board, &admin, Some("@nobody-4")).await;
+    error_of(response, StatusCode::BAD_REQUEST, codes::INVALID_ASSIGNEE).await;
+    let response = board
+        .post_json(&second, &act, json!({ "assignee": "nobody-5/w" }))
+        .send()
+        .await
+        .unwrap();
+    error_of(response, StatusCode::BAD_REQUEST, codes::INVALID_ASSIGNEE).await;
+
+    for name in ["worker", "nobody-6", "admin"] {
+        refused_for_names(board.add_grant(&admin, "a", name, "read").await).await;
+        refused_for_names(explain_for(&board, &second, name).await).await;
+        refused_for_names(task_for(&board, &admin, Some(&format!("@{name}"))).await).await;
+        let change = json!({ "add": { "pattern": "a", "grantee": name, "verbs": "read" } });
+        refused_for_names(preview(&board, &admin, change).await).await;
+        let body = json!({ "assignee": format!("@{name}") });
+        refused_for_names(board.post_json(&admin, &act, body).send().await.unwrap()).await;
+        let batch = json!({
+            "channel": "notes",
+            "tasks": [{ "text": "a task", "for": format!("@{name}") }],
+        });
+        refused_for_names(
+            board
+                .post_json(&admin, "/v1/boards/general/tasks/batch", batch)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    for group in ["agents", "people"] {
+        let response = board.add_grant(&admin, "b", group, "read").await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    assert_eq!(
+        board
+            .add_grant(&admin, "c", "everyone", "none")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    for assignee in [None, Some("worker-1")] {
+        let response = task_for(&board, &admin, assignee).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let response = explain_for(&board, &other, "nobody-1").await;
+    error_of(response, missing, codes::NOT_FOUND).await;
+    let response = explain_for(&board, &other, "worker").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let limited = operator::security_log(&board.data_dir(), None)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == log_kinds::RATE_LIMITED)
+        .count();
+    assert_eq!(limited, 1);
+}
+
+#[tokio::test]
+async fn names_that_exist_and_refused_changes_cost_nothing() {
+    let board = few_names(1).await;
+    let admin = board.enrol("admin").await;
+    let reader = board.enrol("reader").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    board.grant("*", "reader", "read");
+
+    for round in 0..4 {
+        let pattern = format!("c{round}");
+        let response = board.add_grant(&admin, &pattern, "worker", "read").await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = explain_for(&board, &admin, "Worker").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = task_for(&board, &admin, Some("@admin")).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = board.add_grant(&reader, "a", "nobody", "read").await;
+        error_of(response, StatusCode::FORBIDDEN, codes::NO_AUTHORITY).await;
+    }
+    let response = board.add_grant(&admin, "a", "nobody", "read").await;
+    error_of(response, StatusCode::NOT_FOUND, codes::NOT_FOUND).await;
+    refused_for_names(board.add_grant(&admin, "a", "worker", "read").await).await;
+}
+
+#[tokio::test]
+async fn parallel_requests_stay_within_the_budget() {
+    let board = std::sync::Arc::new(few_names(5).await);
+    let admin = board.enrol("admin").await;
+    board.grant("*", "admin", "all");
+    let mut requests = tokio::task::JoinSet::new();
+    for n in 0..24 {
+        let (board, admin) = (board.clone(), admin.clone());
+        requests.spawn(async move {
+            let name = format!("nobody-{n}");
+            explain_for(&board, &admin, &name).await.status()
+        });
+    }
+    let answers = requests.join_all().await;
+    let count = |status| answers.iter().filter(|answer| **answer == status).count();
+    assert_eq!(count(StatusCode::NOT_FOUND), 5, "{answers:?}");
+    assert_eq!(count(StatusCode::TOO_MANY_REQUESTS), 19, "{answers:?}");
+}
+
+/// The handles a posted, edited or created message mentions.
+async fn mentioned(response: reqwest::Response, at: &str) -> Vec<String> {
+    assert!(response.status().is_success(), "{}", response.status());
+    let body: Value = response.json().await.unwrap();
+    body.pointer(at)
+        .unwrap_or(&body)
+        .get("mentions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|mention| mention["handle"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn edit_text(board: &Board, token: &str, id: &str, text: &str) -> reqwest::Response {
+    board
+        .http
+        .patch(board.at(&format!("/v1/boards/general/messages/{id}")))
+        .bearer_auth(token)
+        .json(&json!({ "text": text }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mentioned_addresses_have_their_own_budget_and_writes_go_through() {
+    let board = few_names(3).await;
+    let admin = board.enrol("admin").await;
+    board.enrol("worker").await;
+    let email = "ada@example.com";
+    operator::create_person_invite(&board.data_dir(), email, &InviteOptions::default()).unwrap();
+    board.grant("*", "admin", "all");
+
+    for _ in 0..4 {
+        let response = board
+            .post(&admin, "notes", "@ada@example.com @nobody @types/node")
+            .await;
+        assert_eq!(mentioned(response, "/message").await, [email]);
+    }
+    let text = "@no1@example.com and again @no1@example.com";
+    let posted = board.posted(&admin, "notes", text).await;
+    let id = posted.message.id;
+    let response = edit_text(&board, &admin, &id, "@no2@example.com").await;
+    assert!(mentioned(response, "").await.is_empty());
+    let body = json!({ "channel": "notes", "text": "@no3@example.com" });
+    let response = board
+        .post_json(&admin, "/v1/boards/general/tasks", body)
+        .send()
+        .await
+        .unwrap();
+    assert!(mentioned(response, "/task").await.is_empty());
+    let logged = || {
+        operator::security_log(&board.data_dir(), None)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == log_kinds::RATE_LIMITED)
+            .count()
+    };
+    assert_eq!(logged(), 0);
+
+    let text = "@ada@example.com @worker";
+    for _ in 0..2 {
+        let response = board.post(&admin, "notes", text).await;
+        assert_eq!(mentioned(response, "/message").await, ["worker"]);
+    }
+    assert_eq!(logged(), 1);
+    let response = edit_text(&board, &admin, &id, text).await;
+    assert_eq!(mentioned(response, "").await, ["worker"]);
+    let batch = json!({ "channel": "notes", "tasks": [{ "text": text }] });
+    let response = board
+        .post_json(&admin, "/v1/boards/general/tasks/batch", batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mentioned(response, "/tasks/0").await, ["worker"]);
+    let response = explain_for(&board, &admin, email).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = explain_for(&board, &admin, "nobody").await;
+    error_of(response, StatusCode::NOT_FOUND, codes::NOT_FOUND).await;
+    assert_eq!(logged(), 1);
+}
+
+#[tokio::test]
+async fn a_batch_with_many_mentioned_addresses_still_resolves_its_assignees() {
+    let board = few_names(3).await;
+    let admin = board.enrol("admin").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    let brief: String = (0..31).map(|n| format!("@no{n}@example.com ")).collect();
+    let batch = json!({
+        "channel": "notes",
+        "tasks": [{ "text": brief }, { "text": "a task", "for": "@worker" }],
+    });
+    let response = board
+        .post_json(&admin, "/v1/boards/general/tasks/batch", batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    for _ in 0..3 {
+        let response = board.add_grant(&admin, "a", "nobody", "read").await;
+        error_of(response, StatusCode::NOT_FOUND, codes::NOT_FOUND).await;
+    }
+}
+
+fn timed(board: &Board, pattern: &str, who: &str, verbs: &str) -> operator::GrantInfo {
+    let hour = Some(Duration::from_secs(3600));
+    operator::grant(&board.data_dir(), "general", pattern, who, verbs, hour).unwrap()
+}
+
+#[tokio::test]
+async fn revoking_treats_each_grant_at_a_pattern_by_its_own_end() {
+    let board = Board::closed().await;
+    board.grant("*", "agents", "read,post");
+    board.enrol("agent-a").await;
+    let kept = vec![
+        board.grant("a", "agent-a", "none"),
+        timed(&board, "a", "agent-a", "read,post").id,
+        board.grant("b", "agent-a", "none"),
+        timed(&board, "b", "agent-a", "read").id,
+        timed(&board, "c", "agent-a", "read").id,
+        board.grant("c", "agent-a", "post"),
+    ];
+    let revoked = operator::revoke_principal(&board.data_dir(), "agent-a").unwrap();
+    assert!(revoked.grants.is_empty(), "{revoked:?}");
+    assert_eq!(sorted(revoked.kept), sorted(kept));
+
+    let long = board.grant("d", "agent-a", "read,export");
+    let short = timed(&board, "d", "agent-a", "post,delete");
+    let revoked = operator::revoke_principal(&board.data_dir(), "agent-a").unwrap();
+    assert_eq!(sorted(revoked.grants), sorted(vec![long, short.id]));
+    let ends: Vec<(String, Option<String>)> =
+        operator::list_grants(&board.data_dir(), Some("general"))
+            .unwrap()
+            .into_iter()
+            .filter(|grant| grant.pattern == "d")
+            .map(|grant| (grant.verbs, grant.expires_at))
+            .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.contains(&("read".to_owned(), None)), "{ends:?}");
+    assert!(
+        ends.contains(&("post".to_owned(), short.expires_at)),
+        "{ends:?}"
+    );
+}
+
+#[tokio::test]
+async fn revoking_judges_nested_patterns_one_by_one_and_keeps_none() {
+    let board = Board::closed().await;
+    board.enrol("agent-a").await;
+    let closed = board.grant("build/", "agent-a", "none");
+    let revoked = operator::revoke_principal(&board.data_dir(), "agent-a").unwrap();
+    assert_eq!((revoked.grants.len(), revoked.kept), (0, vec![closed]));
+
+    board.grant("*", "agents", "read,post");
+    let inner = board.grant("build/api", "agent-a", "read,post");
+    let revoked = operator::revoke_principal(&board.data_dir(), "agent-a").unwrap();
+    assert_eq!(revoked.grants, [inner]);
+    assert_eq!(
+        held(&board, "general"),
+        ["* agents read,post", "build/ agent-a none"]
+    );
+    let back = board.enrol("agent-a").await;
+    error_of(
+        board.post(&back, "build/api", "hello").await,
+        StatusCode::FORBIDDEN,
+        codes::FORBIDDEN,
+    )
+    .await;
 }

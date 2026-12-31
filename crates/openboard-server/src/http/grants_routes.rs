@@ -228,6 +228,7 @@ fn body_of<T: serde::de::DeserializeOwned>(
 /// Makes one change of grants and tells the streams about its notices.
 async fn make_change(
     state: &Shared,
+    identity: &Identity,
     caller: &Caller,
     board: BoardRef,
     request: GrantRequest,
@@ -236,11 +237,15 @@ async fn make_change(
     let issuer = changing_issuer(caller, &board.name)?;
     let writer = caller.writer();
     let made = state
-        .db(move |state| {
-            let made =
-                state
-                    .store
-                    .change_grants(&board, &writer, &issuer, &request, managed_until)?;
+        .db_naming(identity, caller, move |state, names| {
+            let made = state.store.change_grants(
+                &board,
+                &writer,
+                &issuer,
+                &request,
+                names,
+                managed_until,
+            )?;
             if let Some(seq) = made.seq {
                 state.hub.publish(board.id, seq);
             }
@@ -268,7 +273,7 @@ pub(super) async fn add_grant(
     }
     let board = state.board(&caller, board).await?;
     let request = addition(body_of(&headers, body)?)?;
-    let made = make_change(&state, &caller, board, request, None).await?;
+    let made = make_change(&state, &identity, &caller, board, request, None).await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
 
@@ -314,7 +319,15 @@ pub(super) async fn change_grant(
     let Query(condition) = condition.map_err(bad_query)?;
     let request = alteration(id, body_of(&headers, body)?)?;
     Ok(Json(
-        make_change(&state, &caller, board, request, condition.managed_until()).await?,
+        make_change(
+            &state,
+            &identity,
+            &caller,
+            board,
+            request,
+            condition.managed_until(),
+        )
+        .await?,
     ))
 }
 
@@ -335,7 +348,15 @@ pub(super) async fn remove_grant(
     let Query(condition) = condition.map_err(bad_query)?;
     let request = GrantRequest::Remove { id };
     Ok(Json(
-        make_change(&state, &caller, board, request, condition.managed_until()).await?,
+        make_change(
+            &state,
+            &identity,
+            &caller,
+            board,
+            request,
+            condition.managed_until(),
+        )
+        .await?,
     ))
 }
 
@@ -361,10 +382,10 @@ pub(super) async fn preview_grant(
     let issuer = changing_issuer(&caller, &board.name)?;
     let writer = caller.writer();
     let forecast = state
-        .db(move |state| {
+        .db_naming(&identity, &caller, move |state, names| {
             state
                 .store
-                .preview_grants(&board, &writer, &issuer, &request)
+                .preview_grants(&board, &writer, &issuer, &request, names)
         })
         .await?;
     let pattern = forecast.pattern.to_string();
@@ -487,7 +508,9 @@ pub(super) async fn explain(
             }
             let target = handle.clone();
             let found = state
-                .db(move |state| state.store.principal_named(&target))
+                .db_naming(&identity, &caller, move |state, names| {
+                    state.store.principal_named(&target, names)
+                })
                 .await?
                 .ok_or_else(|| grant_error(GrantFailure::NoSuchPrincipal(handle.clone())))?;
             let access = grants::evaluate(&held, &found.0, &query.channel, now);

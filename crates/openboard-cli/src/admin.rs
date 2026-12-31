@@ -1233,9 +1233,19 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
             let target = args.target.clone();
             // An email address may start like a credential ID; an ID has no `@`.
             let by_id = target.starts_with(CREDENTIAL_ID_PREFIX) && !target.contains('@');
+            let keep_grants = args.keep_grants;
+            if by_id && keep_grants {
+                return Err(
+                    Failure::usage("--keep-grants goes with a name, not a credential ID").next(
+                        "revoking one credential leaves grants as they are: drop --keep-grants",
+                    ),
+                );
+            }
             let revoked = operate(&dir, move |dir| {
                 if by_id {
                     operator::revoke_credential(dir, &target)
+                } else if keep_grants {
+                    operator::revoke_principal_keeping_grants(dir, &target)
                 } else {
                     operator::revoke_principal(dir, &target)
                 }
@@ -1254,7 +1264,7 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     "credential {} of {agent} was already revoked; nothing changed",
                     render::safe(&args.target)
                 ),
-                (false, true, true) => format!(
+                (false, true, true) if revoked.grants.is_empty() => format!(
                     "{agent} had no usable credentials and no pending invites; nothing changed"
                 ),
                 (false, _, _) => {
@@ -1273,9 +1283,23 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                             revoked.invites.join(", ")
                         ));
                     }
+                    if !revoked.grants.is_empty() {
+                        parts.push(format!(
+                            "removed {} grant(s) of {agent}: {}",
+                            revoked.grants.len(),
+                            revoked.grants.join(", ")
+                        ));
+                    }
                     parts.join("\n")
                 }
             };
+            if !revoked.kept.is_empty() {
+                human.push_str(&format!(
+                    "\n{} grant(s) that limit {agent} stay: {}",
+                    revoked.kept.len(),
+                    revoked.kept.join(", ")
+                ));
+            }
             // A person's handle is an email address, and no agent's name
             // holds an `@`.
             let person = revoked.principal.contains('@');
@@ -1298,6 +1322,8 @@ pub async fn run(json_output: bool, command: &AdminCommand) -> Result<(), Failur
                     },
                     "credentials": revoked.credentials,
                     "invites": revoked.invites,
+                    "grants": revoked.grants,
+                    "kept_grants": (!by_id && !keep_grants).then_some(revoked.kept),
                 }),
                 human,
             )
