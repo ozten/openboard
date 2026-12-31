@@ -69,7 +69,7 @@ same actor. The proof is checked in this order:
 | lease runs out, attempts left or no limit | `claimed` | `ready` | the board, naming the holder | ended | `task.expired` |
 | lease runs out, no attempts left | `claimed` | `blocked`, kind `attempts_exhausted` | the board, naming the holder | ended | `task.expired`, then `task.blocked` |
 | brief edited by its creator | `claimed` | `ready` | the board | ended: the worker had the old brief | `task.released` |
-| brief edited by someone else | `ready`, `waiting`, `claimed` | `blocked`, kind `brief_edited` | the board | ended | `task.blocked` |
+| brief edited by someone else | `ready`, `waiting`, `claimed`, or `blocked` as `attempts_exhausted` | `blocked`, kind `brief_edited` | the board | ended | `task.blocked` |
 | root deleted | any state except `completed` and `canceled` | `canceled`; the reason and result are erased | the board | ended | `task.canceled` |
 
 In this table, "creator" also covers a holder of `task.manage` in the
@@ -139,8 +139,10 @@ $ openboard --as lead tasks create build "Run the import" --max-attempts 3
 
 - `unblock` on a task with no attempts left allows one more.
 - An edit of the brief by its creator sets `attempts` to 0, unless the task is
-  completed or canceled. A blocked task stays blocked, so unblock it too.
-- An edit by someone else does not.
+  completed or canceled. A blocked task stays blocked, so unblock it too; if
+  it was out of attempts, its reason then says the brief was edited.
+- An edit by someone else does not. On a task blocked as `attempts_exhausted`
+  it changes the kind to `brief_edited`, so read the brief before unblocking.
 - `reopen` leaves `attempts` as it is.
 
 ## Backing off after a failure

@@ -18,7 +18,9 @@ use openboard_api::event_types as ev;
 use openboard_api::tasks::{states, waiting, Trust, TASK_LABEL};
 use openboard_api::{ActorKind, Message, Thread, ThreadSummary};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, ToSql, TransactionBehavior,
+};
 
 use super::grants::IssuerSpec;
 use super::skills::{self, TaskSkills};
@@ -252,12 +254,13 @@ struct Row {
     not_before_ms: Option<i64>,
     max_attempts: Option<u32>,
     attempts: u32,
+    block_kind: Option<String>,
 }
 
 const ROW_COLUMNS: &str =
     "id, channel, state, creator_actor, creator_principal, assignee_principal, \
                            assignee_profile, epoch, lease_token, holder_actor, lease_ms, \
-                           not_before_ms, max_attempts, attempts";
+                           not_before_ms, max_attempts, attempts, block_kind";
 
 fn row(conn: &Connection, board: &BoardRef, id: &str) -> Result<Option<Row>> {
     Ok(conn
@@ -280,6 +283,7 @@ fn row(conn: &Connection, board: &BoardRef, id: &str) -> Result<Option<Row>> {
                     not_before_ms: r.get(11)?,
                     max_attempts: r.get(12)?,
                     attempts: r.get(13)?,
+                    block_kind: r.get(14)?,
                 })
             },
         )
@@ -299,6 +303,19 @@ fn task_of(conn: &Connection, board: &BoardRef, message_id: &str) -> Result<Row>
         return Err(StoreError::MessageMissing);
     };
     row(conn, board, &root)?.ok_or(TaskError::NotATask.into())
+}
+
+/// [`task_of`] after a sweep, which can leave a task whose time has come: it
+/// is taken up first, so that nothing judges it by a time that has passed.
+/// Returns the position of the event that appended, if any.
+fn task_taken_up(conn: &Connection, board: &BoardRef, id: &str) -> Result<(Row, Option<i64>)> {
+    let task = task_of(conn, board, id)?;
+    let now = now_ms();
+    if task.state != states::WAITING || task.not_before_ms.is_none_or(|at| at > now) {
+        return Ok((task, None));
+    }
+    let started = start(conn, board, now, "t.id = ?3", &task.id)?;
+    Ok((task_of(conn, board, id)?, started))
 }
 
 /// Whether `by` is the task's creator: the same actor, or the same principal
@@ -489,6 +506,26 @@ fn ready_dependents(
 /// The waiting tasks `t` whose time has come by `?2`.
 const DUE_TO_START: &str = "t.state = ?1 AND t.not_before_ms <= ?2";
 
+/// The boards with something due by `?2`. Each board is asked about its
+/// waiting tasks by itself, so those whose time is ahead are not read.
+pub(super) fn due_boards_sql() -> String {
+    format!(
+        "SELECT b.id, b.name, b.tag FROM boards b WHERE EXISTS \
+         (SELECT 1 FROM tasks t WHERE t.board_id = b.id AND {DUE_TO_START}) \
+         OR b.id IN (SELECT board_id FROM tasks WHERE state = ?3 AND lease_until_ms <= ?2)"
+    )
+}
+
+/// The waiting tasks due to start among those `which` selects by `?3`.
+pub(super) fn due_starts_sql(which: &str) -> String {
+    format!(
+        "SELECT t.id, a.id, a.kind, a.handle, a.profile, t.creator_principal FROM tasks t
+         JOIN actors a ON a.id = t.creator_actor
+         WHERE {which} AND {DUE_TO_START}
+         ORDER BY t.not_before_ms LIMIT {MAX_STARTS_PER_SWEEP}"
+    )
+}
+
 /// The most tasks whose time has come that one sweep of a board takes, so
 /// that many due at once do not hold the store. The next sweep goes on.
 const MAX_STARTS_PER_SWEEP: usize = 500;
@@ -553,18 +590,23 @@ fn expire_leases(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option
     Ok(last)
 }
 
+fn start_due(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option<i64>> {
+    start(conn, board, now, "t.board_id = ?3", &board.id)
+}
+
 /// Drops the time of each waiting task it has come for, so the task is looked
 /// at once, and readies those whose needs are done. A `task.ready` event names
 /// each task's creator.
-fn start_due(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT t.id, a.id, a.kind, a.handle, a.profile, t.creator_principal FROM tasks t
-         JOIN actors a ON a.id = t.creator_actor
-         WHERE t.board_id = ?3 AND {DUE_TO_START}
-         ORDER BY t.not_before_ms LIMIT {MAX_STARTS_PER_SWEEP}"
-    ))?;
+fn start(
+    conn: &Connection,
+    board: &BoardRef,
+    now: i64,
+    which: &str,
+    key: &dyn ToSql,
+) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached(&due_starts_sql(which))?;
     let due: Vec<(String, Writer)> = stmt
-        .query_map(params![states::WAITING, now, board.id], |r| {
+        .query_map(params![states::WAITING, now, key], |r| {
             Ok((r.get(0)?, writer_from_row(r, 1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -927,15 +969,24 @@ pub(super) fn on_brief_edited(
     let Some(task) = row(conn, board, message_id)? else {
         return Ok(swept);
     };
+    let exhausted =
+        task.state == states::BLOCKED && task.block_kind.as_deref() == Some("attempts_exhausted");
     if is_creator(&task, by) && !matches!(task.state.as_str(), states::COMPLETED | states::CANCELED)
     {
         conn.execute("UPDATE tasks SET attempts = 0 WHERE id = ?1", [&task.id])?;
+        if exhausted {
+            conn.execute(
+                "UPDATE tasks SET reason = 'the brief was edited since the last attempt; \
+                 unblock the task to try again' WHERE id = ?1",
+                [&task.id],
+            )?;
+        }
     }
     if states::is_finished(&task.state) {
         return Ok(swept);
     }
     if !is_creator(&task, by) {
-        if task.state == states::BLOCKED {
+        if task.state == states::BLOCKED && !exhausted {
             return Ok(swept);
         }
         end_lease(conn, &task.id)?;
@@ -1346,7 +1397,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         sweep_due(&tx, board, now_ms())?;
-        let task = task_of(&tx, board, id)?;
+        let (task, _) = task_taken_up(&tx, board, id)?;
         if task.state != states::READY {
             return Err(not_claimable(&tx, &task)?.into());
         }
@@ -1515,7 +1566,8 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_usable(&tx, by.credential_id.as_deref(), now_ms())?;
         let swept = sweep_due(&tx, board, now_ms())?;
-        let task = task_of(&tx, board, id)?;
+        let (task, started) = task_taken_up(&tx, board, id)?;
+        let swept = started.or(swept);
         let creator = is_creator(&task, by) || manage(&task.channel);
         let require_creator = || {
             if creator {
@@ -1743,32 +1795,14 @@ impl Store {
         })
     }
 
-    /// Does what is due on every board. Returns, for each board where events
-    /// were appended, its ID and the last position.
-    pub(crate) fn sweep_tasks(&self) -> Result<Vec<(i64, i64)>> {
-        let mut conn = self.conn();
+    /// Does what is due on every board, one transaction a board, and frees
+    /// the store between them. `publish` is told each board's last position.
+    pub(crate) fn sweep_tasks(&self, publish: &dyn Fn(i64, i64)) -> Result<()> {
         let now = now_ms();
-        let expired = "t.state = ?3 AND t.lease_until_ms <= ?2";
-        let values = params![states::WAITING, now, states::CLAIMED];
-        let due: bool = conn.query_row(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM tasks t WHERE {expired}) \
-                 OR EXISTS (SELECT 1 FROM tasks t WHERE {DUE_TO_START})"
-            ),
-            values,
-            |r| r.get(0),
-        )?;
-        if !due {
-            return Ok(Vec::new());
-        }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let boards: Vec<BoardRef> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT b.id, b.name, b.tag FROM boards b WHERE b.id IN \
-                 (SELECT t.board_id FROM tasks t WHERE {expired} \
-                  UNION SELECT t.board_id FROM tasks t WHERE {DUE_TO_START})"
-            ))?;
-            let rows = stmt.query_map(values, |r| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare_cached(&due_boards_sql())?;
+            let rows = stmt.query_map(params![states::WAITING, now, states::CLAIMED], |r| {
                 Ok(BoardRef {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -1777,14 +1811,19 @@ impl Store {
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let mut appended = Vec::new();
         for board in boards {
-            if let Some(seq) = sweep_due(&tx, &board, now)? {
-                appended.push((board.id, seq));
+            let seq = {
+                let mut conn = self.conn();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let seq = sweep_due(&tx, &board, now)?;
+                tx.commit()?;
+                seq
+            };
+            if let Some(seq) = seq {
+                publish(board.id, seq);
             }
         }
-        tx.commit()?;
-        Ok(appended)
+        Ok(())
     }
 
     /// The task holding `id`, with its thread and trust summary.

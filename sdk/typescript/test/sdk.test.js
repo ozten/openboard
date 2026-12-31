@@ -376,6 +376,8 @@ test("a task can be held until a time, and reopened to start later", async () =>
   assert.equal(task.task.attempts, 0);
   await assert.rejects(as("worker-1").tasks.claim(task.id), { code: "task_waiting" });
 
+  await assert.rejects(lead.tasks.defer(task.id, undefined), { code: "usage" });
+  assert.equal((await lead.tasks.get(task.id)).task.task.state, "waiting");
   assert.equal((await lead.tasks.defer(task.id, null)).task.state, "ready");
   const deferred = await lead.tasks.defer(task.id, "2030-01-01T00:00:00+01:00");
   assert.equal(deferred.task.not_before, "2029-12-31T23:00:00.000Z");
@@ -410,6 +412,22 @@ test("an older board that refuses a time or has no defer says to upgrade", async
     await assert.rejects(call(), (error) => /API level 16, and the board is at 15/.test(error.hint));
   }
   await assert.rejects(older.tasks.create("build", "x"), { hint: "something else" });
+});
+
+test("a null time or limit is left out of the request", async () => {
+  const bodies = [];
+  const answer = JSON.stringify({ task: { id: "msg_1" }, cursor: "ev_1_1" });
+  const older = board({
+    url,
+    fetch: async (_, init) => {
+      bodies.push(JSON.parse(init.body));
+      return new Response(answer, { status: 200, headers: { "x-openboard-api-level": "15" } });
+    },
+  });
+  await older.tasks.create("build", { text: "x", notBefore: null, maxAttempts: null });
+  await older.tasks.reopen("msg_1", null);
+  await older.tasks.reopen("msg_1", { notBefore: null });
+  assert.deepEqual(bodies, [{ channel: "build", text: "x" }, {}, {}]);
 });
 
 test("helpers", () => {

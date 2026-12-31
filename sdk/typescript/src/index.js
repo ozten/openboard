@@ -623,8 +623,8 @@ function taskFields(options) {
     requires: options.requires,
     prefers: options.prefers,
     for: options.for,
-    not_before: options.notBefore,
-    max_attempts: options.maxAttempts,
+    not_before: options.notBefore ?? undefined,
+    max_attempts: options.maxAttempts ?? undefined,
     claim: options.claim || undefined,
     lease_secs: seconds(options.lease, "lease"),
     idempotency_key: options.id,
@@ -752,7 +752,8 @@ export class Tasks {
    * Makes a failed task ready again, or with `notBefore` holds it until then,
    * in the same write. Creator only.
    */
-  async reopen(id, { notBefore } = {}) {
+  async reopen(id, options) {
+    const notBefore = options?.notBefore ?? undefined;
     const level = notBefore == null ? undefined : SCHEDULING_LEVEL;
     return (await this.#act(id, "reopen", { not_before: notBefore }, undefined, level)).task;
   }
@@ -762,7 +763,15 @@ export class Tasks {
    * or with null removes the time. Creator only. Needs API level 16.
    */
   async defer(id, when) {
-    const body = when == null ? { clear: true } : { not_before: when };
+    if (when === undefined) {
+      throw new BoardError({
+        code: "usage",
+        message: "`defer` takes a time, or null to remove it",
+        hint: 'pass a duration such as "30m", an RFC 3339 time, or null',
+        origin: "handle",
+      });
+    }
+    const body = when === null ? { clear: true } : { not_before: when };
     return (await this.#act(id, "defer", body, undefined, SCHEDULING_LEVEL)).task;
   }
 

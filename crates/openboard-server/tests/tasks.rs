@@ -1541,6 +1541,11 @@ async fn the_last_allowed_lease_to_run_out_blocks_the_task() {
     board.edit("lead", id, "poison, fixed").await;
     let edited = board.info(id).await;
     assert_eq!((edited.state.as_str(), edited.attempts), ("blocked", 0));
+    assert_eq!(edited.block_kind.as_deref(), Some("attempts_exhausted"));
+    assert_eq!(
+        edited.reason.as_deref(),
+        Some("the brief was edited since the last attempt; unblock the task to try again")
+    );
     board.changed("lead", id, "unblock", json!({})).await;
     let claim = board.claim("worker-1", id).await;
     assert_eq!(board.run_out(&claim).await, ["task.expired"]);
@@ -1569,6 +1574,28 @@ async fn the_last_allowed_lease_to_run_out_blocks_the_task() {
     let meddled = board.info(id).await;
     assert_eq!((meddled.state.as_str(), meddled.attempts), ("blocked", 1));
     assert_eq!(meddled.block_kind.as_deref(), Some("brief_edited"));
+
+    // Also on a task out of attempts, which an unblock would otherwise run
+    // with the changed brief.
+    let posted = board
+        .post(
+            "/messages",
+            Some("ada"),
+            json!({"channel": "work", "text": "Please run the import"}),
+        )
+        .await;
+    let root: openboard_api::PostMessageResponse = posted.json().await.unwrap();
+    let id = root.message.id.as_str();
+    board
+        .task("lead", json!({"thread_id": id, "max_attempts": 1}))
+        .await;
+    let claim = board.claim("worker-1", id).await;
+    board.run_out(&claim).await;
+    let head = board.head().await;
+    board.edit("ada", id, "Please run something else").await;
+    let meddled = board.info(id).await;
+    assert_eq!(meddled.block_kind.as_deref(), Some("brief_edited"));
+    assert_eq!(board.kinds_after(&head, id).await, ["task.blocked"]);
     let dir = board.stop().await;
     assert!(verify_log(&dir.path().join("data")).unwrap().is_ok());
 }

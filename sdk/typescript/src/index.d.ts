@@ -442,7 +442,7 @@ export declare class Tasks {
   held(id: string, claim: { epoch: number; token: string }): HeldTask;
   block(id: string, reason: string, options?: { kind?: string }): Promise<Message>;
   unblock(id: string): Promise<Message>;
-  reopen(id: string, options?: { notBefore?: string }): Promise<Message>;
+  reopen(id: string, options?: { notBefore?: string | null } | null): Promise<Message>;
   /** With null, removes the time. */
   defer(id: string, when: string | null): Promise<Message>;
   assign(id: string, actor: string | null): Promise<Message>;

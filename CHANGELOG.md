@@ -38,8 +38,8 @@ the machines that use it.
   task goes back to the queue for ever, as before. See
   [docs/tasks.md](docs/tasks.md#attempts).
 - `POST /v1/boards/{board}/tasks/{id}/defer`, `not_before` and `max_attempts`
-  on new tasks, `not_before` on reopen, and `waiting_for`, `attempts` and
-  `max_attempts` on tasks. API level 16.
+  on new tasks, `not_before` on reopen, and `not_before`, `waiting_for`,
+  `attempts` and `max_attempts` on tasks. API level 16.
 - The TypeScript SDK takes `notBefore` and `maxAttempts`, and has
   `tasks.defer` and `tasks.reopen(id, { notBefore })`.
 

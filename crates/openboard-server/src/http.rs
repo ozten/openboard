@@ -227,13 +227,14 @@ impl Maintenance {
             } else {
                 // Tasks whose lease ran out or whose time came move on, and
                 // whoever waits on the board hears of it.
-                match state.db(|state| state.store.sweep_tasks()).await {
-                    Ok(appended) => {
-                        for (board_id, seq) in appended {
-                            state.hub.publish(board_id, seq);
-                        }
-                    }
-                    Err(_) => eprintln!("openboard-server: could not sweep the due tasks"),
+                let swept = state
+                    .db(|state| {
+                        let publish = |board_id, seq| state.hub.publish(board_id, seq);
+                        state.store.sweep_tasks(&publish)
+                    })
+                    .await;
+                if swept.is_err() {
+                    eprintln!("openboard-server: could not sweep the due tasks");
                 }
                 if state.store.scrub_pending() {
                     // Each try gives up at once if the log is still in use,

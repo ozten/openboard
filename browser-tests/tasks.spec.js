@@ -248,3 +248,23 @@ test("a task whose lease ran out too often is blocked and says so", async ({ pag
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
   await shot(page, "task-attempts-dark");
 });
+
+test("a time that passes while a task still needs another is no longer shown", async ({ page, localBoard }) => {
+  const lead = localBoard.as("lead");
+  const { task: schema } = await lead.tasks.create("build", "Design the schema");
+  await lead.tasks.create("build", { text: "Announce the release", needs: [schema.id], notBefore: "1h" });
+  await page.clock.install();
+  await page.reload();
+  await expectLive(page);
+  await tasksLink(page).click();
+  await task(page, "Waiting", "Announce the release").click();
+  const panel = threadPane(page).getByRole("region", { name: "Task, waiting" });
+  const inList = waitingItem(page, "Announce the release").getByText("not before");
+  await expect(inList).toBeVisible();
+  await expect(panel.getByText("Not before")).toBeVisible();
+
+  await page.clock.fastForward("01:01:00");
+
+  await expect(inList).toBeHidden();
+  await expect(panel.getByText("Not before")).toBeHidden();
+});
