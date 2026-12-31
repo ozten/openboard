@@ -534,13 +534,14 @@ In **Access**, select **Give access**, type the person's email address and
 choose where, what and until when. If nobody has that address and you may
 invite, the form says so and the button reads **Invite**. It also says which
 grants to **All people** the person will have elsewhere, and which narrower
-ones replace the chosen access. An end date counts from the invite, not from
-the sign-in. The board sends no email: copy the message the page shows and send
-it yourself. It holds no secret.
+ones replace the chosen access, and where nobody has access. An end date counts
+from the invite, not from the sign-in. The board sends no email: copy the
+message the page shows and send it yourself. It holds no secret.
 
 **Open invites** lists who is invited, with what, by whom and until when.
 **Show message** shows the message of an open invite again. Anyone who manages
-the whole board can select **Cancel invite**. A person who has signed in leaves the list the next time the page reads the access again.
+the whole board can select **Cancel invite**. A person who has signed in leaves
+the list the next time the page reads the access again.
 
 ### Who may invite, whom, and with what
 

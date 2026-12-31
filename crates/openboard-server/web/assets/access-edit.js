@@ -7,9 +7,13 @@ import { clearError, showError } from "./forms.js";
 const PREVIEW_DELAY_MS = 300;
 const CHANGED = "That grant changed meanwhile. The list shows how it stands now.";
 export const UNSURE = "The board did not confirm the change. Check the list before you try again.";
+const LIST_REFUSALS = ["already_invited", "too_many_invites"];
 const NAME_FIELD = "access-board-name";
 const NAME_WARNINGS = "access-board-warnings";
 const MEANWHILE = "Access changed while you were confirming.";
+
+/** What the preview has checked about a name that nobody has: all but the end. */
+const checkedAs = ({ grantee, pattern, verbs }) => JSON.stringify([grantee, pattern, verbs]);
 
 export const grantKey = (action, grant) => `${action} ${grant.pattern} ${grant.grantee}`;
 
@@ -291,14 +295,11 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
       return;
     }
     if (operation.add) {
-      const offer = form.unknown === operation.add.grantee && invites.offer(operation.add, getGrants());
+      const offer = form.unknown === checkedAs(operation.add) && invites.offer(operation.add, getGrants());
       if (offer) {
         forget();
         offerInvite(operation, offer);
         return;
-      }
-      if (form.unknown !== operation.add.grantee) {
-        form.unknown = null;
       }
     }
     if (key !== form.key) {
@@ -333,7 +334,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
   /** The form stands ready to invite the name that nobody has. */
   function offerInvite(operation, { ready, parts }) {
     saveAs(true);
-    form.unknown = operation.add.grantee;
+    form.unknown = checkedAs(operation.add);
     form.key = JSON.stringify(operation);
     form.operation = operation;
     el.effect.replaceChildren(...parts);
@@ -511,6 +512,9 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
     busy = true;
     buttons.forEach((button) => (button.disabled = true));
     clearError(el.unsure);
+    if (inviting) {
+      clearError(el.error);
+    }
     let made;
     try {
       made = await (inviting ? invites.create(operation.add) : save(getBoard(), operation, condition));
@@ -523,6 +527,10 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
       if (operation.change && error.code === "not_found") {
         return changedMeanwhile();
       }
+      if (inviting && error.status === 429) {
+        showError(el.error, error);
+        return;
+      }
       forget();
       if (error.code === "leaves_unmanaged") {
         form.ask = JSON.stringify(operation);
@@ -532,7 +540,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
         }
         return;
       }
-      if (!error.transient || (inviting && error.status === 429)) {
+      if (!error.transient) {
         showError(el.error, error);
         if (inviting) {
           form.key = JSON.stringify(operation);
@@ -837,7 +845,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, invites, relo
     if (!form || form.grant) {
       return;
     }
-    if (!form.refused || form.refused === "already_invited") {
+    if (!form.refused || LIST_REFUSALS.includes(form.refused)) {
       update(true);
     } else {
       form.unknown = null;

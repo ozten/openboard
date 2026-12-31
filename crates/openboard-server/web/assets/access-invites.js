@@ -28,6 +28,28 @@ function covers(outer, inner) {
   return outer.endsWith("/") && (inner.startsWith(outer) || inner === outer.slice(0, -1));
 }
 
+const listOf = (some, text) =>
+  h(
+    "ul",
+    null,
+    groupGrants(some).flatMap(({ title, grants }) => grants.map((grant) => h("li", { text: text(title, grant) }))),
+  );
+
+/**
+ * The places inside `pattern` that stay closed to someone invited there: a
+ * narrower grant of no access to everyone, unless All people has one there.
+ */
+function closedLines(pattern, grants) {
+  const closed = grants.filter(
+    (grant) =>
+      grant.grantee === "everyone" &&
+      grant.pattern !== pattern &&
+      covers(pattern, grant.pattern) &&
+      !grants.some((other) => other.grantee === "people" && !other.expired && other.pattern === grant.pattern),
+  );
+  return closed.length === 0 ? [] : [h("p", { text: "Nobody has access in:" }), listOf(closed, (place) => place)];
+}
+
 /**
  * What the grants to All people still give someone invited at `pattern`:
  * a grant of their own beats one at that pattern, and a narrower one beats
@@ -46,13 +68,7 @@ function peopleLines(pattern, grants) {
       ? []
       : [
           h("p", { text: title }),
-          h(
-            "ul",
-            null,
-            groupGrants(some).flatMap(({ title: place, grants }) =>
-              grants.map((grant) => h("li", { text: `${place}: ${accessText(grant.verbs)}` })),
-            ),
-          ),
+          listOf(some, (place, grant) => `${place}: ${accessText(grant.verbs)}`),
         ];
   return [
     ...listed("They also get what All people has elsewhere:", elsewhere),
@@ -178,6 +194,7 @@ export function createInvites({ getBoard, reload, onStale, onOffer }) {
         end && line(`The access ends ${end}, counted from now, also if they sign in later.`),
         held.includes("create") && line("They can make private channels and manage them."),
         ...peopleLines(pattern, grants),
+        ...closedLines(pattern, grants),
       ].filter(Boolean),
     };
   }

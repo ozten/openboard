@@ -20,10 +20,11 @@ const cancelButton = (page, email) => openInvites(page).getByRole("button", { na
 const question = (page) => pane(page).getByRole("group", { name: "Confirm cancelling the invite" });
 const said = (page, text) => pane(page).getByRole("status").filter({ hasText: text });
 
-async function openAccess(page, pageErrors, board, { grants = [], label = OKTA.label, setting = true } = {}) {
+async function openAccess(page, pageErrors, board, options = {}) {
+  const { grants = [], label = OKTA.label, setting = true, manager = "all" } = options;
   await board.addProvider("okta", { ...OKTA, label });
   await board.invite(ADA);
-  await board.grant("*", ADA, "all");
+  await board.grant("*", ADA, manager);
   for (const [pattern, grantee, verbs] of grants) {
     await board.grant(pattern, grantee, verbs);
   }
@@ -548,10 +549,12 @@ test("too many requests is a refusal, not an unconfirmed change", async ({ page,
   pageErrors.allow(429, INVITES);
   await invite(page).click();
   await expect(form(page).getByRole("alert")).toHaveText("Too many requests.retry after 60 seconds");
-  await form(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(form(page)).toContainText("You can invite them");
+  await expect(invite(page)).toBeEnabled();
 
   await page.unroute(`**${INVITES}`);
-  await send(page, pageErrors, NEW);
+  await invite(page).click();
+  await expect(made(page, NEW)).toBeVisible();
   await page.route(`**${INVITES}/*`, (route) => {
     pageErrors.allow(429, new URL(route.request().url()).pathname);
     return route.fulfill(limited);
@@ -586,25 +589,88 @@ test("an offer that the board has withdrawn is not made again", async ({ page, p
   await expect(invite(page)).toHaveCount(0);
 });
 
-test("an unknown name is asked about once, whatever else changes", async ({ page, pageErrors, signInBoard }) => {
+test("only a change of the end offers again without asking the board", async ({ page, pageErrors, signInBoard }) => {
   await openAccess(page, pageErrors, signInBoard);
   let previews = 0;
   page.on("request", (request) => (previews += request.url().endsWith(PREVIEW) ? 1 : 0));
   await fill(page, pageErrors, NEW);
   await expect(invite(page)).toBeEnabled();
-  const asked = previews;
+  let asked = previews;
 
-  await form(page).getByRole("combobox", { name: "Channel" }).fill("docs");
   await form(page).getByRole("combobox", { name: "Until" }).selectOption("7");
   await expect(form(page)).toContainText(/The access ends .+, counted from now, also if they sign in later\./);
-  await can(page).selectOption("Lead");
-  await expect(form(page)).toContainText("They can make private channels and manage them.");
   expect(previews).toBe(asked);
 
   pageErrors.allow(404, PREVIEW);
-  await who(page).fill("kim@example.com");
-  await expect.poll(() => previews).toBe(asked + 1);
+  await form(page).getByRole("combobox", { name: "Channel" }).fill("docs");
+  await expect.poll(() => previews).toBe((asked += 1));
   await expect(invite(page)).toBeEnabled();
+  pageErrors.allow(404, PREVIEW);
+  await can(page).selectOption("Lead");
+  await expect.poll(() => previews).toBe(asked + 1);
+  await expect(form(page)).toContainText("They can make private channels and manage them.");
+});
+
+test("what the board refuses in a preview is not offered", async ({ page, pageErrors, signInBoard }) => {
+  await openAccess(page, pageErrors, signInBoard, { manager: "read,grant.manage" });
+  await fill(page, pageErrors, NEW, { preset: "Read only" });
+  await expect(invite(page)).toBeEnabled();
+
+  pageErrors.allow(403, PREVIEW);
+  await can(page).selectOption("Take part");
+  await expect(form(page).getByRole("alert")).toBeVisible();
+  await expect(form(page)).not.toContainText("You can invite them");
+  await expect(invite(page)).toHaveCount(0);
+
+  pageErrors.allow(404, PREVIEW);
+  await can(page).selectOption("Read only");
+  await expect(invite(page)).toBeEnabled();
+  pageErrors.allow(400, PREVIEW);
+  await form(page).getByRole("combobox", { name: "Channel" }).fill("Not A Channel");
+  await expect(form(page).getByRole("alert")).toBeVisible();
+  await expect(form(page)).not.toContainText("You can invite them");
+  await expect(invite(page)).toHaveCount(0);
+});
+
+test("a refusal for too many open invites gives way once the list changes", async ({
+  page,
+  pageErrors,
+  signInBoard,
+}) => {
+  await openAccess(page, pageErrors, signInBoard);
+  await send(page, pageErrors, NEW);
+  await fill(page, pageErrors, "kim@example.com");
+  await expect(invite(page)).toBeEnabled();
+  await page.route(`**${INVITES}`, (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 409, json: { error: { code: "too_many_invites", message: "Too many open invites." } } })
+      : route.fallback(),
+  );
+  pageErrors.allow(409, INVITES);
+  await invite(page).click();
+  await expect(form(page).getByRole("alert")).toHaveText("Too many open invites.");
+
+  pageErrors.allow(404, PREVIEW);
+  await cancelInvite(page, NEW);
+  await expect(form(page).getByRole("alert")).toHaveCount(0);
+  await expect(invite(page)).toBeEnabled();
+});
+
+test("saving a grant does not wait for the list of invites", async ({ page, pageErrors, signInBoard }) => {
+  await openAccess(page, pageErrors, signInBoard);
+  const list = await hold(page, `**${INVITES}`, "GET");
+  await fill(page, pageErrors, ADA, { refused: false });
+  await form(page).getByRole("button", { name: "Save", exact: true }).click();
+  await list.held;
+
+  const change = pane(page).getByRole("button", { name: `Change access for ${ADA}, team and everything under it` });
+  await expect(change).toBeFocused();
+  const elsewhere = pane(page).getByRole("combobox", { name: "Person or agent" });
+  await elsewhere.focus();
+  const listed = page.waitForResponse((response) => response.url().endsWith(INVITES));
+  list.release();
+  await listed;
+  await expect(elsewhere).toBeFocused();
 });
 
 test("the All people grants listed are those that still count after the sign-in", async ({
@@ -620,6 +686,9 @@ test("the All people grants listed are those that still count after the sign-in"
       ["team/", "people", "read,label"],
       ["team/wiki", "people", "read,react"],
       ["team/secret/", "people", "none"],
+      ["team/vault/", "everyone", "none"],
+      ["team/open/", "everyone", "none"],
+      ["team/open/", "people", "read"],
     ],
   });
   await fill(page, pageErrors, NEW, { preset: "Read only" });
@@ -630,7 +699,9 @@ test("the All people grants listed are those that still count after the sign-in"
     "Whole board: Custom (read, post)",
     "docs and everything under it: Read only (read)",
   ]);
+  await expect(listAfter("Nobody has access in:")).toHaveText(["team/vault and everything under it"]);
   await expect(listAfter("All people's access replaces this one in:")).toHaveText([
+    "team/open and everything under it: Read only (read)",
     "team/secret and everything under it: No access",
     "team/wiki only: Custom (read, react)",
   ]);
@@ -656,6 +727,8 @@ test("the All people grants listed are those that still count after the sign-in"
   expect(await may("team/build")).toBe("read");
   expect(await may("team/wiki")).toBe("read,react");
   expect(await may("team/secret/x")).toBe("none");
+  expect(await may("team/vault/x")).toBe("none");
+  expect(await may("team/open/x")).toBe("read");
   expect(await may("docs/guide")).toBe("read");
   expect(await may("other")).toBe("read,post");
 });

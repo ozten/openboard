@@ -108,14 +108,17 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     if (changed) {
       render();
     }
-    const invitesRead = managesBoard(listed, getSession()?.actor) ? invites.read() : invites.clear();
+    if (managesBoard(listed, getSession()?.actor)) {
+      invites.read().catch(onStale);
+    } else {
+      invites.clear();
+    }
     if (listed.length === 0) {
       history.reset();
     } else {
       history.refresh(JSON.stringify(ownGrants(listed)));
       refreshAgents(read, board);
     }
-    await invitesRead;
   }
 
   function ownGrants(listed) {

@@ -30,7 +30,7 @@ the machines that use it.
   who gets the account and the access at their first company sign-in. It is off
   until the operator turns it on. On the Access page, **Give access** with an
   address nobody has offers **Invite** and gives a message to send, and **Open
-  invites** lists them with **Cancel invite**. `GET` and `POST
+  invites** lists them with **Show message** and **Cancel invite**. `GET` and `POST
   /v1/boards/{board}/person-invites` and `DELETE
   …/person-invites/{id}`. API level 15. `admin invites`, `admin people` and
   `admin revoke` show these invites, and `admin revoke` accepts an address that
