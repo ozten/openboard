@@ -1465,6 +1465,7 @@ textarea {
 }
 
 .task-kind,
+.task-until,
 .task-holding {
   color: var(--text);
   font-weight: 600;

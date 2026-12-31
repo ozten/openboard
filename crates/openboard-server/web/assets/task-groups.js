@@ -13,8 +13,8 @@ export const LISTED_STATES = "open,failed,canceled";
  * - `holdingUp`: how many waiting tasks directly need this one.
  * - `needs`: for a waiting task, the roots of the tasks it still waits for.
  * - `stuck`: it needs a canceled task, so it can never become ready.
- * - `needsHidden`: nothing it waits for is in the list. A task waits only
- *   while a prerequisite is unfinished, so that one is not visible here.
+ * - `needsHidden`: it waits for tasks and none of them is in the list, so
+ *   they are not visible here.
  *
  * `attention` counts the tasks that need someone to act: the blocked and
  * the stuck. Failed tasks are not counted, or one nobody means to reopen
@@ -41,7 +41,7 @@ export function groupTasks(summaries) {
       holdingUp: dependents.get(root.id) || 0,
       needs,
       stuck,
-      needsHidden: waiting && needs.length === 0,
+      needsHidden: waiting && (root.task.waiting_for || []).includes("tasks") && needs.length === 0,
     };
     const list = byState[stuck ? "stuck" : root.task.state];
     if (list) {

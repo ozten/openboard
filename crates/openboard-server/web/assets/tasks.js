@@ -122,6 +122,8 @@ export function createTasksView({ getBoard, taskUrl, isShown }) {
           { class: "nav-meta" },
           taskBadge(task.state),
           task.block_kind && h("span", { class: "task-kind", text: task.block_kind }),
+          (task.waiting_for || []).includes("time") &&
+            h("span", { class: "task-until" }, "not before ", timeElement(task.not_before, "clock")),
           h("span", null, "since ", timeElement(task.changed_at, "clock")),
         ),
         briefLine(root),
