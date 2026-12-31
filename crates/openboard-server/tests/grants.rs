@@ -10,6 +10,7 @@ use std::time::Duration;
 use common::{error_of, Board};
 use openboard_api::grants::{
     ChannelCreated, Explained, Grant, GrantChanged, GrantEffect, GrantList, GrantPreview,
+    HistoryList,
 };
 use openboard_api::{codes, Thread};
 use openboard_server::operator::{self, log_kinds, InviteOptions};
@@ -2398,4 +2399,227 @@ async fn revoking_judges_nested_patterns_one_by_one_and_keeps_none() {
         codes::FORBIDDEN,
     )
     .await;
+}
+
+async fn history_of(board: &Board, token: &str, query: &str) -> HistoryList {
+    let path = format!("/v1/boards/general/grants/history{query}");
+    let response = board.get(token, &path).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.unwrap()
+}
+
+fn told(history: &HistoryList) -> Vec<String> {
+    let line = |e: &openboard_api::grants::HistoryEntry| {
+        let was = e.before.as_ref().map(|b| format!(" from {}", b.verbs));
+        format!(
+            "{} {:?} {} {} {}{}",
+            e.by,
+            e.action,
+            e.grant.grantee,
+            e.grant.pattern,
+            e.grant.verbs,
+            was.unwrap_or_default()
+        )
+    };
+    history.entries.iter().map(line).collect()
+}
+
+/// Every entry, read `size` at a time.
+async fn pages(board: &Board, token: &str, size: usize) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut query = format!("?limit={size}");
+    loop {
+        let page = history_of(board, token, &query).await;
+        all.extend(told(&page));
+        let Some(cursor) = page.next_cursor else {
+            return all;
+        };
+        assert_eq!(page.entries.len(), size, "only the last page is short");
+        query = format!("?limit={size}&cursor={cursor}");
+    }
+}
+
+#[tokio::test]
+async fn the_history_tells_each_change_once_newest_first() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    let added = board.add_grant(&admin, "build/", "worker", "read").await;
+    let added: GrantChanged = added.json().await.unwrap();
+    let body = json!({ "verbs": "read,post", "expires_in_secs": 3600 });
+    let changed = put_grant(&board, &admin, &added.grant.id, body).await;
+    let changed: GrantChanged = changed.json().await.unwrap();
+    let removed = remove_if_managed(&board, &admin, &changed.grant.id, "").await;
+    assert_eq!(removed.status(), StatusCode::OK);
+
+    let history = history_of(&board, &admin, "").await;
+    assert_eq!(
+        told(&history),
+        [
+            "admin Removed worker build/ read,post",
+            "admin Changed worker build/ read,post from read",
+            "admin Added worker build/ read",
+            "operator Added admin * all",
+        ]
+    );
+    assert_eq!(history.next_cursor, None);
+    let change = &history.entries[1];
+    assert_eq!(change.grant.expires_at, changed.grant.expires_at);
+    assert_eq!(change.before.as_ref().unwrap().expires_at, None);
+    assert_eq!(pages(&board, &admin, 1).await, told(&history));
+
+    // What is added while someone pages neither shifts nor repeats the rest.
+    let first = history_of(&board, &admin, "?limit=2").await;
+    board.grant("ops/", "worker", "read");
+    let cursor = first.next_cursor.unwrap();
+    let rest = history_of(&board, &admin, &format!("?cursor={cursor}")).await;
+    assert_eq!(told(&rest), told(&history)[2..]);
+
+    let path = "/v1/boards/general/grants/history";
+    for query in ["?cursor=gh_", "?cursor=nonsense"] {
+        let response = board.get(&admin, &format!("{path}{query}")).send().await;
+        error_of(
+            response.unwrap(),
+            StatusCode::BAD_REQUEST,
+            codes::INVALID_CURSOR,
+        )
+        .await;
+    }
+    let unknown = format!("{cursor}0");
+    let response = board
+        .get(&admin, &format!("{path}?cursor={unknown}"))
+        .send()
+        .await;
+    error_of(
+        response.unwrap(),
+        StatusCode::BAD_REQUEST,
+        codes::INVALID_CURSOR,
+    )
+    .await;
+    let none = board.get(&admin, &format!("{path}?limit=0")).send().await;
+    assert_eq!(none.unwrap().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_history_shows_only_what_the_caller_manages_now() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    let lead = board.enrol("lead").await;
+    let worker = board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    let own = board.grant("build/", "lead", "read,post,grant.manage");
+    board.grant("*", "worker", "read");
+    for round in 0..3 {
+        let kept = board.grant("build/api", "worker", "read");
+        operator::ungrant(&board.data_dir(), &kept).unwrap();
+        board.grant(&format!("docs/{round}"), "worker", "read");
+    }
+
+    let mine = told(&history_of(&board, &lead, "").await);
+    assert_eq!(mine.len(), 7, "{mine:?}");
+    assert!(mine.iter().all(|line| line.contains(" build/")), "{mine:?}");
+    for size in [1, 3, 7] {
+        assert_eq!(pages(&board, &lead, size).await, mine);
+    }
+    let all = history_of(&board, &lead, "?limit=7").await;
+    assert_eq!(all.next_cursor, None, "nothing hidden is left to ask for");
+
+    // Who manages nothing is answered as for the grants themselves.
+    assert_eq!(history_of(&board, &worker, "").await.entries, []);
+    let derived = board.minted(&admin, &["*=read"]).await.token;
+    assert_eq!(history_of(&board, &derived, "").await.entries, []);
+    let outsider = board.enrol("outsider").await;
+    for path in [
+        "/v1/boards/general/grants/history",
+        "/v1/boards/nowhere/grants/history",
+    ] {
+        let response = board.get(&outsider, path).send().await.unwrap();
+        error_of(response, StatusCode::FORBIDDEN, codes::FORBIDDEN).await;
+    }
+
+    operator::ungrant(&board.data_dir(), &own).unwrap();
+    let response = board.get(&lead, "/v1/boards/general/grants/history");
+    let response = response.send().await.unwrap();
+    error_of(response, StatusCode::FORBIDDEN, codes::FORBIDDEN).await;
+}
+
+#[tokio::test]
+async fn entries_of_one_millisecond_keep_one_order() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    for channel in ["a", "b", "c"] {
+        let id = board.grant(channel, "worker", "read");
+        operator::ungrant(&board.data_dir(), &id).unwrap();
+    }
+    let db = board.data_dir().join(openboard_server::DB_FILE_NAME);
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(
+            "UPDATE grants SET created_ms = 1000;
+             UPDATE grants SET removed_ms = 1000 WHERE removed_ms IS NOT NULL;",
+        )
+        .unwrap();
+    let whole = told(&history_of(&board, &admin, "").await);
+    assert_eq!(whole[0], "operator Removed worker c read");
+    assert_eq!(whole[1], "operator Added worker c read");
+    assert_eq!(whole.len(), 7);
+    assert_eq!(pages(&board, &admin, 1).await, whole);
+}
+
+#[tokio::test]
+async fn a_change_from_before_the_link_was_recorded_is_a_removal_and_an_addition() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    let id = board.grant("build/", "worker", "read");
+    let changed = put_grant(&board, &admin, &id, json!({ "verbs": "read,post" })).await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    let db = board.data_dir().join(openboard_server::DB_FILE_NAME);
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute("UPDATE grants SET replaces = NULL", [])
+        .unwrap();
+    assert_eq!(
+        told(&history_of(&board, &admin, "?limit=3").await),
+        [
+            "admin Added worker build/ read,post",
+            "admin Removed worker build/ read",
+            "operator Added worker build/ read",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_serves_only_who_may_see_its_entry() {
+    let board = Board::closed().await;
+    let admin = board.enrol("admin").await;
+    let lead = board.enrol("lead").await;
+    let worker = board.enrol("worker").await;
+    board.grant("*", "admin", "all");
+    board.grant("build/", "lead", "read,grant.manage");
+    board.grant("docs", "worker", "read");
+
+    let elsewhere = history_of(&board, &admin, "?limit=1").await;
+    let cursor = elsewhere.next_cursor.unwrap();
+    let id = elsewhere.entries[0].id.clone();
+    let unknown = cursor.replace(&id, "grt_0000000000000000");
+    let path = "/v1/boards/general/grants/history";
+    for token in [&lead, &worker] {
+        let mut answers = Vec::new();
+        for cursor in [&cursor, &unknown] {
+            let response = board.get(token, &format!("{path}?cursor={cursor}")).send();
+            let response = response.await.unwrap();
+            let error = error_of(response, StatusCode::BAD_REQUEST, codes::INVALID_CURSOR).await;
+            assert_eq!(
+                error.error.next.as_deref(),
+                Some("read the history again without a cursor")
+            );
+            answers.push(error.error.message);
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
 }

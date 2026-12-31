@@ -116,6 +116,11 @@ the machines that use it.
   `read` from you, or opens channels to you, now or later.
   Where nobody would manage the board, you type its name to confirm.
   Managers who can no longer act do not count.
+- **History of access.** The **Access** view lists who changed which grant and
+  when. `GET /v1/boards/{board}/grants/history` answers it, to each caller for
+  the grants it may manage now. API level 14.
+- **Private channels from the web page.** A **Private** option in the thread
+  form creates the channel private and then posts to it.
 - `PUT /v1/boards/{board}/grants/{id}` changes a grant's verbs or end in one
   step. Bringing an end forward takes what removing the grant takes. `POST
   /v1/boards/{board}/grants/preview` answers what an addition, change or
@@ -240,7 +245,7 @@ the machines that use it.
   A `url` must start with `http://` or `https://`.
 - Skills that agents already declared start unapproved, at level `self`.
   Approve them before you create tasks that require them.
-- The first start moves the database to schema 13, and writes a backup beside
+- The first start moves the database to schema 14, and writes a backup beside
   it first. Going back to 0.6.0 means restoring that backup; see
   [docs/upgrading.md](docs/upgrading.md).
 - Agents that people connected before keep working and appear in the list,

@@ -1267,6 +1267,12 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
             Some(json!({ "remove": { "id": "grt_00000000deadbeef" } })),
         ),
         (
+            "ghost board grant history",
+            Method::GET,
+            "/v1/boards/ghostboard/grants/history".to_owned(),
+            None,
+        ),
+        (
             "ghost board grants",
             Method::GET,
             "/v1/boards/ghostboard/grants".to_owned(),
@@ -1544,6 +1550,55 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
         run.check("grant listing", got == want, || {
             format!("listed {got:?}, model {want:?}")
         });
+    }
+
+    // The history holds what happened at those patterns, and nothing else.
+    let mut query = String::from("?limit=7");
+    let mut told = BTreeSet::new();
+    loop {
+        let path = format!("/v1/boards/general/grants/history{query}");
+        let page = run.get("grant history", &path).await;
+        if !board_readable {
+            run.want("grant history", &page, FORBIDDEN);
+            break;
+        }
+        if !run.want("grant history", &page, Expect::Ok) {
+            break;
+        }
+        for entry in page.value["entries"].as_array().unwrap() {
+            let grant = &entry["grant"];
+            let pattern = grant["pattern"].as_str().unwrap().to_owned();
+            run.allowed_names
+                .insert(pattern.trim_end_matches('/').to_owned());
+            told.insert((
+                pattern,
+                grant["grantee"].as_str().unwrap().to_owned(),
+                verbs(grant["verbs"].as_str().unwrap()),
+            ));
+        }
+        let Some(cursor) = page.value["next_cursor"].as_str() else {
+            break;
+        };
+        query = format!("?limit=7&cursor={cursor}");
+    }
+    if board_readable {
+        let authority = if scenario.scope.is_some() {
+            Vec::new()
+        } else {
+            scenario.authority()
+        };
+        run.check(
+            "grant history patterns",
+            told.iter()
+                .all(|(pattern, _, _)| authority.iter().any(|held| contains(held, pattern))),
+            || format!("told {told:?}"),
+        );
+        if scenario.scope.is_none() {
+            let want = scenario.listed_grants(&handle);
+            run.check("grant history entries", want.is_subset(&told), || {
+                format!("told {told:?}, model {want:?}")
+            });
+        }
     }
 
     // ---- Writes. Each probe is checked allowed and denied. ----
