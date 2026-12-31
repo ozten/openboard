@@ -1453,7 +1453,7 @@ invites that no longer fit.
 Examples:
   openboard admin people-policy --data-dir ./board-data
   openboard admin people-policy --manager-invites okta --invite-domains example.com \\
-      --invite-boards ops,web --yes --data-dir ./board-data
+      --invite-boards ops --invite-boards web --yes --data-dir ./board-data
   openboard admin people-policy --manager-invites off --data-dir ./board-data
   openboard admin people-policy --agent-ttl-max 7d --data-dir ./board-data
   openboard admin people-policy --cli-login agents-only --data-dir ./board-data")]
@@ -1867,8 +1867,8 @@ pub struct AdminPeoplePolicyArgs {
     /// The email domains that may be invited, comma-separated, or `any`
     #[arg(long, value_name = "DOMAINS", value_delimiter = ',', conflicts_with_all = ["agent_ttl_max", "cli_login"])]
     pub invite_domains: Option<Vec<String>>,
-    /// A board that may invite; repeat it, or separate names with commas
-    #[arg(long, value_name = "BOARDS", conflicts_with_all = ["agent_ttl_max", "cli_login"])]
+    /// A board that may invite; repeat it for more than one
+    #[arg(long, value_name = "BOARD", conflicts_with_all = ["agent_ttl_max", "cli_login"])]
     pub invite_boards: Option<Vec<String>>,
     /// Save the change of who managers may invite
     #[arg(long)]

@@ -105,7 +105,7 @@ away access on their own board.
 
 ```sh
 openboard admin people-policy --manager-invites okta \
-  --invite-domains example.com --invite-boards ops,web
+  --invite-domains example.com --invite-boards ops --invite-boards web
 openboard admin people-policy --manager-invites off      # the default
 ```
 

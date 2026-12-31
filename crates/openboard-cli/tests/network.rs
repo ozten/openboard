@@ -4419,7 +4419,7 @@ fn admin_people_policy_shows_what_manager_invites_would_allow_before_saving() {
     assert!(next.contains("admin people-policy --help"), "{next}");
     let shown = admin(&["people-policy"]).ok().stdout;
     assert!(
-        shown.contains("through corp, domains any, boards ops"),
+        shown.contains("through corp, domains any, boards \"ops\""),
         "{shown}"
     );
     admin(&["people-policy", "--manager-invites", "off"]).ok();

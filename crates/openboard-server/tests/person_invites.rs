@@ -1131,7 +1131,9 @@ async fn a_board_name_with_a_comma_can_be_named() {
             .boards
     };
     assert_eq!(named(&["a,b"]), ["a,b"]);
-    assert_eq!(named(&["ops,web"]), ["ops", "web"]);
+    let together =
+        operator::set_manager_invites(dir, &change(None, None, Some(&["ops,web"])), false);
+    assert!(matches!(together, Err(OperatorError::ManagerInvites(_))));
     assert_eq!(named(&["a,b", "ops"]), ["a,b", "ops"]);
 }
 

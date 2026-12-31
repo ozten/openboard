@@ -159,22 +159,16 @@ fn changed(conn: &Connection, change: &ManagerInvitesChange) -> Result<Option<Se
         (Some(given), _) => {
             let known = boards(conn)?;
             let mut ids = Vec::new();
-            let find = |name: &str| {
-                known
+            for name in given {
+                let (id, _) = known
                     .iter()
                     .find(|(_, board)| board_key(board) == board_key(name))
-                    .map(|(id, _)| *id)
-            };
-            for value in given {
-                if let Some(id) = find(value) {
-                    ids.push(id);
-                    continue;
-                }
-                for name in value.split(',') {
-                    ids.push(
-                        find(name).ok_or_else(|| refused(format!("no board is named {name}")))?,
-                    );
-                }
+                    .ok_or_else(|| {
+                        refused(format!(
+                            "no board is named {name:?}; for more than one, repeat --invite-boards"
+                        ))
+                    })?;
+                ids.push(*id);
             }
             ids.sort_unstable();
             ids.dedup();

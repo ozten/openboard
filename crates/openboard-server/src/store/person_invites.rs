@@ -670,6 +670,11 @@ impl Store {
             .map(|invite| invite.board_id)
             .collect();
         for board_id in invited {
+            let by = if board_id == board.id {
+                by
+            } else {
+                grants::OPERATOR
+            };
             end_lapsed(&tx, board_id, by, now)?;
         }
         let held = grants::list(&tx, Some(board.id))?;

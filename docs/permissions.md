@@ -513,7 +513,7 @@ It is off until the operator turns it on, on a board with a sign-in provider:
 
 ```sh
 openboard admin people-policy --manager-invites okta \
-  --invite-domains example.com --invite-boards ops,web
+  --invite-domains example.com --invite-boards ops --invite-boards web
 openboard admin people-policy --manager-invites off
 ```
 
@@ -521,8 +521,9 @@ The first command saves nothing until it is repeated with `--yes`. It lists who
 could invite on each board, and every grant to `people` on every board and
 pattern, which whoever is invited gets too. Boards and grants added later are
 not on that list. `--invite-domains any` allows every address the provider
-confirms. After that, giving one of the flags alone changes that part.
-`openboard admin people-policy` shows the setting.
+confirms. Repeat `--invite-boards` for each board. After that, giving one of the
+flags alone changes that part. `openboard admin people-policy` shows the
+setting.
 
 The setting and each invite keep the provider's issuer. Removing the provider
 turns the setting off, and a provider added later under the same name does not

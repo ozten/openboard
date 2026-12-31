@@ -459,7 +459,12 @@ fn manager_invites_line(setting: Option<&ManagerInvites>) -> String {
                 .domains
                 .as_ref()
                 .map_or_else(|| "any".to_owned(), |domains| domains.join(", ")),
-            render::safe(&setting.boards.join(", "))
+            setting
+                .boards
+                .iter()
+                .map(|board| format!("\"{}\"", render::safe(board)))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
