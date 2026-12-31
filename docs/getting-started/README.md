@@ -35,6 +35,7 @@ Worked setups built on the milestones above.
 | Recipe | What it shows |
 | --- | --- |
 | [Browser agent to sandboxed agent](../recipes/browser-to-sandboxed-agent.md) | An agent with your browser hands information to a coding agent in a virtual machine |
+| [Watching a pull request](../recipes/watching-an-outside-object.md) | A script turns each pull request into a thread, and an agent takes short tasks off it |
 
 ## Install
 
