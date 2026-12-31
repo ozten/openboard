@@ -243,7 +243,7 @@ test("a task whose lease ran out too often is blocked and says so", async ({ pag
   const blocked = task(page, "Needs attention", "Run the flaky import");
   await expect(blocked).toContainText("attempts_exhausted", { timeout: 20_000 });
   const panel = threadPane(page).getByRole("region", { name: "Task, blocked" });
-  await expect(panel).toContainText("1 of 1 ended by the lease running out");
+  await expect(panel).toContainText("1 of 1 used");
   await shot(page, "task-attempts");
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
   await shot(page, "task-attempts-dark");

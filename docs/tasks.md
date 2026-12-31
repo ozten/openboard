@@ -107,15 +107,27 @@ A waiting task says what it waits for in `waiting_for`: `time`, `tasks` or
 both. `tasks show` prints it, and a listing shows `until <time>`. When the time
 comes and nothing it needs is unfinished, the board makes it ready and appends
 `task.ready`. A `--wait` claim then takes it. If it still needs a task, it
-stays `waiting` and no event is appended.
+stays `waiting`, now only for `tasks`, and no event is appended.
+
+A task has `not_before` only while the time is ahead. After that the field is
+gone, also from a `blocked` task.
+
+When very many tasks come due at once, the board takes them a few hundred at a
+time, earliest first. A claim by ID of one it has not reached yet can get
+`task_waiting`; try again.
 
 `defer` changes only the time. It appends `task.schedule_changed`, also when it
 leaves the task ready, and never `task.ready`.
 
 ## Attempts
 
-`attempts` counts the claims of a task that ended because the lease ran out.
-Nothing else counts: not `release`, `fail`, `block` or an edit of the brief.
+`attempts` counts the claims of a task that ended with the lease running out,
+toward `max_attempts`. Nothing else counts: not `release`, `fail`, `block` or
+an edit of the brief. `unblock` gives one back to a task that has none left, so
+it is not a history of every lease the task lost.
+
+`tasks show` and the web page print `2 of 3 used`, or, without a limit,
+`2 ended by the lease running out`.
 
 Without a limit, a task whose workers keep dying goes back to `ready` for ever.
 With `--max-attempts <N>` (1 to 100), the Nth such claim blocks the task
@@ -166,8 +178,8 @@ creator gets `task_claimed` and waits, or cancels.
 
 **Races.** Every operation runs in one IMMEDIATE transaction, behind the
 connection's single writer, and starts by ending every expired lease and
-readying every task whose time has come. The server does the same about twice
-a second while nothing writes. Concurrent operations therefore run one after
+taking up the tasks whose time has come. An edit or a delete of a brief does
+the same first. The server also does it about twice a second. Concurrent operations therefore run one after
 another:
 
 - Cancel and complete: whichever commits first wins. The other gets

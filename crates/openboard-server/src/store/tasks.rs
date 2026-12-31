@@ -340,9 +340,14 @@ fn requires_clause(skill: &str, values: &mut Vec<Value>) -> &'static str {
      AND (f.skill = ? OR substr(f.skill, 1, length(?) + 1) = ? || '/'))"
 }
 
+/// A `not_before` as it is stored: only while it is ahead.
+fn ahead(not_before_ms: Option<i64>) -> Option<i64> {
+    not_before_ms.filter(|at| *at > now_ms())
+}
+
 /// The state of an open task that nobody holds and nothing blocks.
-fn open_state(needs_done: bool, not_before_ms: Option<i64>, now: i64) -> &'static str {
-    if needs_done && not_before_ms.is_none_or(|at| at <= now) {
+fn open_state(needs_done: bool, not_before_ms: Option<i64>) -> &'static str {
+    if needs_done && not_before_ms.is_none() {
         states::READY
     } else {
         states::WAITING
@@ -351,27 +356,25 @@ fn open_state(needs_done: bool, not_before_ms: Option<i64>, now: i64) -> &'stati
 
 /// [`open_state`] of a task as it is stored.
 fn stored_open_state(conn: &Connection, id: &str) -> Result<&'static str> {
+    conn.execute(
+        "UPDATE tasks SET not_before_ms = NULL WHERE id = ?1 AND not_before_ms <= ?2",
+        params![id, now_ms()],
+    )?;
     let not_before =
         conn.query_row("SELECT not_before_ms FROM tasks WHERE id = ?1", [id], |r| {
             r.get(0)
         })?;
-    Ok(open_state(needs_done(conn, id)?, not_before, now_ms()))
-}
-
-/// The error for a waiting task, saying what it waits for.
-fn still_waiting(not_before_ms: Option<i64>, needs_done: bool) -> TaskError {
-    TaskError::Waiting {
-        // With its needs done, only the time can hold it.
-        not_before_ms: not_before_ms.filter(|at| needs_done || *at > now_ms()),
-        needs: !needs_done,
-    }
+    Ok(open_state(needs_done(conn, id)?, not_before))
 }
 
 /// The error for a task that cannot be claimed because of its state.
 fn not_claimable(conn: &Connection, task: &Row) -> Result<TaskError> {
     Ok(match task.state.as_str() {
         states::CLAIMED => TaskError::Claimed,
-        states::WAITING => still_waiting(task.not_before_ms, needs_done(conn, &task.id)?),
+        states::WAITING => TaskError::Waiting {
+            not_before_ms: task.not_before_ms,
+            needs: !needs_done(conn, &task.id)?,
+        },
         states::BLOCKED => TaskError::Blocked,
         _ => TaskError::Finished,
     })
@@ -483,13 +486,15 @@ fn ready_dependents(
     Ok(last)
 }
 
-/// The waiting tasks `t` whose time has come by `?2` and whose needs are done.
-const DUE_TO_START: &str =
-    "t.state = ?1 AND t.not_before_ms <= ?2 AND NOT EXISTS (SELECT 1 FROM task_needs n \
-     JOIN tasks p ON p.id = n.needs_id WHERE n.task_id = t.id AND p.state <> 'completed')";
+/// The waiting tasks `t` whose time has come by `?2`.
+const DUE_TO_START: &str = "t.state = ?1 AND t.not_before_ms <= ?2";
+
+/// The most tasks whose time has come that one sweep of a board takes, so
+/// that many due at once do not hold the store. The next sweep goes on.
+const MAX_STARTS_PER_SWEEP: usize = 500;
 
 /// Does what is due on the board by `now`: ends the leases that have run
-/// out, and readies the waiting tasks whose time has come. Returns the
+/// out, and takes up the waiting tasks whose time has come. Returns the
 /// position of the last event appended.
 fn sweep_due(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option<i64>> {
     let expired = expire_leases(conn, board, now)?;
@@ -532,13 +537,14 @@ fn expire_leases(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option
             )?);
             continue;
         }
-        let claims = if attempts == 1 { "claim" } else { "claims" };
+        let reason = if attempts == 1 {
+            "the lease ran out on the only attempt allowed".to_owned()
+        } else {
+            format!("the lease ran out on the last of {attempts} attempts")
+        };
         conn.execute(
             "UPDATE tasks SET block_kind = 'attempts_exhausted', reason = ?1 WHERE id = ?2",
-            params![
-                format!("{attempts} {claims} ended with the lease running out"),
-                id
-            ],
+            params![reason, id],
         )?;
         for kind in [ev::TASK_EXPIRED, ev::TASK_BLOCKED] {
             last = Some(change(conn, board, &task, &holder, states::BLOCKED, kind)?);
@@ -547,14 +553,15 @@ fn expire_leases(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option
     Ok(last)
 }
 
-/// Readies the waiting tasks that are due to start. A `task.ready` event
-/// names each task's creator.
+/// Drops the time of each waiting task it has come for, so the task is looked
+/// at once, and readies those whose needs are done. A `task.ready` event names
+/// each task's creator.
 fn start_due(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option<i64>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT t.id, a.id, a.kind, a.handle, a.profile, t.creator_principal FROM tasks t
          JOIN actors a ON a.id = t.creator_actor
          WHERE t.board_id = ?3 AND {DUE_TO_START}
-         ORDER BY t.not_before_ms, t.created_seq"
+         ORDER BY t.not_before_ms LIMIT {MAX_STARTS_PER_SWEEP}"
     ))?;
     let due: Vec<(String, Writer)> = stmt
         .query_map(params![states::WAITING, now, board.id], |r| {
@@ -563,6 +570,9 @@ fn start_due(conn: &Connection, board: &BoardRef, now: i64) -> Result<Option<i64
         .collect::<rusqlite::Result<_>>()?;
     let mut last = None;
     for (id, creator) in due {
+        if stored_open_state(conn, &id)? != states::READY {
+            continue;
+        }
         if let Some(task) = row(conn, board, &id)? {
             last = Some(change(
                 conn,
@@ -809,7 +819,8 @@ fn insert_task(
     schedule: Schedule,
     revision: u32,
 ) -> Result<(Row, i64)> {
-    let state = open_state(needs_done, schedule.not_before_ms, now_ms());
+    let not_before = ahead(schedule.not_before_ms);
+    let state = open_state(needs_done, not_before);
     let now = now_rfc3339();
     upsert_actor(conn, by)?;
     let created_seq = head(conn, board.id)? + 1;
@@ -832,7 +843,7 @@ fn insert_task(
             now,
             revision,
             created_seq,
-            schedule.not_before_ms,
+            not_before,
             schedule.max_attempts
         ],
     )?;
@@ -901,26 +912,31 @@ fn record_key(
 
 /// Called by an edit of a message, in its transaction. When the message is
 /// a task's brief, an edit by anyone but the creator holds the task, and any
-/// edit ends a claim on it (design S6). Returns the event appended, if any.
+/// edit ends a claim on it (design S6). What is due on the board is done
+/// first. Returns the last event appended, if any.
 pub(super) fn on_brief_edited(
     conn: &Connection,
     board: &BoardRef,
     message_id: &str,
     by: &Writer,
 ) -> Result<Option<i64>> {
-    let Some(task) = row(conn, board, message_id)? else {
+    if row(conn, board, message_id)?.is_none() {
         return Ok(None);
+    }
+    let swept = sweep_due(conn, board, now_ms())?;
+    let Some(task) = row(conn, board, message_id)? else {
+        return Ok(swept);
     };
     if is_creator(&task, by) && !matches!(task.state.as_str(), states::COMPLETED | states::CANCELED)
     {
         conn.execute("UPDATE tasks SET attempts = 0 WHERE id = ?1", [&task.id])?;
     }
     if states::is_finished(&task.state) {
-        return Ok(None);
+        return Ok(swept);
     }
     if !is_creator(&task, by) {
         if task.state == states::BLOCKED {
-            return Ok(None);
+            return Ok(swept);
         }
         end_lease(conn, &task.id)?;
         conn.execute(
@@ -948,7 +964,7 @@ pub(super) fn on_brief_edited(
             ev::TASK_RELEASED,
         )?));
     }
-    Ok(None)
+    Ok(swept)
 }
 
 /// Called by a delete of a message, in its transaction. Deleting a task's
@@ -960,8 +976,13 @@ pub(super) fn on_root_deleted(
     message_id: &str,
     by: &Writer,
 ) -> Result<Option<i64>> {
-    let Some(task) = row(conn, board, message_id)? else {
+    if row(conn, board, message_id)?.is_none() {
         return Ok(None);
+    }
+    // Before the erasure below: the sweep can write a reason.
+    let swept = sweep_due(conn, board, now_ms())?;
+    let Some(task) = row(conn, board, message_id)? else {
+        return Ok(swept);
     };
     conn.execute(
         "UPDATE tasks SET reason = NULL, result = NULL, block_kind = NULL WHERE id = ?1",
@@ -973,7 +994,7 @@ pub(super) fn on_root_deleted(
         params![board.id, task.id],
     )?;
     if matches!(task.state.as_str(), states::COMPLETED | states::CANCELED) {
-        return Ok(None);
+        return Ok(swept);
     }
     end_lease(conn, &task.id)?;
     let seq = change(conn, board, &task, by, states::CANCELED, ev::TASK_CANCELED)?;
@@ -1102,7 +1123,11 @@ impl Store {
             None => None,
             Some(lease) => {
                 if row_now.state == states::WAITING {
-                    return Err(still_waiting(row_now.not_before_ms, !unmet).into());
+                    return Err(TaskError::Waiting {
+                        not_before_ms: row_now.not_before_ms,
+                        needs: unmet,
+                    }
+                    .into());
                 }
                 if !may_claim_assigned(&row_now, by) {
                     return Err(TaskError::Assigned.into());
@@ -1616,9 +1641,8 @@ impl Store {
                     return Err(TaskError::State(task.state.clone()).into());
                 }
                 tx.execute(
-                    "UPDATE tasks SET reason = NULL, not_before_ms = coalesce(?1, not_before_ms)
-                     WHERE id = ?2",
-                    params![not_before, task.id],
+                    "UPDATE tasks SET reason = NULL, not_before_ms = ?1 WHERE id = ?2",
+                    params![ahead(not_before), task.id],
                 )?;
                 let next = stored_open_state(&tx, &task.id)?;
                 Some(change(&tx, board, &task, by, next, ev::TASK_REOPENED)?)
@@ -1632,7 +1656,7 @@ impl Store {
                 }
                 tx.execute(
                     "UPDATE tasks SET not_before_ms = ?1 WHERE id = ?2",
-                    params![not_before, task.id],
+                    params![ahead(not_before), task.id],
                 )?;
                 let next = match task.state.as_str() {
                     states::BLOCKED => states::BLOCKED,
@@ -1908,8 +1932,7 @@ pub(super) fn fill_tasks(
         let unmet: bool = r.get(28)?;
         let mut waiting_for = Vec::new();
         if state == states::WAITING {
-            // With neither, its time came and the sweep has yet to run.
-            if not_before.is_some_and(|at| at > now_ms()) || !unmet {
+            if not_before.is_some() {
                 waiting_for.push(waiting::TIME.to_owned());
             }
             if unmet {
@@ -1937,7 +1960,10 @@ pub(super) fn fill_tasks(
                 _ => None,
             },
             needs,
-            not_before: not_before.map(rfc3339_from_ms),
+            // A blocked task is not swept, so its time can have passed.
+            not_before: ahead(not_before)
+                .filter(|_| !states::is_finished(&state))
+                .map(rfc3339_from_ms),
             waiting_for,
             attempts: r.get(26)?,
             max_attempts: r.get(27)?,

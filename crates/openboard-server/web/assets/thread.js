@@ -376,14 +376,13 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     if (needs.length > 0) {
       fact("Needs", `${needs.length} ${needs.length === 1 ? "task" : "tasks"}`);
     }
-    const ended = ["completed", "failed", "canceled"].includes(task.state);
-    const held = (task.waiting_for || []).includes("time") || Date.parse(task.not_before) > Date.now();
-    if (task.not_before && !ended && held) {
+    if (task.not_before) {
       fact("Not before", timeElement(task.not_before, "clock"));
     }
-    if (task.attempts > 0 || task.max_attempts) {
-      const of = task.max_attempts ? ` of ${task.max_attempts}` : "";
-      fact("Attempts", `${task.attempts || 0}${of} ended by the lease running out`);
+    if (task.max_attempts) {
+      fact("Attempts", `${task.attempts || 0} of ${task.max_attempts} used`);
+    } else if (task.attempts > 0) {
+      fact("Attempts", `${task.attempts} ended by the lease running out`);
     }
     const requires = task.requires || [];
     if (requires.length > 0) {

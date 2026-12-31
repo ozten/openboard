@@ -1046,6 +1046,17 @@ impl Board {
         assert_eq!(changed, 1);
     }
 
+    /// Waiting tasks the sweep still has a time to look at.
+    fn count_with_a_time(&self) -> i64 {
+        self.db()
+            .query_row(
+                "SELECT count(*) FROM tasks WHERE state = 'waiting' AND not_before_ms <= ?1",
+                [std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     async fn head(&self) -> String {
         let list: TaskList = self.get("/tasks?state=all").await;
         list.cursor
@@ -1145,6 +1156,7 @@ async fn a_task_with_a_time_waits_and_becomes_ready_by_itself() {
         .await;
     assert_eq!(state(&past), "ready");
     assert!(info(&past).waiting_for.is_empty());
+    assert_eq!(info(&past).not_before, None);
 
     let head = board.head().await;
     let waiter = {
@@ -1216,6 +1228,9 @@ async fn a_task_waits_for_both_its_needs_and_its_time() {
             let waits = board.info(&then.id).await;
             assert_eq!(waits.state, "waiting");
             assert_eq!(waits.waiting_for, ["tasks"]);
+            assert_eq!(waits.not_before, None);
+            // The sweep is done with it.
+            assert_eq!(board.count_with_a_time(), 0);
             assert!(board.kinds_after(&head, &then.id).await.is_empty());
             let refused = board.act("worker-1", &then.id, "claim", json!({})).await;
             let body = expect_error(refused, StatusCode::CONFLICT, codes::TASK_WAITING).await;
@@ -1291,6 +1306,19 @@ async fn a_creator_defers_a_task_and_clears_the_time() {
         assert_eq!(state(&held), "blocked");
         assert!(info(&held).waiting_for.is_empty());
     }
+    board
+        .changed("lead", id, "defer", json!({"not_before": "1h"}))
+        .await;
+    // A time that passes while blocked is no longer reported.
+    board.move_to_the_past("not_before_ms", id);
+    assert_eq!(board.info(id).await.not_before, None);
+    assert_eq!(
+        state(&board.changed("lead", id, "unblock", json!({})).await),
+        "ready"
+    );
+    board
+        .changed("lead", id, "block", json!({"reason": "hold"}))
+        .await;
     board
         .changed("lead", id, "defer", json!({"not_before": "1h"}))
         .await;
@@ -1496,7 +1524,7 @@ async fn the_last_allowed_lease_to_run_out_blocks_the_task() {
     );
     assert_eq!(
         info(&blocked).reason.as_deref(),
-        Some("2 claims ended with the lease running out")
+        Some("the lease ran out on the last of 2 attempts")
     );
 
     // Unblocking allows exactly one more.
@@ -1541,6 +1569,125 @@ async fn the_last_allowed_lease_to_run_out_blocks_the_task() {
     let meddled = board.info(id).await;
     assert_eq!((meddled.state.as_str(), meddled.attempts), ("blocked", 1));
     assert_eq!(meddled.block_kind.as_deref(), Some("brief_edited"));
+    let dir = board.stop().await;
+    assert!(verify_log(&dir.path().join("data")).unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn a_creators_edit_starts_the_count_of_a_failed_task_again() {
+    let board = Board::start().await;
+    let task = board
+        .task(
+            "lead",
+            json!({"channel": "build", "text": "t", "max_attempts": 3}),
+        )
+        .await;
+    let claim = board.claim("worker-1", &task.id).await;
+    board.run_out(&claim).await;
+    let claim = board.claim("worker-1", &task.id).await;
+    board
+        .settle("worker-1", &claim, "fail", json!({"reason": "no"}))
+        .await;
+    assert_eq!(board.info(&task.id).await.attempts, 1);
+    board.edit("lead", &task.id, "t, fixed").await;
+    let edited = board.info(&task.id).await;
+    assert_eq!((edited.state.as_str(), edited.attempts), ("failed", 0));
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn more_tasks_due_at_once_than_one_sweep_takes_all_become_ready() {
+    let board = Board::start().await;
+    // 510: one sweep takes 500.
+    for _ in 0..34 {
+        let tasks = vec![json!({"text": "t", "not_before": "1h"}); 15];
+        let response = board
+            .post(
+                "/tasks/batch",
+                Some("lead"),
+                json!({"channel": "build", "tasks": tasks}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let head = board.head().await;
+    let moved = board
+        .db()
+        .execute("UPDATE tasks SET not_before_ms = 1", [])
+        .unwrap();
+    assert_eq!(moved, 510);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while board.count_with_a_time() > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("every due task is taken up");
+    let log: EventsResponse = board
+        .get(&format!("/events?after={head}&types=task.ready&limit=1000"))
+        .await;
+    assert_eq!(log.events.len(), 510);
+    let ready: TaskList = board.get("/tasks?state=ready&limit=500").await;
+    assert_eq!(ready.tasks.len(), 500);
+    assert!(ready.next_cursor.is_some());
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_lease_that_ran_out_before_an_edit_or_a_delete_is_counted() {
+    let board = Board::start().await;
+    let posted = board
+        .post(
+            "/messages",
+            Some("ada"),
+            json!({"channel": "work", "text": "Please fix the build"}),
+        )
+        .await;
+    let root: openboard_api::PostMessageResponse = posted.json().await.unwrap();
+    let id = root.message.id.as_str();
+    board
+        .task("lead", json!({"thread_id": id, "max_attempts": 3}))
+        .await;
+    let claim = board.claim("worker-1", id).await;
+    let head = board.head().await;
+    // The upkeep sweeps twice a second; the edit below usually comes first.
+    board.move_to_the_past("lease_until_ms", &claim.task.id);
+    board.edit("ada", id, "Please fix it").await;
+    assert_eq!(
+        board.kinds_after(&head, id).await,
+        ["task.expired", "task.blocked"]
+    );
+    assert_eq!(board.info(id).await.attempts, 1);
+
+    let task = board
+        .task("lead", json!({"channel": "build", "text": "t"}))
+        .await;
+    let claim = board.claim("worker-1", &task.id).await;
+    let head = board.head().await;
+    board.move_to_the_past("lease_until_ms", &claim.task.id);
+    let deleted = board
+        .send(
+            Method::DELETE,
+            &format!("/v1/boards/general/messages/{}", task.id),
+            Some("lead"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(
+        board.kinds_after(&head, &task.id).await,
+        ["task.expired", "task.canceled"]
+    );
+    // A deleted task shows nothing, so the database is asked.
+    let attempts: u32 = board
+        .db()
+        .query_row(
+            "SELECT attempts FROM tasks WHERE id = ?1",
+            [&task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, 1);
     let dir = board.stop().await;
     assert!(verify_log(&dir.path().join("data")).unwrap().is_ok());
 }

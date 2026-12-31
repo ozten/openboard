@@ -47,11 +47,11 @@ export interface Task {
   /** Rises with every claim. */
   epoch: number;
   needs: string[];
-  /** The task is not ready before this time, RFC 3339. */
+  /** The task is not ready before this time, RFC 3339. Set only while ahead. */
   not_before?: string;
   /** While waiting: what for. */
   waiting_for?: Array<"time" | "tasks">;
-  /** Claims that ended because the lease ran out. Absent below API level 16. */
+  /** Claims that ended with the lease running out, counted toward `max_attempts`; unblocking gives one back. Absent below API level 16. */
   attempts?: number;
   /** The number of such claims that blocks the task. */
   max_attempts?: number;

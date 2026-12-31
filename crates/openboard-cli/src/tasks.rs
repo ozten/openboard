@@ -1282,18 +1282,15 @@ fn task_facts(message: &Message) -> Vec<String> {
         ));
     }
     if let Some(at) = &task.not_before {
-        if !states::is_finished(&task.state) {
-            facts.push(format!("not before: {}", render::safe(at)));
-        }
+        facts.push(format!("not before: {}", render::safe(at)));
     }
-    if task.attempts > 0 || task.max_attempts.is_some() {
-        let of = task
-            .max_attempts
-            .map_or_else(String::new, |max| format!(" of {max}"));
-        facts.push(format!(
-            "attempts: {}{of} ended by the lease running out",
+    match task.max_attempts {
+        Some(max) => facts.push(format!("attempts: {} of {max} used", task.attempts)),
+        None if task.attempts > 0 => facts.push(format!(
+            "attempts: {} ended by the lease running out",
             task.attempts
-        ));
+        )),
+        None => {}
     }
     if !task.requires.is_empty() {
         facts.push(format!("requires: {}", requirements(&task.requires)));

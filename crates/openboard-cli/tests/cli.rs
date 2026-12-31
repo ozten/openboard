@@ -2139,7 +2139,7 @@ mod tasks {
         for line in [
             "waiting for: time",
             &format!("not before: {at}"),
-            "attempts: 0 of 3 ended by the lease running out",
+            "attempts: 0 of 3 used",
         ] {
             assert!(show.stdout.contains(line), "{line}: {show:?}");
         }

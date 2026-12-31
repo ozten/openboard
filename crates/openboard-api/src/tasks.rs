@@ -65,7 +65,8 @@
 //! duration from now such as `30m` (`s`, `m`, `h` or `d`), at most
 //! [`MAX_NOT_BEFORE_DAYS`] days ahead. A past time means now.
 //!
-//! [`Task::attempts`] counts the claims that ended because the lease ran out.
+//! [`Task::attempts`] counts the claims that ended with the lease running out,
+//! toward `max_attempts`.
 //! With `max_attempts`, the last of them blocks the task with the kind
 //! `attempts_exhausted`; unblocking allows one more, and an edit of the brief
 //! by its creator starts the count again.
@@ -173,13 +174,13 @@ pub struct Task {
     /// IDs of the tasks this one needs, which must complete first.
     #[serde(default)]
     pub needs: Vec<String>,
-    /// The task is not ready before this time, RFC 3339.
+    /// The task is not ready before this time, RFC 3339. Set only while ahead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<String>,
     /// While waiting: what for, from [`waiting`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_for: Vec<String>,
-    /// How many claims ended because the lease ran out.
+    /// Claims that ended with the lease running out, counted toward `max_attempts`; unblocking gives one back.
     #[serde(default)]
     pub attempts: u32,
     /// The number of such claims that blocks the task.
