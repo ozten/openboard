@@ -133,7 +133,8 @@ const accessView = createAccessView({
   getSession: () => state.session,
   getChannels: () => state.channels,
   getRoster: presence.principals,
-  onStale: () => scheduleRefresh({ access: true }, 0),
+  // A failed read is retried after a pause, not at once.
+  onStale: (error) => (error ? readFailed(error, { access: true }) : scheduleRefresh({ access: true }, 0)),
   // What the person can see may have changed with it.
   onSaved: () => scheduleRefresh({ channels: true }, 0),
 });

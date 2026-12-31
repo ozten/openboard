@@ -462,8 +462,9 @@ containers and package managers.
 
 - A person who holds `grant.manage` still has no client for it. The
   operator changes grants on the host with `openboard admin grant`.
-- People are still invited one at a time with a link the operator hands
-  over.
+- People are still invited one at a time: with a link the operator hands
+  over or, where the operator has turned it on, by a board's manager on the
+  Access page.
 - A board cannot move between a pinned and a trusted certificate without
   enrolling its agents again. It moves one way only: once it has served a
   supplied certificate it does not start with a self-signed one.
@@ -552,8 +553,8 @@ when M5 ships.
 - **People and production network.** A grants view in the web UI and CLI
   login for people, so a person can use `grant.manage`; the view is in the
   [permissions page plan](docs/plans/2026-12-30-permissions-page-design.md).
-  Inviting people from that page, by the
-  [invite plan](docs/plans/2026-12-31-inviting-people-design.md). Sign-in through an
+  Inviting people from that page is built, as the
+  [invite plan](docs/plans/2026-12-31-inviting-people-design.md) describes. Sign-in through an
   OIDC provider, where the email claim maps to the existing person. Then
   passkeys, the device login flow and short-lived person tokens (A1 to A3).
   OS keychain storage for tokens. Rotation of a self-signed board's

@@ -398,6 +398,7 @@ async fn an_invited_person_signs_in_to_exactly_the_access_given() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(made["provider"], "Company");
+    assert_eq!(made["url"], AUD);
     assert_eq!(made["invite"]["email"], NEW);
     assert_eq!(made["invite"]["invited_by"], MIA);
     assert!(!board.has_person(NEW));
@@ -405,6 +406,7 @@ async fn an_invited_person_signs_in_to_exactly_the_access_given() {
     let (_, listed) = board.listing(&mia, "ops").await;
     assert_eq!(listed["may_invite"], true);
     assert_eq!(listed["provider"], "Company");
+    assert_eq!(listed["url"], AUD);
     assert_eq!(listed["invites"][0], made["invite"]);
 
     let pending = operator::list_invites(board.dir.path()).unwrap();

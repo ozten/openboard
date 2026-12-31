@@ -302,6 +302,11 @@ export function listGrants(board) {
   return request("GET", boardPath(board, "/grants"));
 }
 
+/** The board's open invites, and whether this session may make one: `PersonInviteList`. */
+export function listPersonInvites(board) {
+  return request("GET", boardPath(board, "/person-invites"));
+}
+
 /** What `name` may do in `channel`, and why: `Explained`. */
 export function explain(board, channel, name) {
   return request("GET", boardPath(board, "/explain"), { query: { channel, for: name } });
@@ -365,4 +370,13 @@ export function changeGrant(board, id, change, condition) {
 
 export function removeGrant(board, id, condition) {
   return request("DELETE", grantPath(board, id), { query: condition });
+}
+
+/** `invite` is `{ email, pattern, verbs, expires_in_secs }`: `PersonInviteCreated`. */
+export function createPersonInvite(board, invite) {
+  return request("POST", boardPath(board, "/person-invites"), { body: invite });
+}
+
+export function cancelPersonInvite(board, id) {
+  return request("DELETE", boardPath(board, `/person-invites/${encodeURIComponent(id)}`));
 }

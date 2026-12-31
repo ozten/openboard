@@ -88,6 +88,11 @@ pub(crate) const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../web/assets/access-form.js"),
     },
     Asset {
+        name: "access-invites.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../web/assets/access-invites.js"),
+    },
+    Asset {
         name: "access-history.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../web/assets/access-history.js"),

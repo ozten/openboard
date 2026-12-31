@@ -133,7 +133,8 @@ const base64url = (data) => Buffer.from(data).toString("base64url");
 /**
  * A network board that can offer sign-in providers. `addProvider(name, ...)`
  * adds one, and page routing stands in for its helper, which vouches for the
- * address last given to `signsInAs(email)`.
+ * address last given to `signsInAs(email)`. `standIn(context)` routes another
+ * browser context to it, and `managerInvites(...args)` sets who may invite.
  */
 async function signInBoard({ browser, context }, use) {
   const port = await freePort();
@@ -144,7 +145,7 @@ async function signInBoard({ browser, context }, use) {
   const issuers = new Map();
   let email;
 
-  await context.route("https://signin.example/**", (route) => {
+  const standIn = (into) => into.route("https://signin.example/**", (route) => {
     const request = new URL(route.request().url());
     const provider = request.pathname.split("/")[1];
     const now = Math.floor(Date.now() / 1000);
@@ -166,6 +167,7 @@ async function signInBoard({ browser, context }, use) {
       headers: { location: `${url}/join#assertion=${payload}.${base64url(signature)}` },
     });
   });
+  await standIn(context);
 
   await serve(
     ["--network", "--bind", "127.0.0.1", "--public-url", url],
@@ -187,9 +189,12 @@ async function signInBoard({ browser, context }, use) {
           await run(args, env);
         },
         signsInAs: (address) => (email = address),
+        standIn,
         invite: (who) => run(["invite", who, "--data-dir", data], env),
-        grant: (pattern, who) =>
-          run(["admin", "grant", pattern, who, "read,post,react,label,create", "--data-dir", data], env),
+        grant: (pattern, who, verbs = "read,post,react,label,create") =>
+          run(["admin", "grant", pattern, who, verbs, "--data-dir", data], env),
+        managerInvites: (...args) =>
+          run(["admin", "people-policy", "--manager-invites", ...args, "--yes", "--data-dir", data], env),
       });
       await closePages(browser);
     },

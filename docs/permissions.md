@@ -501,8 +501,7 @@ grants, `explain --for` or assignees. Mentions without an address, such as
 ## Inviting people
 
 A board's manager can invite a new person to the server. They then sign in
-through [company sign-in](getting-started/company-sign-in.md). The page for
-this comes in a later change; the server's rules and routes are here.
+through [company sign-in](getting-started/company-sign-in.md).
 
 An invite is a note. It makes no account and no grant until the first sign-in,
 and the manager gets no sign-in link.
@@ -529,6 +528,21 @@ The setting and each invite keep the provider's issuer. Removing the provider
 turns the setting off, and a provider added later under the same name does not
 take it over.
 
+### Inviting from the Access page
+
+In **Access**, select **Give access**, type the person's email address and
+choose where, what and until when. If nobody has that address and you may
+invite, the form says so and the button reads **Invite**. It also says which
+grants to **All people** the person will have elsewhere, and which narrower
+ones replace the chosen access, and where nobody has access. An end date counts
+from the invite, not from the sign-in. The board sends no email: copy the
+message the page shows and send it yourself. It holds no secret.
+
+**Open invites** lists who is invited, with what, by whom and until when.
+**Show message** shows the message of an open invite again. Anyone who manages
+the whole board can select **Cancel invite**. A person who has signed in leaves
+the list the next time the page reads the access again.
+
 ### Who may invite, whom, and with what
 
 - **Who.** A person signed in in a browser, holding a grant of their own to
@@ -550,7 +564,9 @@ take it over.
 `POST /v1/boards/{board}/person-invites` takes `email`, `pattern`, `verbs` and
 optionally `expires_in_secs`, the end of the access. `GET` lists the board's
 open invites to those who manage the whole board, and `DELETE
-…/person-invites/{id}` cancels one.
+…/person-invites/{id}` cancels one. While invites are on, the answers to `GET`
+and `POST` give the sign-in button's label as `provider` and the board's public
+URL as `url`.
 
 ### The first sign-in
 

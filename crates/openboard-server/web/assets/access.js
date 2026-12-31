@@ -1,5 +1,6 @@
 import { createGrantEditor, grantKey } from "./access-edit.js";
 import { createHistory } from "./access-history.js";
+import { createInvites } from "./access-invites.js";
 import { GROUP_OF, groupGrants, managesBoard, patternTitle, presetName, slashText, verbsText, verdictText, whoText } from "./access-groups.js";
 import * as api from "./api.js";
 import { h, keepFocus, timeElement } from "./dom.js";
@@ -29,18 +30,21 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
   let latest = 0;
   let checked = 0;
   const history = createHistory({ getBoard });
+  const reload = () =>
+    refresh().then(
+      () => true,
+      () => {
+        onStale();
+        return false;
+      },
+    );
+  const invites = createInvites({ getBoard, reload, onStale, onOffer: () => editor.invitesRead() });
   const editor = createGrantEditor({
+    invites,
     getBoard,
     getGrants: () => grants || [],
     getNames: names,
-    reload: () =>
-      refresh().then(
-        () => true,
-        () => {
-          onStale();
-          return false;
-        },
-      ),
+    reload,
     redraw: () => render(),
     onSaved,
   });
@@ -61,12 +65,14 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     el.channels.replaceChildren();
     clearAnswer();
     editor.reset();
+    invites.reset();
     history.reset();
     render();
   }
 
   function leave() {
     editor.reset();
+    invites.leave();
     render();
   }
 
@@ -101,6 +107,11 @@ export function createAccessView({ getBoard, getSession, getChannels, getRoster,
     editor.listRead(changed);
     if (changed) {
       render();
+    }
+    if (managesBoard(listed, getSession()?.actor)) {
+      invites.read().catch(onStale);
+    } else {
+      invites.clear();
     }
     if (listed.length === 0) {
       history.reset();
