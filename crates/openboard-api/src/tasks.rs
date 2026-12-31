@@ -7,7 +7,8 @@
 //!
 //! # States
 //!
-//! - `waiting`: a task it needs has not completed yet.
+//! - `waiting`: a task it needs has not completed yet, or its `not_before`
+//!   time has not come. [`Task::waiting_for`] says which.
 //! - `ready`: it can be claimed.
 //! - `claimed`: a worker holds it until its lease ends.
 //! - `blocked`: it is held for a decision, with a reason and a kind.
@@ -34,9 +35,10 @@
 //! | `POST /tasks/{id}/fail` | `epoch`, `token`, `reason` | [`TaskResponse`] |
 //! | `POST /tasks/{id}/block` | `reason`, `kind`, and the claim if held | [`TaskResponse`] |
 //! | `POST /tasks/{id}/unblock` | | [`TaskResponse`] |
-//! | `POST /tasks/{id}/reopen` | | [`TaskResponse`] |
+//! | `POST /tasks/{id}/reopen` | `not_before`, optional | [`TaskResponse`] |
 //! | `POST /tasks/{id}/assign` | `assignee` or `pool` | [`TaskResponse`] |
 //! | `POST /tasks/{id}/needs` | `needs` | [`TaskResponse`] |
+//! | `POST /tasks/{id}/defer` | `not_before` or `clear` | [`TaskResponse`] |
 //! | `POST /tasks/{id}/cancel` | `reason` | [`TaskResponse`] |
 //!
 //! # Claims and fencing
@@ -55,7 +57,18 @@
 //! it declared. Calling without a profile, a principal counts as the creator of the tasks any of
 //! its profiles created. Only the creator, or a holder of the task-manage
 //! permission, can block an unclaimed task, unblock, reopen, assign, change
-//! `needs` and cancel; others get [`codes::NOT_TASK_CREATOR`].
+//! `needs`, defer and cancel; others get [`codes::NOT_TASK_CREATOR`].
+//!
+//! # Times and attempts
+//!
+//! `not_before` is written as an RFC 3339 time with `Z` or an offset, or as a
+//! duration from now such as `30m` (`s`, `m`, `h` or `d`), at most
+//! [`MAX_NOT_BEFORE_DAYS`] days ahead. A past time means now.
+//!
+//! [`Task::attempts`] counts the claims that ended because the lease ran out.
+//! With `max_attempts`, the last of them blocks the task with the kind
+//! `attempts_exhausted`; unblocking allows one more, and an edit of the brief
+//! by its creator starts the count again.
 //!
 //! # Skills
 //!
@@ -96,6 +109,10 @@ pub const MAX_NEEDS_PER_TASK: usize = 32;
 pub const MAX_CLAIM_FROM: usize = 32;
 /// Most skills one task requires, and most it prefers.
 pub const MAX_SKILLS_PER_TASK: usize = 8;
+/// Furthest ahead a `not_before` may be, in days.
+pub const MAX_NOT_BEFORE_DAYS: u64 = 3650;
+/// Largest `max_attempts`; the smallest is 1.
+pub const MAX_MAX_ATTEMPTS: u32 = 100;
 /// Most label conditions on a ready claim.
 pub const MAX_CLAIM_LABELS: usize = 8;
 /// Longest block kind, in bytes.
@@ -127,6 +144,12 @@ pub mod states {
     }
 }
 
+/// The reasons in [`Task::waiting_for`].
+pub mod waiting {
+    pub const TIME: &str = "time";
+    pub const TASKS: &str = "tasks";
+}
+
 /// The board-kept state of a task, on its root message as [`Message::task`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -150,6 +173,18 @@ pub struct Task {
     /// IDs of the tasks this one needs, which must complete first.
     #[serde(default)]
     pub needs: Vec<String>,
+    /// The task is not ready before this time, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
+    /// While waiting: what for, from [`waiting`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for: Vec<String>,
+    /// How many claims ended because the lease ran out.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The number of such claims that blocks the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
     /// Skills a claimer must hold, each `skill:level`, sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
@@ -230,7 +265,7 @@ pub struct CreateTaskRequest {
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
     /// Claim the task for the caller in the same write. Fails with
-    /// `task_waiting` when it needs unfinished tasks.
+    /// `task_waiting` when it needs unfinished tasks or `not_before` is ahead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim: bool,
     /// With `claim`: the lease, in seconds.
@@ -244,6 +279,12 @@ pub struct CreateTaskRequest {
     /// task carries out (S4). The task gets the `board.origin` label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// When the task may start: an RFC 3339 time, or a duration such as `30m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
+    /// Block the task after this many claims end with the lease running out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +327,12 @@ pub struct BatchTask {
     pub prefers: Vec<String>,
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// As in [`CreateTaskRequest::not_before`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
+    /// As in [`CreateTaskRequest::max_attempts`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
 }
 
 /// Body of `POST /tasks/batch`: up to [`MAX_TASKS_PER_BATCH`] tasks in one
@@ -445,6 +492,12 @@ pub struct TaskActionRequest {
     /// clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<String>>,
+    /// Defer and reopen: as in [`CreateTaskRequest::not_before`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
+    /// Defer: remove the task's `not_before`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +520,7 @@ pub mod actions {
     pub const REOPEN: &str = "reopen";
     pub const ASSIGN: &str = "assign";
     pub const NEEDS: &str = "needs";
+    pub const DEFER: &str = "defer";
     pub const CANCEL: &str = "cancel";
 }
 

@@ -43,7 +43,7 @@ mod tasks;
 pub(crate) use grants::{Access, Snapshot};
 pub(crate) use tasks::{
     Act, AssigneeSpec, BatchEntry, Brief, ClaimOut, ClaimProof, CreatorSel, Need, NewTask,
-    TaskError, TaskQuery,
+    Schedule, TaskError, TaskQuery,
 };
 
 /// File name of the board database inside the data directory.
@@ -51,7 +51,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 15;
+pub(crate) const SCHEMA_VERSION: i64 = 16;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -437,6 +437,15 @@ CREATE TABLE task_keys (
     task_ids    TEXT NOT NULL,
     PRIMARY KEY (board_id, actor_id, key)
 ) WITHOUT ROWID;
+";
+
+/// From `user_version` 15 to 16: a task's earliest start, its cap on claims
+/// that end by lease expiry, and their count.
+const MIGRATE_V15_TO_V16: &str = "
+ALTER TABLE tasks ADD COLUMN not_before_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN max_attempts INTEGER;
+ALTER TABLE tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX tasks_by_not_before ON tasks(state, not_before_ms) WHERE not_before_ms IS NOT NULL;
 ";
 
 /// The detail of the logout entry written for a session that a new sign-in
@@ -826,6 +835,9 @@ impl Store {
         }
         if version < 15 {
             tx.execute_batch(person_invites::MIGRATE_V14_TO_V15)?;
+        }
+        if version < 16 {
+            tx.execute_batch(MIGRATE_V15_TO_V16)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -3745,6 +3757,7 @@ mod tests {
                     needs: Vec::new(),
                     skills: Default::default(),
                     assignee: None,
+                    schedule: Default::default(),
                     claim: None,
                     idempotency: Some((key.to_owned(), "same".to_owned())),
                 };
@@ -3758,6 +3771,7 @@ mod tests {
                     needs: Vec::new(),
                     skills: Default::default(),
                     assignee: None,
+                    schedule: Default::default(),
                     mentions: mentions(),
                 };
                 store.create_tasks(
@@ -3869,7 +3883,7 @@ mod tests {
             task(&live, new_board("other"), "v").unwrap();
             batch(&live, new_board("third")).unwrap();
             store.claim_task(&board, &live, &first, None).unwrap();
-            assert!(claim_ready(&live).unwrap().is_some());
+            assert!(claim_ready(&live).unwrap().0.is_some());
             act(&live, &first).unwrap();
         }
     }
@@ -3921,6 +3935,7 @@ mod tests {
                 needs: Vec::new(),
                 skills: Default::default(),
                 assignee: None,
+                schedule: Default::default(),
                 claim: claim.get(),
                 idempotency: Some((key.to_owned(), "same".to_owned())),
             };
@@ -3943,6 +3958,7 @@ mod tests {
                 needs: Vec::new(),
                 skills: Default::default(),
                 assignee: None,
+                schedule: Default::default(),
                 mentions: mentions(),
             };
             store

@@ -209,7 +209,12 @@ pub const CURSOR_START: &str = "start";
 /// /v1/boards/{board}/person-invites/{id}`, see [`person_invites`]), with
 /// [`codes::NOT_INVITABLE`], [`codes::INVITES_OFF`],
 /// [`codes::ALREADY_INVITED`] and [`codes::TOO_MANY_INVITES`].
-pub const API_LEVEL: u32 = 15;
+///
+/// Level 16 adds `not_before` and `max_attempts` to new tasks,
+/// [`tasks::Task::waiting_for`] and [`tasks::Task::attempts`], `POST
+/// /v1/boards/{board}/tasks/{id}/defer`, `not_before` on reopen, and the
+/// `task.schedule_changed` event.
+pub const API_LEVEL: u32 = 16;
 /// Response header, on every response: the server's version, as
 /// [`build::VERSION`].
 pub const VERSION_HEADER: &str = "x-openboard-version";
@@ -795,14 +800,14 @@ pub mod event_types {
     /// [`Event::message_id`]: crate::Event::message_id
     pub const TASK_CREATED: &str = "task.created";
     /// A waiting task became ready because what it needed completed, or its
-    /// needs changed.
+    /// `not_before` time came.
     pub const TASK_READY: &str = "task.ready";
     /// A task was claimed.
     pub const TASK_CLAIMED: &str = "task.claimed";
     /// A claim was given back, or ended because the brief was edited.
     pub const TASK_RELEASED: &str = "task.released";
-    /// A lease ran out and the task is ready again. [`Event::by`] is the
-    /// holder whose lease it was.
+    /// A lease ran out and the task is ready again, or blocked when
+    /// `task.blocked` follows. [`Event::by`] is the holder whose lease it was.
     ///
     /// [`Event::by`]: crate::Event::by
     pub const TASK_EXPIRED: &str = "task.expired";
@@ -816,9 +821,11 @@ pub mod event_types {
     /// The task's prerequisites changed.
     pub const TASK_NEEDS_CHANGED: &str = "task.needs_changed";
     pub const TASK_CANCELED: &str = "task.canceled";
+    /// The task's `not_before` was set or cleared.
+    pub const TASK_SCHEDULE_CHANGED: &str = "task.schedule_changed";
 
     /// Every event type, in the order they were introduced.
-    pub const ALL: [&str; 18] = [
+    pub const ALL: [&str; 19] = [
         MESSAGE_POSTED,
         MESSAGE_EDITED,
         MESSAGE_DELETED,
@@ -837,6 +844,7 @@ pub mod event_types {
         TASK_ASSIGNED,
         TASK_NEEDS_CHANGED,
         TASK_CANCELED,
+        TASK_SCHEDULE_CHANGED,
     ];
 
     /// The `task.*` types.

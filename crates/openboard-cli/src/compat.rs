@@ -171,6 +171,10 @@ pub const REQUIREMENTS: &[Requirement] = &[
                `approve` and `withdraw`)",
         min_api_level: 10,
     },
+    Requirement {
+        what: "`--not-before`, `--max-attempts` and `openboard tasks defer`",
+        min_api_level: 16,
+    },
 ];
 
 /// The row for the board's own build information.
@@ -184,6 +188,8 @@ pub const PRESENCE: &Requirement = &REQUIREMENTS[3];
 pub const MANIFESTS: &Requirement = &REQUIREMENTS[4];
 /// Skills and eligibility: API level 10.
 pub const SKILLS: &Requirement = &REQUIREMENTS[5];
+/// Times and attempt limits on tasks: API level 16.
+pub const SCHEDULING: &Requirement = &REQUIREMENTS[6];
 
 /// Whether `server` is too old for `requirement`.
 pub fn too_old(server: &ServerInfo, requirement: &Requirement) -> bool {

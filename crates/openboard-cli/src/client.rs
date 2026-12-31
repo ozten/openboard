@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use openboard_api::auth::{parse_fingerprint, token_audience, JoinRequest, JoinResponse, WhoAmI};
 use openboard_api::tasks::{
-    ClaimReadyRequest, ClaimReadyResponse, CreateTaskRequest, CreateTaskResponse,
+    actions, ClaimReadyRequest, ClaimReadyResponse, CreateTaskRequest, CreateTaskResponse,
     CreateTasksRequest, CreateTasksResponse, TaskActionRequest, TaskList, TaskView, TasksQuery,
 };
 use openboard_api::{
@@ -32,7 +32,7 @@ use serde::de::DeserializeOwned;
 use url::Host;
 
 use crate::compat::{
-    self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, SKILLS, TASKS,
+    self, Requirement, Seen, ServerInfo, GRANTS, MANIFESTS, PRESENCE, SCHEDULING, SKILLS, TASKS,
 };
 use crate::error::{codes, Failure};
 use crate::logins::Secret;
@@ -54,8 +54,11 @@ const LONG_POLL_GRACE: Duration = Duration::from_secs(30);
 pub const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn skills_or_tasks(uses_skills: bool) -> &'static Requirement {
-    if uses_skills {
+/// The newest row a task request depends on.
+fn task_requirement(uses_schedule: bool, uses_skills: bool) -> &'static Requirement {
+    if uses_schedule {
+        SCHEDULING
+    } else if uses_skills {
         SKILLS
     } else {
         TASKS
@@ -998,7 +1001,10 @@ impl Client {
             self.endpoint(&["tasks"]),
             Some(REQUEST_TIMEOUT),
         );
-        let needed = skills_or_tasks(!request.requires.is_empty() || !request.prefers.is_empty());
+        let needed = task_requirement(
+            request.not_before.is_some() || request.max_attempts.is_some(),
+            !request.requires.is_empty() || !request.prefers.is_empty(),
+        );
         self.json(Self::with_json(http, request)?)
             .await
             .map_err(|failure| self.needs(needed, failure))
@@ -1174,7 +1180,11 @@ impl Client {
     ) -> Result<CreateTasksResponse, Failure> {
         let url = self.endpoint(&["tasks", "batch"]);
         let http = self.request(Method::POST, url, Some(REQUEST_TIMEOUT));
-        let needed = skills_or_tasks(
+        let needed = task_requirement(
+            request
+                .tasks
+                .iter()
+                .any(|task| task.not_before.is_some() || task.max_attempts.is_some()),
             request
                 .tasks
                 .iter()
@@ -1233,7 +1243,7 @@ impl Client {
         let hold = Duration::from_secs(request.wait.unwrap_or(0));
         let url = self.endpoint(&["tasks", "claim"]);
         let http = self.request(Method::POST, url, Some(hold + LONG_POLL_GRACE));
-        let needed = skills_or_tasks(request.requires.is_some());
+        let needed = task_requirement(false, request.requires.is_some());
         self.json(Self::with_json(http, request)?)
             .await
             .map_err(|failure| self.needs(needed, failure))
@@ -1249,9 +1259,13 @@ impl Client {
     ) -> Result<T, Failure> {
         let url = self.endpoint(&["tasks", id, action]);
         let http = self.request(Method::POST, url, Some(REQUEST_TIMEOUT));
+        let needed = task_requirement(
+            action == actions::DEFER || request.not_before.is_some(),
+            false,
+        );
         self.json(Self::with_json(http, request)?)
             .await
-            .map_err(|failure| self.needs(TASKS, failure))
+            .map_err(|failure| self.needs(needed, failure))
     }
 
     fn events_url(&self, rest: &[&str], query: &EventsQuery) -> Url {

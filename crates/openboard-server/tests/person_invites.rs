@@ -1005,6 +1005,10 @@ async fn upgrading_from_schema_14_adds_invites() {
         .execute_batch(
             "DROP TABLE person_invites; DROP TABLE signin_linked_addresses;
              DELETE FROM meta WHERE key = 'manager_invites';
+             DROP INDEX tasks_by_not_before;
+             ALTER TABLE tasks DROP COLUMN not_before_ms;
+             ALTER TABLE tasks DROP COLUMN max_attempts;
+             ALTER TABLE tasks DROP COLUMN attempts;
              PRAGMA user_version = 14;",
         )
         .unwrap();
@@ -1016,7 +1020,7 @@ async fn upgrading_from_schema_14_adds_invites() {
         Err(OperatorError::SignInNeedsStart)
     ));
     board.serve(100_000).await;
-    assert_eq!(board.count("PRAGMA user_version"), 15);
+    assert_eq!(board.count("PRAGMA user_version"), 16);
     assert_eq!(operator::manager_invites(&dir).unwrap(), None);
     board.stop().await;
 }
@@ -1059,6 +1063,10 @@ async fn upgrading_keeps_the_addresses_of_waiting_links() {
         .db()
         .execute_batch(
             "DROP TABLE person_invites; DROP TABLE signin_linked_addresses;
+             DROP INDEX tasks_by_not_before;
+             ALTER TABLE tasks DROP COLUMN not_before_ms;
+             ALTER TABLE tasks DROP COLUMN max_attempts;
+             ALTER TABLE tasks DROP COLUMN attempts;
              PRAGMA user_version = 14;",
         )
         .unwrap();

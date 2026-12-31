@@ -41,8 +41,12 @@ impl Board {
     }
 
     async fn start_with(policy: Option<Arc<dyn Policy>>) -> Self {
+        Self::open(TempDir::new().unwrap(), policy).await
+    }
+
+    /// Serves the data directory in `dir`, new or left by an earlier server.
+    async fn open(dir: TempDir, policy: Option<Arc<dyn Policy>>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let dir = TempDir::new().unwrap();
         let mut config = Config::new(dir.path().join("data"));
         config.port = 0;
         let server = match policy {
@@ -1020,5 +1024,613 @@ async fn the_web_page_has_the_tasks_view_and_its_scripts() {
             .unwrap()
             .starts_with("text/javascript"));
     }
+    board.stop().await;
+}
+
+// Times and attempts. Tests make a lease run out, or a time come, by moving
+// it into the past in the database; the server's upkeep then acts on it.
+
+impl Board {
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.path().join("data/openboard.db")).unwrap()
+    }
+
+    fn move_to_the_past(&self, column: &str, id: &str) {
+        let changed = self
+            .db()
+            .execute(
+                &format!("UPDATE tasks SET {column} = 1 WHERE id = ?1"),
+                [id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    async fn head(&self) -> String {
+        let list: TaskList = self.get("/tasks?state=all").await;
+        list.cursor
+    }
+
+    /// The kinds of the task events after `cursor`, once one of kind `until`
+    /// is among them.
+    async fn events_until(&self, cursor: &str, id: &str, until: &str) -> Vec<String> {
+        let _: EventsResponse = self
+            .get(&format!("/events?after={cursor}&types={until}&wait=20"))
+            .await;
+        let kinds = self.kinds_after(cursor, id).await;
+        assert!(kinds.iter().any(|kind| kind == until), "{until}: {kinds:?}");
+        kinds
+    }
+
+    async fn kinds_after(&self, cursor: &str, id: &str) -> Vec<String> {
+        let log: EventsResponse = self
+            .get(&format!("/events?after={cursor}&limit=1000"))
+            .await;
+        log.events
+            .into_iter()
+            .filter(|event| event.message_id == id && event.kind.starts_with("task."))
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    /// Ends the lease of `claim` and waits for the board to notice.
+    async fn run_out(&self, claim: &Claim) -> Vec<String> {
+        let head = self.head().await;
+        self.move_to_the_past("lease_until_ms", &claim.task.id);
+        self.events_until(&head, &claim.task.id, "task.expired")
+            .await
+    }
+
+    async fn info(&self, id: &str) -> openboard_api::tasks::Task {
+        self.show(id).await.task.task.unwrap()
+    }
+
+    async fn changed(&self, profile: &str, id: &str, action: &str, body: Value) -> Message {
+        let response = self.act(profile, id, action, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{action}");
+        response.json::<TaskResponse>().await.unwrap().task
+    }
+
+    async fn edit(&self, profile: &str, id: &str, text: &str) {
+        let response = self
+            .send(
+                Method::PATCH,
+                &format!("/v1/boards/general/messages/{id}"),
+                Some(profile),
+                Some(json!({ "text": text })),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "edit as {profile}");
+    }
+
+    async fn claim_ready(&self, profile: &str, body: Value) -> Option<Claim> {
+        let response = self.post("/tasks/claim", Some(profile), body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<ClaimReadyResponse>().await.unwrap().claim
+    }
+}
+
+fn info(message: &Message) -> &openboard_api::tasks::Task {
+    message.task.as_ref().expect("a task")
+}
+
+const LATER: &str = "2030-01-01T00:00:00Z";
+
+#[tokio::test]
+async fn a_task_with_a_time_waits_and_becomes_ready_by_itself() {
+    let board = Arc::new(Board::start().await);
+    let later = board
+        .task(
+            "lead",
+            json!({"channel": "build", "text": "later", "not_before": "2030-01-01T01:00:00+01:00"}),
+        )
+        .await;
+    assert_eq!(state(&later), "waiting");
+    assert_eq!(later.labels[TASK_LABEL], "waiting");
+    assert_eq!(info(&later).waiting_for, ["time"]);
+    assert_eq!(
+        info(&later).not_before.as_deref(),
+        Some("2030-01-01T00:00:00.000Z")
+    );
+    let refused = board.act("worker-1", &later.id, "claim", json!({})).await;
+    let body = expect_error(refused, StatusCode::CONFLICT, codes::TASK_WAITING).await;
+    assert!(body.error.message.contains("2030-01-01T00:00:00.000Z"));
+    assert!(!body.error.message.contains("needs"));
+
+    let past = board
+        .task(
+            "lead",
+            json!({"channel": "other", "text": "past", "not_before": "2001-01-01T00:00:00Z"}),
+        )
+        .await;
+    assert_eq!(state(&past), "ready");
+    assert!(info(&past).waiting_for.is_empty());
+
+    let head = board.head().await;
+    let waiter = {
+        let board = Arc::clone(&board);
+        tokio::spawn(async move {
+            board
+                .claim_ready("worker-1", json!({"channel": "build", "wait": 20}))
+                .await
+        })
+    };
+    let asked = std::time::Instant::now();
+    let soon = board
+        .task(
+            "lead",
+            json!({"channel": "build", "text": "soon", "not_before": "1s"}),
+        )
+        .await;
+    assert_eq!(state(&soon), "waiting");
+    let claim = waiter.await.unwrap().expect("woken when the time came");
+    assert!(asked.elapsed() < Duration::from_secs(10));
+    assert_eq!(claim.task.id, soon.id);
+    assert_eq!(
+        board.kinds_after(&head, &soon.id).await,
+        ["task.created", "task.ready", "task.claimed"]
+    );
+    let log: EventsResponse = board
+        .get(&format!("/events?after={head}&types=task.ready"))
+        .await;
+    assert_eq!(log.events[0].by.handle, "local/lead");
+    let board = Arc::into_inner(board).unwrap();
+    let dir = board.stop().await;
+    assert!(verify_log(&dir.path().join("data")).unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn a_task_waits_for_both_its_needs_and_its_time() {
+    let board = Board::start().await;
+    for needs_first in [false, true] {
+        let first = board
+            .task("lead", json!({"channel": "build", "text": "first"}))
+            .await;
+        let then = board
+            .task(
+                "lead",
+                json!({"channel": "build", "text": "then", "needs": [first.id], "not_before": "1h"}),
+            )
+            .await;
+        assert_eq!(info(&then).waiting_for, ["time", "tasks"]);
+        let refused = board.act("worker-1", &then.id, "claim", json!({})).await;
+        let body = expect_error(refused, StatusCode::CONFLICT, codes::TASK_WAITING).await;
+        assert!(body.error.message.contains("not to start before"));
+        assert!(body.error.message.contains("needs tasks"));
+
+        let head = board.head().await;
+        let claim = board.claim("worker-1", &first.id).await;
+        if needs_first {
+            board
+                .settle("worker-1", &claim, "complete", json!({}))
+                .await;
+            let waits = board.info(&then.id).await;
+            assert_eq!(waits.state, "waiting");
+            assert_eq!(waits.waiting_for, ["time"]);
+            assert!(board.kinds_after(&head, &then.id).await.is_empty());
+            board.move_to_the_past("not_before_ms", &then.id);
+            board.events_until(&head, &then.id, "task.ready").await;
+        } else {
+            board.move_to_the_past("not_before_ms", &then.id);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let waits = board.info(&then.id).await;
+            assert_eq!(waits.state, "waiting");
+            assert_eq!(waits.waiting_for, ["tasks"]);
+            assert!(board.kinds_after(&head, &then.id).await.is_empty());
+            let refused = board.act("worker-1", &then.id, "claim", json!({})).await;
+            let body = expect_error(refused, StatusCode::CONFLICT, codes::TASK_WAITING).await;
+            assert!(!body.error.message.contains("not to start before"));
+            board
+                .settle("worker-1", &claim, "complete", json!({}))
+                .await;
+        }
+        assert_eq!(board.info(&then.id).await.state, "ready");
+        assert_eq!(board.kinds_after(&head, &then.id).await, ["task.ready"]);
+    }
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_creator_defers_a_task_and_clears_the_time() {
+    let board = Board::start_with(Some(Arc::new(NoManage))).await;
+    let task = board
+        .task("lead", json!({"channel": "build", "text": "t"}))
+        .await;
+    let head = board.head().await;
+    let id = task.id.as_str();
+    let deferred = board
+        .changed("lead", id, "defer", json!({"not_before": "2h"}))
+        .await;
+    assert_eq!(state(&deferred), "waiting");
+    assert_eq!(info(&deferred).waiting_for, ["time"]);
+    let later = board
+        .changed("lead", id, "defer", json!({"not_before": LATER}))
+        .await;
+    assert!(info(&later).not_before > info(&deferred).not_before);
+    let earlier = board
+        .changed("lead", id, "defer", json!({"not_before": "1h"}))
+        .await;
+    assert!(info(&earlier).not_before < info(&later).not_before);
+    let now = board
+        .changed(
+            "lead",
+            id,
+            "defer",
+            json!({"not_before": "2001-01-01T00:00:00Z"}),
+        )
+        .await;
+    assert_eq!(state(&now), "ready");
+    board
+        .changed("lead", id, "defer", json!({"not_before": "1h"}))
+        .await;
+    let cleared = board
+        .changed("lead", id, "defer", json!({"clear": true}))
+        .await;
+    assert_eq!(state(&cleared), "ready");
+    assert!(info(&cleared).not_before.is_none());
+    assert_eq!(
+        board.kinds_after(&head, id).await,
+        ["task.schedule_changed"; 6]
+    );
+
+    let other = board
+        .act("worker-1", id, "defer", json!({"not_before": "1h"}))
+        .await;
+    expect_error(other, StatusCode::FORBIDDEN, codes::NOT_TASK_CREATOR).await;
+    for body in [json!({}), json!({"not_before": "1h", "clear": true})] {
+        let both = board.act("lead", id, "defer", body).await;
+        expect_error(both, StatusCode::BAD_REQUEST, codes::INVALID_REQUEST).await;
+    }
+
+    // A blocked task stays blocked, and unblocking honours the time.
+    board
+        .changed("lead", id, "block", json!({"reason": "hold"}))
+        .await;
+    for body in [json!({"not_before": "1h"}), json!({"clear": true})] {
+        let held = board.changed("lead", id, "defer", body).await;
+        assert_eq!(state(&held), "blocked");
+        assert!(info(&held).waiting_for.is_empty());
+    }
+    board
+        .changed("lead", id, "defer", json!({"not_before": "1h"}))
+        .await;
+    let unblocked = board.changed("lead", id, "unblock", json!({})).await;
+    assert_eq!(state(&unblocked), "waiting");
+    // Changing the needs keeps the time.
+    let needs = board
+        .changed("lead", id, "needs", json!({"needs": []}))
+        .await;
+    assert_eq!(state(&needs), "waiting");
+    board
+        .changed("lead", id, "defer", json!({"clear": true}))
+        .await;
+
+    let claim = board.claim("worker-1", id).await;
+    let held = board.act("lead", id, "defer", json!({"clear": true})).await;
+    expect_error(held, StatusCode::CONFLICT, codes::TASK_CLAIMED).await;
+    board
+        .settle("worker-1", &claim, "complete", json!({}))
+        .await;
+    let done = board.act("lead", id, "defer", json!({"clear": true})).await;
+    expect_error(done, StatusCode::CONFLICT, codes::TASK_FINISHED).await;
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_time_holds_from_creation_through_batches_retries_and_reopening() {
+    let board = Board::start().await;
+    let refused = board
+        .post(
+            "/tasks",
+            Some("lead"),
+            json!({"channel": "build", "text": "t", "not_before": "1h", "claim": true}),
+        )
+        .await;
+    let body = expect_error(refused, StatusCode::CONFLICT, codes::TASK_WAITING).await;
+    assert!(body.error.message.contains("not to start before"));
+    assert!(board.kinds().await.is_empty());
+
+    let request = json!({
+        "channel": "build", "text": "once", "not_before": "30m", "idempotency_key": "k"
+    });
+    let made = board.task("lead", request.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let again = board.post("/tasks", Some("lead"), request).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    let again: CreateTaskResponse = again.json().await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.task.id, made.id);
+    assert_eq!(info(&again.task).not_before, info(&made).not_before);
+
+    let batch = json!({"channel": "build", "idempotency_key": "b", "tasks": [
+        {"key": "a", "text": "a", "not_before": "1h", "max_attempts": 2},
+        {"text": "b", "needs": [{"key": "a"}], "not_before": "1h"},
+        {"text": "c"}
+    ]});
+    let response = board
+        .post("/tasks/batch", Some("lead"), batch.clone())
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let tasks = response.json::<CreateTasksResponse>().await.unwrap().tasks;
+    assert_eq!(info(&tasks[0]).waiting_for, ["time"]);
+    assert_eq!(info(&tasks[0]).max_attempts, Some(2));
+    assert_eq!(info(&tasks[1]).waiting_for, ["time", "tasks"]);
+    assert_eq!(state(&tasks[2]), "ready");
+    let again = board.post("/tasks/batch", Some("lead"), batch).await;
+    let again: CreateTasksResponse = again.json().await.unwrap();
+    assert!(again.duplicate);
+
+    let claim = board.claim("worker-1", &tasks[2].id).await;
+    let failed = board
+        .settle("worker-1", &claim, "fail", json!({"reason": "no"}))
+        .await;
+    let head = board.head().await;
+    let reopened = board
+        .changed("lead", &failed.id, "reopen", json!({"not_before": "1h"}))
+        .await;
+    assert_eq!(state(&reopened), "waiting");
+    assert_eq!(info(&reopened).waiting_for, ["time"]);
+    assert_eq!(
+        board.kinds_after(&head, &failed.id).await,
+        ["task.reopened"]
+    );
+    let early = board.act("worker-1", &failed.id, "claim", json!({})).await;
+    expect_error(early, StatusCode::CONFLICT, codes::TASK_WAITING).await;
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_bad_time_or_cap_is_refused_and_changes_nothing() {
+    let board = Board::start().await;
+    let task = board
+        .task("lead", json!({"channel": "build", "text": "t"}))
+        .await;
+    let claim = board.claim("worker-1", &task.id).await;
+    let failed = board
+        .settle("worker-1", &claim, "fail", json!({"reason": "no"}))
+        .await;
+    let open = board
+        .task("lead", json!({"channel": "build", "text": "open"}))
+        .await;
+    let head = board.head().await;
+    for bad in [
+        "",
+        "30",
+        "2027-01-06T00:00:00",
+        "2027-02-30T00:00:00Z",
+        "3651d",
+        "99999999999999999999d",
+        "9999-01-01T00:00:00Z",
+        "soon",
+        "-5m",
+        "1h30m",
+        "5\u{e9}",
+        "\u{ff15}m",
+    ] {
+        let answers = [
+            board
+                .post(
+                    "/tasks",
+                    Some("lead"),
+                    json!({"channel": "build", "text": "x", "not_before": bad}),
+                )
+                .await,
+            board
+                .post(
+                    "/tasks/batch",
+                    Some("lead"),
+                    json!({"channel": "build", "tasks": [{"text": "x", "not_before": bad}]}),
+                )
+                .await,
+            board
+                .act("lead", &open.id, "defer", json!({"not_before": bad}))
+                .await,
+            board
+                .act("lead", &failed.id, "reopen", json!({"not_before": bad}))
+                .await,
+        ];
+        for answer in answers {
+            let body = expect_error(answer, StatusCode::BAD_REQUEST, codes::INVALID_REQUEST).await;
+            assert!(body.error.next.unwrap().contains("30m"), "{bad}");
+        }
+    }
+    for bad in [0, 101] {
+        let one = board
+            .post(
+                "/tasks",
+                Some("lead"),
+                json!({"channel": "build", "text": "x", "max_attempts": bad}),
+            )
+            .await;
+        expect_error(one, StatusCode::BAD_REQUEST, codes::INVALID_REQUEST).await;
+        let batch = board
+            .post(
+                "/tasks/batch",
+                Some("lead"),
+                json!({"channel": "build", "tasks": [{"text": "x", "max_attempts": bad}]}),
+            )
+            .await;
+        expect_error(batch, StatusCode::BAD_REQUEST, codes::INVALID_REQUEST).await;
+    }
+    assert_eq!(board.head().await, head);
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn the_last_allowed_lease_to_run_out_blocks_the_task() {
+    let board = Board::start().await;
+    let task = board
+        .task(
+            "lead",
+            json!({"channel": "build", "text": "poison", "max_attempts": 2}),
+        )
+        .await;
+    let id = task.id.as_str();
+    assert_eq!(
+        (info(&task).attempts, info(&task).max_attempts),
+        (0, Some(2))
+    );
+
+    // A release does not count.
+    let claim = board.claim("worker-1", id).await;
+    let released = board.settle("worker-1", &claim, "release", json!({})).await;
+    assert_eq!(info(&released).attempts, 0);
+
+    let claim = board.claim("worker-1", id).await;
+    assert_eq!(board.run_out(&claim).await, ["task.expired"]);
+    let after = board.info(id).await;
+    assert_eq!((after.state.as_str(), after.attempts), ("ready", 1));
+
+    let claim = board.claim("worker-2", id).await;
+    assert_eq!(claim.epoch, 3);
+    assert_eq!(
+        board.run_out(&claim).await,
+        ["task.expired", "task.blocked"]
+    );
+    let blocked = board.show(id).await.task;
+    assert_eq!(blocked.labels[TASK_LABEL], "blocked");
+    assert_eq!(info(&blocked).attempts, 2);
+    assert_eq!(
+        info(&blocked).block_kind.as_deref(),
+        Some("attempts_exhausted")
+    );
+    assert_eq!(
+        info(&blocked).reason.as_deref(),
+        Some("2 claims ended with the lease running out")
+    );
+
+    // Unblocking allows exactly one more.
+    let unblocked = board.changed("lead", id, "unblock", json!({})).await;
+    assert_eq!((state(&unblocked), info(&unblocked).attempts), ("ready", 1));
+    let claim = board.claim("worker-1", id).await;
+    assert_eq!(claim.epoch, 4);
+    assert_eq!(
+        board.run_out(&claim).await,
+        ["task.expired", "task.blocked"]
+    );
+
+    // The creator's edit starts the count again; the task stays blocked.
+    board.edit("lead", id, "poison, fixed").await;
+    let edited = board.info(id).await;
+    assert_eq!((edited.state.as_str(), edited.attempts), ("blocked", 0));
+    board.changed("lead", id, "unblock", json!({})).await;
+    let claim = board.claim("worker-1", id).await;
+    assert_eq!(board.run_out(&claim).await, ["task.expired"]);
+
+    assert_eq!(board.info(id).await.epoch, 5);
+
+    // Someone else's edit does not: here the brief's author, who did not
+    // make it a task.
+    let posted = board
+        .post(
+            "/messages",
+            Some("ada"),
+            json!({"channel": "work", "text": "Please fix the build"}),
+        )
+        .await;
+    let root: openboard_api::PostMessageResponse = posted.json().await.unwrap();
+    let id = root.message.id.as_str();
+    board
+        .task("lead", json!({"thread_id": id, "max_attempts": 3}))
+        .await;
+    let claim = board.claim("worker-1", id).await;
+    board.run_out(&claim).await;
+    board
+        .edit("ada", id, "Please fix the build, meddled with")
+        .await;
+    let meddled = board.info(id).await;
+    assert_eq!((meddled.state.as_str(), meddled.attempts), ("blocked", 1));
+    assert_eq!(meddled.block_kind.as_deref(), Some("brief_edited"));
+    let dir = board.stop().await;
+    assert!(verify_log(&dir.path().join("data")).unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn without_a_cap_a_task_is_ready_after_every_expiry() {
+    let board = Board::start().await;
+    let task = board
+        .task("lead", json!({"channel": "build", "text": "t"}))
+        .await;
+    for attempt in 1..=3 {
+        let claim = board.claim("worker-1", &task.id).await;
+        assert_eq!(board.run_out(&claim).await, ["task.expired"]);
+        let after = board.info(&task.id).await;
+        assert_eq!((after.state.as_str(), after.attempts), ("ready", attempt));
+        assert_eq!(after.max_attempts, None);
+    }
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn a_claim_that_finds_nothing_still_wakes_others_for_what_it_swept() {
+    let board = Arc::new(Board::start().await);
+    let response = board
+        .post(
+            "/tasks",
+            Some("lead"),
+            json!({"channel": "build", "text": "t", "labels": {"k": "a"}, "claim": true}),
+        )
+        .await;
+    let made: CreateTaskResponse = response.json().await.unwrap();
+    let waiter = {
+        let board = Arc::clone(&board);
+        tokio::spawn(async move {
+            board
+                .claim_ready(
+                    "worker-1",
+                    json!({"channel": "build", "labels": ["k=a"], "wait": 20}),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The upkeep sweeps twice a second; the claim below usually comes first.
+    // Several rounds would be needed to lose to it every time.
+    board.move_to_the_past("lease_until_ms", &made.task.id);
+    let freed = std::time::Instant::now();
+    let none = board
+        .claim_ready("worker-2", json!({"channel": "build", "labels": ["k=b"]}))
+        .await;
+    assert!(none.is_none());
+    let claim = waiter.await.unwrap().expect("woken by the other's sweep");
+    // A waiter nobody tells tries once more only when its wait ends.
+    assert!(freed.elapsed() < Duration::from_secs(10));
+    assert_eq!(claim.task.id, made.task.id);
+    let board = Arc::into_inner(board).unwrap();
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn upgrading_from_schema_15_keeps_tasks() {
+    let board = Board::start().await;
+    let task = board
+        .task("lead", json!({"channel": "build", "text": "old"}))
+        .await;
+    let claim = board.claim("worker-1", &task.id).await;
+    let dir = board.stop().await;
+    rusqlite::Connection::open(dir.path().join("data/openboard.db"))
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX tasks_by_not_before;
+             ALTER TABLE tasks DROP COLUMN not_before_ms;
+             ALTER TABLE tasks DROP COLUMN max_attempts;
+             ALTER TABLE tasks DROP COLUMN attempts;
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+    let board = Board::open(dir, None).await;
+    let version: i64 = board
+        .db()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 16);
+    let kept = board.info(&task.id).await;
+    assert_eq!((kept.state.as_str(), kept.epoch), ("claimed", 1));
+    assert_eq!((kept.attempts, kept.max_attempts), (0, None));
+    assert_eq!(kept.not_before, None);
+    let done = board
+        .settle("worker-1", &claim, "complete", json!({}))
+        .await;
+    assert_eq!(state(&done), "completed");
     board.stop().await;
 }

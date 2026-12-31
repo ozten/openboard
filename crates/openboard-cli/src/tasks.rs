@@ -14,8 +14,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use openboard_api::tasks::{
-    actions, states, BatchTask, Claim, ClaimReadyRequest, CreateTaskRequest, CreateTasksRequest,
-    NeedRef, TaskActionRequest, TaskResponse, TaskView, TasksQuery, Warning, MAX_TASKS_PER_BATCH,
+    actions, states, waiting, BatchTask, Claim, ClaimReadyRequest, CreateTaskRequest,
+    CreateTasksRequest, NeedRef, TaskActionRequest, TaskResponse, TaskView, TasksQuery, Warning,
+    MAX_TASKS_PER_BATCH,
 };
 use openboard_api::{codes as api_codes, Message, MAX_WAIT_SECS};
 use serde::{Deserialize, Serialize};
@@ -322,13 +323,19 @@ pub async fn run(ctx: &Ctx<'_>, args: &TasksArgs, input: CreateInput) -> Result<
             .await
         }
         Some(TasksCommand::Reopen(a)) => {
-            change(
-                ctx,
-                &id(&a.id)?,
-                actions::REOPEN,
-                &TaskActionRequest::default(),
-            )
-            .await
+            let request = TaskActionRequest {
+                not_before: a.not_before.clone(),
+                ..TaskActionRequest::default()
+            };
+            change(ctx, &id(&a.id)?, actions::REOPEN, &request).await
+        }
+        Some(TasksCommand::Defer(a)) => {
+            let request = TaskActionRequest {
+                not_before: a.when.clone(),
+                clear: a.clear,
+                ..TaskActionRequest::default()
+            };
+            change(ctx, &id(&a.id)?, actions::DEFER, &request).await
         }
         Some(TasksCommand::Assign(a)) => {
             let request = TaskActionRequest {
@@ -415,7 +422,8 @@ async fn create(ctx: &Ctx<'_>, args: &TaskCreateArgs, input: CreateInput) -> Res
                 .next(
                     "write the plan as [{\"key\": \"fix\", \"text\": \"...\", \"labels\": {...}, \
                      \"needs\": [{\"key\": \"...\"}], \"requires\": [\"coding\"], \"prefers\": [...], \
-                     \"for\": \"profile\"}]; any other field is refused",
+                     \"for\": \"profile\", \"not_before\": \"30m\", \"max_attempts\": 3}]; any other field \
+                     is refused",
                 )
             })?;
             for entry in &mut plan {
@@ -437,6 +445,8 @@ async fn create(ctx: &Ctx<'_>, args: &TaskCreateArgs, input: CreateInput) -> Res
                 requires: args.requires.clone(),
                 prefers: args.prefers.clone(),
                 assignee: args.assignee.clone(),
+                not_before: args.not_before.clone(),
+                max_attempts: args.max_attempts,
                 claim: args.claim,
                 lease_secs: lease_secs(args.lease),
                 idempotency_key: args.key.clone(),
@@ -453,6 +463,8 @@ async fn create(ctx: &Ctx<'_>, args: &TaskCreateArgs, input: CreateInput) -> Res
                 requires: args.requires.clone(),
                 prefers: args.prefers.clone(),
                 assignee: args.assignee.clone(),
+                not_before: args.not_before.clone(),
+                max_attempts: args.max_attempts,
                 claim: args.claim,
                 lease_secs: lease_secs(args.lease),
                 idempotency_key: args.key.clone(),
@@ -1207,6 +1219,11 @@ fn task_line(root: &Message, replies: u64) -> String {
         if !task.needs.is_empty() {
             line.push_str(&format!("  needs {}", task.needs.len()));
         }
+        if let Some(at) = &task.not_before {
+            if task.waiting_for.iter().any(|what| what == waiting::TIME) {
+                line.push_str(&format!("  until {}", render::safe(at)));
+            }
+        }
         if !task.requires.is_empty() {
             line.push_str(&format!("  requires {}", requirements(&task.requires)));
         }
@@ -1257,6 +1274,26 @@ fn task_facts(message: &Message) -> Vec<String> {
     }
     if !task.needs.is_empty() {
         facts.push(format!("needs: {}", render::safe(&task.needs.join(", "))));
+    }
+    if !task.waiting_for.is_empty() {
+        facts.push(format!(
+            "waiting for: {}",
+            render::safe(&task.waiting_for.join(", "))
+        ));
+    }
+    if let Some(at) = &task.not_before {
+        if !states::is_finished(&task.state) {
+            facts.push(format!("not before: {}", render::safe(at)));
+        }
+    }
+    if task.attempts > 0 || task.max_attempts.is_some() {
+        let of = task
+            .max_attempts
+            .map_or_else(String::new, |max| format!(" of {max}"));
+        facts.push(format!(
+            "attempts: {}{of} ended by the lease running out",
+            task.attempts
+        ));
     }
     if !task.requires.is_empty() {
         facts.push(format!("requires: {}", requirements(&task.requires)));
@@ -1357,6 +1394,7 @@ fn changed(response: &TaskResponse, action: &str) -> String {
         actions::REOPEN => "reopened",
         actions::ASSIGN => "assigned",
         actions::NEEDS => "changed the needs of",
+        actions::DEFER => "rescheduled",
         actions::CANCEL => "canceled",
         other => other,
     };

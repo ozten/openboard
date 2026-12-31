@@ -380,6 +380,10 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
          ALTER TABLE invites DROP COLUMN signin_issuer;
          DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
          ALTER TABLE grants DROP COLUMN replaces;
+         DROP INDEX tasks_by_not_before;
+         ALTER TABLE tasks DROP COLUMN not_before_ms;
+         ALTER TABLE tasks DROP COLUMN max_attempts;
+         ALTER TABLE tasks DROP COLUMN attempts;
          PRAGMA user_version = 6;",
     )
     .unwrap();
@@ -459,6 +463,10 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
          ALTER TABLE invites DROP COLUMN signin_issuer;
          DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
          ALTER TABLE grants DROP COLUMN replaces;
+         DROP INDEX tasks_by_not_before;
+         ALTER TABLE tasks DROP COLUMN not_before_ms;
+         ALTER TABLE tasks DROP COLUMN max_attempts;
+         ALTER TABLE tasks DROP COLUMN attempts;
          PRAGMA user_version = 7;",
     )
     .unwrap();
@@ -1249,6 +1257,10 @@ async fn upgrading_from_schema_12_adds_providers() {
          ALTER TABLE invites DROP COLUMN signin_issuer;
          DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
          ALTER TABLE grants DROP COLUMN replaces;
+         DROP INDEX tasks_by_not_before;
+         ALTER TABLE tasks DROP COLUMN not_before_ms;
+         ALTER TABLE tasks DROP COLUMN max_attempts;
+         ALTER TABLE tasks DROP COLUMN attempts;
          PRAGMA user_version = 12;",
     )
     .unwrap();

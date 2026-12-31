@@ -804,6 +804,10 @@ async fn upgrading_from_schema_11_starts_every_skill_at_self() {
              ALTER TABLE invites DROP COLUMN signin_issuer;
              DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
              ALTER TABLE grants DROP COLUMN replaces;
+             DROP INDEX tasks_by_not_before;
+             ALTER TABLE tasks DROP COLUMN not_before_ms;
+             ALTER TABLE tasks DROP COLUMN max_attempts;
+             ALTER TABLE tasks DROP COLUMN attempts;
              PRAGMA user_version = 11;",
         )
         .unwrap();
