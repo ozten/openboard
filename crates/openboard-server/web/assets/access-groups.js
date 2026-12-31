@@ -30,7 +30,7 @@ export const PRESETS = [
 ];
 
 const GROUPS = { people: "All people", agents: "All agents", services: "All services", everyone: "Everyone" };
-const GROUP_OF = { person: "people", agent: "agents", service: "services" };
+export const GROUP_OF = { person: "people", agent: "agents", service: "services" };
 
 export function verbList(text) {
   if (text === "none") {

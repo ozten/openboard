@@ -50,7 +50,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -808,6 +808,9 @@ impl Store {
         }
         if version < 13 {
             tx.execute_batch(signin::MIGRATE_V12_TO_V13)?;
+        }
+        if version < 14 {
+            tx.execute_batch(grants::MIGRATE_V13_TO_V14)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;

@@ -32,6 +32,13 @@ export function h(tag, props, ...children) {
   return element;
 }
 
+/** Sets the text only if it differs, so that a live region stays quiet. */
+export function setText(element, text) {
+  if (element.textContent !== text) {
+    element.textContent = text;
+  }
+}
+
 /**
  * Runs `rebuild`, which replaces nodes inside `container`, and afterwards
  * puts keyboard focus back on the element carrying the same `data-fk` key
