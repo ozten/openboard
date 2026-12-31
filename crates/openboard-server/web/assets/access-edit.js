@@ -6,7 +6,7 @@ import { clearError, showError } from "./forms.js";
 
 const PREVIEW_DELAY_MS = 300;
 const CHANGED = "That grant changed meanwhile. The list shows how it stands now.";
-const UNSURE = "The board did not confirm the change. Check the list before you try again.";
+export const UNSURE = "The board did not confirm the change. Check the list before you try again.";
 const NAME_FIELD = "access-board-name";
 const NAME_WARNINGS = "access-board-warnings";
 const MEANWHILE = "Access changed while you were confirming.";
@@ -104,7 +104,7 @@ function effectParts(operation, preview) {
  * it. `reload` reads the grants again and says whether it could, `redraw`
  * rebuilds the list, and `onSaved` hears of each change made.
  */
-export function createGrantEditor({ getBoard, getGrants, getNames, reload, redraw, onSaved }) {
+export function createGrantEditor({ getBoard, getGrants, getNames, invites, reload, redraw, onSaved }) {
   const byId = (id) => document.getElementById(id);
   const el = {
     title: byId("threads-title"),
@@ -303,10 +303,32 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     form.key = null;
     form.preview = null;
     form.operation = null;
+    saveAs(false);
     el.effect.replaceChildren();
     clearError(el.error);
     unconfirm();
     el.save.disabled = true;
+  }
+
+  function saveAs(inviting) {
+    form.inviting = inviting;
+    el.save.textContent = inviting ? "Invite" : "Save";
+  }
+
+  /** The form stands ready to invite the name that nobody has. */
+  function offerInvite(operation, { ready, parts }) {
+    saveAs(true);
+    form.key = JSON.stringify(operation);
+    form.operation = operation;
+    el.effect.replaceChildren(...parts);
+    if (form.key !== failed) {
+      clearError(el.unsure);
+    }
+    if (ready) {
+      release();
+    } else {
+      form.held = false;
+    }
   }
 
   const confirmButtons = () => [el.save, ...el.confirm.querySelectorAll("button.danger")];
@@ -356,6 +378,11 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
         return;
       }
       forget();
+      const offer = operation.add && error.code === "not_found" && invites.offer(operation.add, getGrants());
+      if (offer) {
+        offerInvite(operation, offer);
+        return;
+      }
       // A refusal would be the same again; only a passing failure is retried.
       form.key = error.transient ? null : JSON.stringify(operation);
       showError(el.error, error);
@@ -373,6 +400,7 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
         confirmName().value = "";
       }
     }
+    saveAs(false);
     form.shown = shown;
     form.preview = answer;
     form.operation = operation;
@@ -454,19 +482,22 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       confirmName()?.focus();
       return;
     }
-    if (warningTexts(form.preview).length > 0 && !confirmed) {
+    const { inviting } = form;
+    if (!inviting && warningTexts(form.preview).length > 0 && !confirmed) {
       return askAgain();
     }
     const field = confirmed && confirmName();
-    const condition = conditionFor(form.preview, Boolean(field) && namesBoard(field.value, getBoard()));
+    const named = Boolean(field) && namesBoard(field.value, getBoard());
+    const condition = !inviting && conditionFor(form.preview, named);
     const current = visit;
     const target = operation.add || form.grant;
     const buttons = el.form.querySelectorAll("button");
     busy = true;
     buttons.forEach((button) => (button.disabled = true));
     clearError(el.unsure);
+    let made;
     try {
-      await save(getBoard(), operation, condition);
+      made = await (inviting ? invites.create(operation.add) : save(getBoard(), operation, condition));
     } catch (error) {
       if (current !== visit) {
         return;
@@ -487,12 +518,21 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       }
       if (!error.transient) {
         showError(el.error, error);
+        if (inviting) {
+          form.key = JSON.stringify(operation);
+        }
+        if (error.code === "already_invited") {
+          await invites.read();
+        }
         return;
       }
       unsure = true;
       failed = JSON.stringify(operation);
       showError(el.unsure, { message: UNSURE, next: error.message });
       el.heading.focus();
+      if (inviting) {
+        await invites.read();
+      }
       await reload();
       return;
     }
@@ -500,6 +540,13 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
       return;
     }
     buttons.forEach((button) => (button.disabled = false));
+    if (inviting) {
+      reset();
+      redraw();
+      invites.invited(made);
+      await reload();
+      return;
+    }
     await finished(grantKey("change", target));
   }
 
@@ -770,5 +817,5 @@ export function createGrantEditor({ getBoard, getGrants, getNames, reload, redra
     }
   });
 
-  return { openForm, openRemoval, removalParts, listRead, reset };
+  return { openForm, openRemoval, removalParts, listRead, reset, previewAgain: () => update(true) };
 }

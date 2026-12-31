@@ -1613,7 +1613,8 @@ textarea {
   font-weight: 600;
 }
 
-.access-edit {
+.access-edit,
+.access-invited {
   display: flex;
   flex-direction: column;
   gap: 0.625rem;
@@ -1621,6 +1622,16 @@ textarea {
   padding: 0.75rem;
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+.access-invited {
+  margin-bottom: 0.75rem;
+}
+
+.access-edit .access-answer ul {
+  margin: 0;
+  padding-left: 1.25rem;
+  list-style: disc;
 }
 
 .access-edit select,
@@ -1737,6 +1748,10 @@ textarea {
 }
 
 @media (max-width: 599px) {
+  .access-invited textarea {
+    min-height: 11rem;
+  }
+
   .access-fields {
     flex-direction: column;
     align-items: stretch;

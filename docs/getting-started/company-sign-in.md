@@ -122,8 +122,9 @@ openboard admin people-policy --manager-invites okta \
 ```
 
 Run it without `--yes` first to see who could invite and what an invited person
-would get. The page where managers invite comes in a later change. The rules
-are in [Inviting people](../permissions.md#inviting-people).
+would get. A manager then invites from **Access** on the board's page: **Give
+access**, the person's email address, **Invite**. The rules are in
+[Inviting people](../permissions.md#inviting-people).
 
 ## When someone leaves
 

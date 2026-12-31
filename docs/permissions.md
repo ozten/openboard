@@ -501,8 +501,7 @@ grants, `explain --for` or assignees. Mentions without an address, such as
 ## Inviting people
 
 A board's manager can invite a new person to the server. They then sign in
-through [company sign-in](getting-started/company-sign-in.md). The page for
-this comes in a later change; the server's rules and routes are here.
+through [company sign-in](getting-started/company-sign-in.md).
 
 An invite is a note. It makes no account and no grant until the first sign-in,
 and the manager gets no sign-in link.
@@ -528,6 +527,17 @@ setting.
 The setting and each invite keep the provider's issuer. Removing the provider
 turns the setting off, and a provider added later under the same name does not
 take it over.
+
+### Inviting from the Access page
+
+In **Access**, select **Give access**, type the person's email address and
+choose where, what and until when. If nobody has that address and you may
+invite, the form says so and the button reads **Invite**. The board sends no
+email: copy the message the page shows and send it yourself. It holds no secret.
+
+**Open invites** lists who is invited, with what, by whom and until when.
+Anyone who manages the whole board can select **Cancel invite**. A person who
+has signed in leaves the list the next time the page reads the access again.
 
 ### Who may invite, whom, and with what
 
