@@ -105,7 +105,7 @@ pub(super) fn network_issuer(
 }
 
 /// The caller as the store checks a grant change on `board`.
-fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
+pub(super) fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
     let authority = caller
         .authority
         .as_ref()
@@ -120,7 +120,7 @@ fn issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
 
 /// A grant change through a derived token is refused before anything else
 /// is looked at (A10).
-fn changing_issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
+pub(super) fn changing_issuer(caller: &Caller, board: &str) -> ApiResult<IssuerSpec> {
     let issuer = issuer(caller, board)?;
     if issuer.derived {
         return Err(

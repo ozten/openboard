@@ -375,7 +375,7 @@ async fn upgrading_does_not_restore_expired_or_revoked_invites() {
          ALTER TABLE credentials DROP COLUMN owned;
          ALTER TABLE credentials DROP COLUMN session_id;
          ALTER TABLE invites DROP COLUMN session_id;
-         DROP TABLE signin_providers; DROP TABLE signin_prelinks;
+         DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
          DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
@@ -454,7 +454,7 @@ async fn upgrading_keeps_github_links_and_their_revocation() {
           WHERE handle_key = 'linked@example.com';
          INSERT INTO github_people SELECT id, '43', 0 FROM principals
           WHERE handle_key = 'revoked@example.com';
-         DROP TABLE signin_providers; DROP TABLE signin_prelinks;
+         DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
          DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
@@ -1244,7 +1244,7 @@ async fn upgrading_from_schema_12_adds_providers() {
     drop(openboard_server::bind(config(dir.path())).await.unwrap());
     let conn = rusqlite::Connection::open(dir.path().join(openboard_server::DB_FILE_NAME)).unwrap();
     conn.execute_batch(
-        "DROP TABLE signin_providers; DROP TABLE signin_prelinks;
+        "DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers; DROP TABLE signin_prelinks;
          ALTER TABLE credentials DROP COLUMN signin_issuer;
          ALTER TABLE invites DROP COLUMN signin_issuer;
          DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;

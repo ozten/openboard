@@ -40,6 +40,8 @@ pub struct Limits {
     /// minute. Addresses a text mentions are counted apart, to the same
     /// number.
     pub unknown_names: u32,
+    /// Invites one person may try to make in an hour, over all boards.
+    pub person_invite_tries_per_hour: u32,
     /// Long-polls plus event streams one credential may hold open at once.
     pub max_waiters: u32,
     /// The longest a long-poll or event stream goes without re-reading its
@@ -114,6 +116,7 @@ impl Default for Limits {
             joins_per_minute: 10,
             auth_failures_per_minute: 30,
             unknown_names: 30,
+            person_invite_tries_per_hour: 10,
             max_waiters: 32,
             credential_recheck: Duration::from_secs(5),
             last_used_interval: Duration::from_secs(60),
@@ -187,6 +190,7 @@ impl Hit {
 
 pub(crate) struct RateTable<K> {
     max_keys: usize,
+    window: Duration,
     slots: Mutex<HashMap<K, Slot>>,
 }
 
@@ -195,9 +199,17 @@ impl<K: Hash + Eq> RateTable<K> {
         Self::with_capacity(MAX_KEYS)
     }
 
+    pub(crate) fn every(window: Duration) -> Self {
+        Self {
+            window,
+            ..Self::new()
+        }
+    }
+
     fn with_capacity(max_keys: usize) -> Self {
         Self {
             max_keys,
+            window: WINDOW,
             slots: Mutex::new(HashMap::new()),
         }
     }
@@ -213,12 +225,12 @@ impl<K: Hash + Eq> RateTable<K> {
             .slots
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let fresh = |slot: &Slot| now.duration_since(slot.started) < WINDOW;
+        let fresh = |slot: &Slot| now.duration_since(slot.started) < self.window;
         if !slots.contains_key(&key) && slots.len() >= self.max_keys {
             slots.retain(|_, slot| fresh(slot));
             if slots.len() >= self.max_keys {
                 return Hit::Limited {
-                    retry_after: WINDOW.as_secs(),
+                    retry_after: self.window.as_secs(),
                     first: false,
                 };
             }
@@ -237,7 +249,7 @@ impl<K: Hash + Eq> RateTable<K> {
         if slot.count <= limit {
             Hit::Allowed
         } else {
-            let left = WINDOW.saturating_sub(now.duration_since(slot.started));
+            let left = self.window.saturating_sub(now.duration_since(slot.started));
             Hit::Limited {
                 retry_after: left.as_secs_f64().ceil().max(1.0) as u64,
                 first: slot.count == limit.saturating_add(1),

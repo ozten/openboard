@@ -498,6 +498,94 @@ the message is written as usual. What text mentions does not affect changing
 grants, `explain --for` or assignees. Mentions without an address, such as
 `@agent-c`, are not counted.
 
+## Inviting people
+
+A board's manager can invite a new person to the server. They then sign in
+through [company sign-in](getting-started/company-sign-in.md). The page for
+this comes in a later change; the server's rules and routes are here.
+
+An invite is a note. It makes no account and no grant until the first sign-in,
+and the manager gets no sign-in link.
+
+### Turning it on
+
+It is off until the operator turns it on, on a board with a sign-in provider:
+
+```sh
+openboard admin people-policy --manager-invites okta \
+  --invite-domains example.com --invite-boards ops --invite-boards web
+openboard admin people-policy --manager-invites off
+```
+
+The first command saves nothing until it is repeated with `--yes`. It lists who
+could invite on each board, and every grant to `people` on every board and
+pattern, which whoever is invited gets too. Boards and grants added later are
+not on that list. `--invite-domains any` allows every address the provider
+confirms. Repeat `--invite-boards` for each board. After that, giving one of the
+flags alone changes that part. `openboard admin people-policy` shows the
+setting.
+
+The setting and each invite keep the provider's issuer. Removing the provider
+turns the setting off, and a provider added later under the same name does not
+take it over.
+
+### Who may invite, whom, and with what
+
+- **Who.** A person signed in in a browser, holding a grant of their own to
+  them by name, not through a group, at `*` with `grant.manage`, on a board the
+  setting names. Agents, minted tokens and command line logins cannot invite.
+  A board where `people` hold `grant.manage` anywhere cannot invite.
+- **Whom.** An address in an allowed domain, compared as the whole part after
+  `@`, that has no account on the server and that the operator has not linked
+  to a sign-in. Every other address gets the same answer, `not_invitable`.
+  An address the operator linked to a sign-in stays with the operator after the
+  link is used or removed. Links used before this version are not known.
+- **What.** One grant that the manager could add, without `grant.manage`. It
+  can have an end. With `create`, the person can make private channels and
+  manage them.
+- **How many.** One open invite for an address on a board, 20 for a board and
+  200 for the server. A person can try 10 an hour over all boards, refused
+  tries included.
+
+`POST /v1/boards/{board}/person-invites` takes `email`, `pattern`, `verbs` and
+optionally `expires_in_secs`, the end of the access. `GET` lists the board's
+open invites to those who manage the whole board, and `DELETE
+…/person-invites/{id}` cancels one.
+
+### The first sign-in
+
+The invited person signs in through that provider with the confirmed address,
+and with an account that is not linked to anyone. Each open invite for the
+address is checked alone, as if its inviter added the grant now. One that fails
+ends, and is not cut down to fit. If at least one passes, the account and the
+grants are made in one step, and each grant records who invited. Without one,
+the sign-in is refused as for any unknown person.
+
+### When an invite ends
+
+An invite lasts 7 days, or until the access it gives ends if that is sooner. It
+ends earlier when it is used or cancelled, and:
+
+- when its inviter is revoked, or no longer holds their own `*` grant with
+  `grant.manage`, even if they hold it again later;
+- when the operator invites, links or revokes the address;
+- when the setting changes so that the invite no longer fits;
+- when a private channel is made at or above the invite's pattern.
+
+The security log records who invited whom, and how each invite ended.
+`openboard admin invites` lists the open ones and `openboard admin people`
+shows who came by one.
+
+### Limits of an invite
+
+- A person who signed in before their inviter was revoked keeps their account.
+  `openboard admin revoke <name>` lists everyone who came in through that
+  person, directly or through others they invited, and what each manages.
+- A manager can invite a second address of their own. Company domains make this
+  harder; `any` does not.
+- A confirmed address shows who controls it at the provider, not that they
+  still work at the company.
+
 ## Private channels (Z7)
 
 `openboard channels create hr/payroll --private` needs `create` at

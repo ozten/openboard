@@ -838,7 +838,7 @@ async fn upgrading_records_the_agents_that_have_tokens() {
              DROP TABLE agent_skills;
              DROP TABLE task_skills;
              ALTER TABLE principals DROP COLUMN contact;
-             DROP TABLE signin_providers;
+             DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
              ALTER TABLE invites DROP COLUMN signin_issuer;

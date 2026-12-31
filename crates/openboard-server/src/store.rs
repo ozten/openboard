@@ -34,6 +34,7 @@ use crate::Mode;
 
 pub mod grants;
 pub(crate) mod manifests;
+pub(crate) mod person_invites;
 mod presence;
 pub(crate) mod signin;
 pub(crate) mod skills;
@@ -50,7 +51,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 14;
+pub(crate) const SCHEMA_VERSION: i64 = 15;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -484,6 +485,7 @@ pub(crate) enum StoreError {
     DataDirInUse,
     Sqlite(rusqlite::Error),
     Other(String),
+    Invite(person_invites::InviteFailure),
 }
 
 impl fmt::Display for StoreError {
@@ -508,6 +510,7 @@ impl fmt::Display for StoreError {
             StoreError::DataDirInUse => f.write_str("the data directory is in use"),
             StoreError::Sqlite(error) => write!(f, "sqlite: {error}"),
             StoreError::Other(detail) => f.write_str(detail),
+            StoreError::Invite(error) => write!(f, "invite: {error:?}"),
         }
     }
 }
@@ -820,6 +823,9 @@ impl Store {
         }
         if version < 14 {
             tx.execute_batch(grants::MIGRATE_V13_TO_V14)?;
+        }
+        if version < 15 {
+            tx.execute_batch(person_invites::MIGRATE_V14_TO_V15)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1452,6 +1458,7 @@ impl Store {
         let me = crate::grants::Grantee::Principal(principal_id);
         let mut given = Vec::new();
         for (board_id, name) in boards {
+            person_invites::end_lapsed(&tx, board_id, grants::OPERATOR, now_ms())?;
             let already = held.iter().any(|stored| {
                 stored.board == name
                     && stored.grant.grantee == me
@@ -1471,6 +1478,7 @@ impl Store {
                 )?;
                 given.push(name);
             }
+            person_invites::end_lapsed(&tx, board_id, grants::OPERATOR, now_ms())?;
         }
         let _ = handle;
         tx.commit()?;

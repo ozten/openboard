@@ -1347,6 +1347,10 @@ grants as they are. A server started with `serve --admin NAME` gives NAME
 `all` on every board at each start, also after a revoke: drop the flag from
 the service first.
 
+A person's revocation also ends the invites they made from the web page, and
+lists everyone who came in through them. An address with only an open invite
+is accepted, and ends it.
+
 A running board refuses the revoked token or session on its next request and
 ends its open `wait`, `tail` and live page updates within a few seconds.
 
@@ -1427,7 +1431,7 @@ Examples:
   openboard admin access closed --data-dir ./board-data")]
     Access(AdminAccessArgs),
 
-    /// Show or set the limits on people's agents and CLI logins
+    /// Show or set the limits on people's agents and CLI logins, and who managers may invite
     #[command(after_help = "\
 An agent token a person mints belongs to the person, not to their login: it
 goes on after they sign out, until it expires or you revoke it or the person.
@@ -1439,8 +1443,18 @@ A person's CLI login is the person: whatever uses it appears as them. With
 nothing else, so a message marked `person` was sent from a browser session.
 That is not proof that a person wrote it.
 
+--manager-invites lets a person with their own grant to manage a whole board
+invite people to it from the web page. They sign in through the provider you
+name, with an address in one of --invite-domains, on the boards in
+--invite-boards. Without --yes nothing is saved: it lists who could invite and
+what all people have access to. `off` is saved at once. Saving ends the open
+invites that no longer fit.
+
 Examples:
   openboard admin people-policy --data-dir ./board-data
+  openboard admin people-policy --manager-invites okta --invite-domains example.com \\
+      --invite-boards ops --invite-boards web --yes --data-dir ./board-data
+  openboard admin people-policy --manager-invites off --data-dir ./board-data
   openboard admin people-policy --agent-ttl-max 7d --data-dir ./board-data
   openboard admin people-policy --cli-login agents-only --data-dir ./board-data")]
     PeoplePolicy(AdminPeoplePolicyArgs),
@@ -1847,6 +1861,18 @@ pub struct AdminPeoplePolicyArgs {
     /// What a person's CLI login may do
     #[arg(long, value_name = "ACCESS", value_parser = ["full", "agents-only"])]
     pub cli_login: Option<String>,
+    /// Let board managers invite people who sign in through this provider, or `off`
+    #[arg(long, value_name = "PROVIDER|off", conflicts_with_all = ["agent_ttl_max", "cli_login"])]
+    pub manager_invites: Option<String>,
+    /// The email domains that may be invited, comma-separated, or `any`
+    #[arg(long, value_name = "DOMAINS", value_delimiter = ',', conflicts_with_all = ["agent_ttl_max", "cli_login"])]
+    pub invite_domains: Option<Vec<String>>,
+    /// A board that may invite; repeat it for more than one
+    #[arg(long, value_name = "BOARD", conflicts_with_all = ["agent_ttl_max", "cli_login"])]
+    pub invite_boards: Option<Vec<String>>,
+    /// Save the change of who managers may invite
+    #[arg(long)]
+    pub yes: bool,
     #[command(flatten)]
     pub data: DataDirArgs,
 }

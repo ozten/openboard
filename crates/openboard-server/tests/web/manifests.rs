@@ -670,7 +670,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
              DROP TABLE agent_skills;
              DROP TABLE task_skills;
              ALTER TABLE principals DROP COLUMN contact;
-             DROP TABLE signin_providers;
+             DROP TABLE person_invites; DROP TABLE signin_linked_addresses; DROP TABLE signin_providers;
              DROP TABLE signin_prelinks;
              ALTER TABLE credentials DROP COLUMN signin_issuer;
              ALTER TABLE invites DROP COLUMN signin_issuer;
@@ -694,7 +694,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
     assert_eq!(invite.contact, None);
 
     let board = Net::start_in(dir).await;
-    assert_eq!(board.count("PRAGMA user_version"), 14);
+    assert_eq!(board.count("PRAGMA user_version"), 15);
     let ada = board.sign_in(ADA).await;
     let again = board.mint_as(&ada, request("general", "worker")).await;
     assert_eq!(
