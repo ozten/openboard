@@ -676,6 +676,10 @@ async fn upgrading_from_schema_10_keeps_agents() {
              ALTER TABLE invites DROP COLUMN signin_issuer;
              DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
              ALTER TABLE grants DROP COLUMN replaces;
+             DROP INDEX tasks_by_not_before;
+             ALTER TABLE tasks DROP COLUMN not_before_ms;
+             ALTER TABLE tasks DROP COLUMN max_attempts;
+             ALTER TABLE tasks DROP COLUMN attempts;
              PRAGMA user_version = 10;",
         )
         .unwrap();
@@ -694,7 +698,7 @@ async fn upgrading_from_schema_10_keeps_agents() {
     assert_eq!(invite.contact, None);
 
     let board = Net::start_in(dir).await;
-    assert_eq!(board.count("PRAGMA user_version"), 15);
+    assert_eq!(board.count("PRAGMA user_version"), 16);
     let ada = board.sign_in(ADA).await;
     let again = board.mint_as(&ada, request("general", "worker")).await;
     assert_eq!(

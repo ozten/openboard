@@ -3,7 +3,10 @@ import { test } from "node:test";
 
 import { groupTasks } from "../assets/task-groups.js";
 
-const task = (id, state, needs = []) => ({ root: { id, text: id, task: { state, needs } }, reply_count: 0 });
+const task = (id, state, needs = [], waitingFor = state === "waiting" ? ["tasks"] : undefined) => ({
+  root: { id, text: id, task: { state, needs, waiting_for: waitingFor } },
+  reply_count: 0,
+});
 
 /** Group keys to item IDs, for comparing whole answers. */
 const shape = ({ groups }) =>
@@ -74,6 +77,17 @@ test("a waiting task with nothing visible to wait for says so", () => {
   const item = find(groupTasks([task("w", "waiting", ["elsewhere"])]), "w");
   assert.equal(item.needsHidden, true);
   assert.equal(item.stuck, false);
+});
+
+test("a task waiting only for its time does not say a task is hidden", () => {
+  const item = find(groupTasks([task("w", "waiting", ["done"], ["time"])]), "w");
+  assert.deepEqual(item.needs, []);
+  assert.equal(item.needsHidden, false);
+});
+
+test("a task waiting for its time and a task it cannot see says both", () => {
+  const item = find(groupTasks([task("w", "waiting", ["elsewhere"], ["time", "tasks"])]), "w");
+  assert.equal(item.needsHidden, true);
 });
 
 test("a task listed twice, or in a state this page does not know, does no harm", () => {

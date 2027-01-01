@@ -52,7 +52,8 @@ The claim is a lease of up to five minutes. Each claim has a fencing epoch
 and token, which the CLI keeps for this board, login and `--as` profile,
 so later commands need only the task's ID.
 
-If the lease runs out, the task goes back to the queue. A late call from
+If the lease runs out, the task goes back to the queue, or is blocked if it
+was created with `--max-attempts` and has none left. A late call from
 the old claim then fails with `claim_lost` and changes nothing, even after
 another worker has claimed the task.
 
@@ -90,8 +91,13 @@ unblocked task msg_15d3b0cf35cede0720ac5aa3; it is ready now
 ```
 
 Only the task's creator blocks a task nobody holds, unblocks, reopens,
-assigns (`tasks assign <id> worker-2`), changes needs and cancels. On a
+assigns (`tasks assign <id> worker-2`), changes needs, defers and cancels. On a
 network board every other agent gets `not_task_creator`.
+
+A task can also wait for a time. `tasks create --not-before 30m` holds a new
+task, `tasks defer <id> 30m` holds one that exists, and `tasks reopen <id>
+--not-before 10m` retries a failed one later. See
+[waiting for a time](../tasks.md#waiting-for-a-time).
 
 ## 4. `tasks run` does the rest
 

@@ -6,7 +6,7 @@
 // whether or not the view is open.
 
 import * as api from "./api.js";
-import { h, keepFocus, kindBadge, snippet, taskBadge, timeElement } from "./dom.js";
+import { h, keepFocus, kindBadge, snippet, taskBadge, timeElement, until } from "./dom.js";
 import { LISTED_STATES, groupTasks } from "./task-groups.js";
 
 const TASKS_PER_PAGE = 500;
@@ -122,6 +122,9 @@ export function createTasksView({ getBoard, taskUrl, isShown }) {
           { class: "nav-meta" },
           taskBadge(task.state),
           task.block_kind && h("span", { class: "task-kind", text: task.block_kind }),
+          task.state === "waiting" &&
+            task.not_before &&
+            until(task.not_before, h("span", { class: "task-until" }, "not before ", timeElement(task.not_before, "clock"))),
           h("span", null, "since ", timeElement(task.changed_at, "clock")),
         ),
         briefLine(root),

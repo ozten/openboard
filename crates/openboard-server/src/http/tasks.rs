@@ -19,8 +19,8 @@ use openboard_api::tasks::{
     actions, BatchTask, Claim, ClaimReadyRequest, ClaimReadyResponse, CreateTaskRequest,
     CreateTaskResponse, CreateTasksRequest, CreateTasksResponse, NeedRef, TaskActionRequest,
     TaskList, TaskResponse, TaskView, TasksQuery, Warning, DEFAULT_TASKS_PER_PAGE,
-    MAX_BLOCK_KIND_LEN, MAX_CLAIM_FROM, MAX_CLAIM_LABELS, MAX_LEASE_SECS, MAX_SKILLS_PER_TASK,
-    MAX_TASKS_PER_BATCH, MAX_TASKS_PER_PAGE, MIN_LEASE_SECS,
+    MAX_BLOCK_KIND_LEN, MAX_CLAIM_FROM, MAX_CLAIM_LABELS, MAX_LEASE_SECS, MAX_MAX_ATTEMPTS,
+    MAX_SKILLS_PER_TASK, MAX_TASKS_PER_BATCH, MAX_TASKS_PER_PAGE, MIN_LEASE_SECS,
 };
 use openboard_api::{codes, Message, MAX_WAIT_SECS};
 use sha2::{Digest, Sha256};
@@ -42,9 +42,10 @@ use crate::presence::ListenKind;
 use crate::store::skills::{satisfied_by, TaskSkills};
 use crate::store::{
     event_cursor, parse_cursor, Act, AssigneeSpec, BatchEntry, BoardRef, Brief, ClaimOut,
-    ClaimProof, CreatorSel, LabelFilter, Need, NewTask, PostTarget, StoreError, TaskError,
-    TaskQuery, MAX_LABELS_PER_MESSAGE,
+    ClaimProof, CreatorSel, LabelFilter, Need, NewTask, PostTarget, Schedule, StoreError,
+    TaskError, TaskQuery, MAX_LABELS_PER_MESSAGE,
 };
+use crate::time::{ms_from_when, now_ms, rfc3339_from_ms};
 use crate::Mode;
 
 /// The error for a task created or claimed in an intake channel (S4).
@@ -73,11 +74,35 @@ pub(super) fn task_error(error: TaskError) -> AppError {
             "the task is kept for someone else",
         )
         .next("claim a task kept for you or for anyone; the creator can return it with `tasks assign <id> --pool`"),
-        TaskError::Waiting => AppError::new(
+        TaskError::Waiting {
+            not_before_ms: None,
+            ..
+        } => AppError::new(
             codes::TASK_WAITING,
             "the task needs tasks that have not completed",
         )
         .next("claim it once what it needs has completed; `openboard tasks show <id>` lists them"),
+        TaskError::Waiting {
+            not_before_ms: Some(at),
+            needs,
+        } => {
+            let and = if needs {
+                ", and it needs tasks that have not completed"
+            } else {
+                ""
+            };
+            AppError::new(
+                codes::TASK_WAITING,
+                format!(
+                    "the task is not to start before {}{and}",
+                    rfc3339_from_ms(at)
+                ),
+            )
+            .next(
+                "claim it after that, or wait with `openboard tasks claim --ready <channel> --wait \
+                 <duration>`; its creator can move the time with `openboard tasks defer <id> <when>`",
+            )
+        }
         TaskError::Blocked => AppError::new(codes::TASK_BLOCKED, "the task is blocked")
             .next("its creator unblocks it with `openboard tasks unblock <id>`"),
         TaskError::Finished => AppError::new(
@@ -189,6 +214,29 @@ fn lease_ms(lease_secs: Option<u64>) -> ApiResult<Option<i64>> {
             "a lease is {MIN_LEASE_SECS} to {MAX_LEASE_SECS} seconds"
         ))),
     }
+}
+
+/// Resolves a `not_before` as written, against the server's clock.
+fn parse_not_before(raw: &str) -> ApiResult<i64> {
+    ms_from_when(raw, now_ms()).map_err(|reason| {
+        AppError::invalid(format!("`not_before` {reason}")).next(
+            "give a duration from now such as `30m`, `2h` or `3d`, or a time such as \
+             `2027-01-06T09:00:00Z` or `2027-01-06T09:00:00+01:00`",
+        )
+    })
+}
+
+fn parse_schedule(not_before: Option<&str>, max_attempts: Option<u32>) -> ApiResult<Schedule> {
+    if max_attempts.is_some_and(|max| !(1..=MAX_MAX_ATTEMPTS).contains(&max)) {
+        return Err(
+            AppError::invalid(format!("`max_attempts` is 1 to {MAX_MAX_ATTEMPTS}"))
+                .next("leave it out for no limit"),
+        );
+    }
+    Ok(Schedule {
+        not_before_ms: not_before.map(parse_not_before).transpose()?,
+        max_attempts,
+    })
 }
 
 fn invalid_skills(message: impl Into<String>) -> AppError {
@@ -541,6 +589,7 @@ pub(super) async fn create_task(
         .map(parse_assignee)
         .transpose()?;
     let skills = parse_skills(&request.requires, &request.prefers)?;
+    let schedule = parse_schedule(request.not_before.as_deref(), request.max_attempts)?;
     let lease = lease_ms(request.lease_secs)?;
     let claim = request
         .claim
@@ -641,6 +690,7 @@ pub(super) async fn create_task(
                 needs: request.needs,
                 skills,
                 assignee,
+                schedule,
                 claim,
                 idempotency,
             };
@@ -720,6 +770,8 @@ pub(super) async fn create_tasks(
         requires,
         prefers,
         assignee,
+        not_before,
+        max_attempts,
     } in &request.tasks
     {
         state.check_text(text)?;
@@ -743,6 +795,7 @@ pub(super) async fn create_tasks(
             skills: parse_skills(requires, prefers)?,
             assignee: assignee.as_deref().map(parse_assignee).transpose()?,
             mentions: Default::default(),
+            schedule: parse_schedule(not_before.as_deref(), *max_attempts)?,
         });
     }
     let target = state
@@ -1014,7 +1067,7 @@ pub(super) async fn claim_ready(
                         Some(channel),
                     )
                 };
-                let claimed = state.store.claim_ready(
+                let (claimed, swept) = state.store.claim_ready(
                     &claim_on,
                     &by_now,
                     &channel_now,
@@ -1026,7 +1079,7 @@ pub(super) async fn claim_ready(
                     local,
                 )?;
                 let head = state.store.head(claim_on.id)?;
-                if let Some(seq) = claimed.as_ref().and_then(|claim| claim.seq) {
+                if let Some(seq) = claimed.as_ref().and_then(|claim| claim.seq).or(swept) {
                     state.hub.publish(claim_on.id, seq);
                 }
                 let claimed = claimed.map(|claim| {
@@ -1086,6 +1139,7 @@ pub(super) async fn task_action(
         actions::REOPEN,
         actions::ASSIGN,
         actions::NEEDS,
+        actions::DEFER,
         actions::CANCEL,
     ];
     if !known.contains(&action.as_str()) {
@@ -1182,7 +1236,22 @@ pub(super) async fn task_action(
             }
         }
         actions::UNBLOCK => Act::Unblock,
-        actions::REOPEN => Act::Reopen,
+        actions::REOPEN => Act::Reopen(
+            request
+                .not_before
+                .as_deref()
+                .map(parse_not_before)
+                .transpose()?,
+        ),
+        actions::DEFER => match (&request.not_before, request.clear) {
+            (Some(raw), false) => Act::Defer(Some(parse_not_before(raw)?)),
+            (None, true) => Act::Defer(None),
+            _ => {
+                return Err(AppError::invalid(
+                    "set `not_before` to when the task may start, or `clear` to remove it",
+                ))
+            }
+        },
         actions::ASSIGN => match (&request.assignee, request.pool) {
             (Some(raw), false) => Act::Assign(Some(parse_assignee(raw)?)),
             (None, true) => Act::Assign(None),

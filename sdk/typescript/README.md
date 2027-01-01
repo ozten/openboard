@@ -132,8 +132,14 @@ that is not, or cannot be read, fails the request (`insecure_login_file`,
 - **Tasks, reading:** `tasks.list` and `tasks.get`.
 - **Tasks, claiming:** `tasks.claim(id)`, `tasks.claim({ channel, ... })`
   and `tasks.held(id, { epoch, token })`.
-- **Tasks, creator changes:** `tasks.block`, `unblock`, `reopen`, `assign`,
-  `needs` and `cancel`.
+- **Tasks, creator changes:** `tasks.block`, `unblock`, `reopen`, `defer`,
+  `assign`, `needs` and `cancel`.
+- **Tasks, times and attempts:** `tasks.create` and batch entries take
+  `notBefore` and `maxAttempts`. `tasks.defer(id, "30m")` holds a task and
+  `tasks.defer(id, null)` removes the time. `tasks.reopen(id, { notBefore: "10m" })`
+  reopens a failed task and holds it. A time is a duration from now (`s`, `m`,
+  `h` or `d`) or an RFC 3339 time with `Z` or an offset. These need a board at
+  API level 16.
 - **Claims:** a `ClaimedTask` holds the fencing `epoch` and `token` and
   has `renew`, `release`, `complete`, `fail` and `block`. Once the claim
   ends, each of them throws `claim_lost` and changes nothing.

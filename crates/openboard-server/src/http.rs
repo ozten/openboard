@@ -225,15 +225,16 @@ impl Maintenance {
                     eprintln!("openboard-server: could not remove old last-seen times");
                 }
             } else {
-                // Leases that ran out return their tasks to the queue, and
+                // Tasks whose lease ran out or whose time came move on, and
                 // whoever waits on the board hears of it.
-                match state.db(|state| state.store.expire_leases()).await {
-                    Ok(appended) => {
-                        for (board_id, seq) in appended {
-                            state.hub.publish(board_id, seq);
-                        }
-                    }
-                    Err(_) => eprintln!("openboard-server: could not end expired task leases"),
+                let swept = state
+                    .db(|state| {
+                        let publish = |board_id, seq| state.hub.publish(board_id, seq);
+                        state.store.sweep_tasks(&publish)
+                    })
+                    .await;
+                if swept.is_err() {
+                    eprintln!("openboard-server: could not sweep the due tasks");
                 }
                 if state.store.scrub_pending() {
                     // Each try gives up at once if the log is still in use,
@@ -2979,7 +2980,7 @@ impl EventScan {
 }
 
 /// Every event type this server writes.
-const EVENT_TYPES: [&str; 18] = event_types::ALL;
+const EVENT_TYPES: [&str; 19] = event_types::ALL;
 
 /// Parses [`EventsQuery::types`]: event type names joined by commas.
 fn parse_event_types(raw: &str) -> ApiResult<Vec<&'static str>> {

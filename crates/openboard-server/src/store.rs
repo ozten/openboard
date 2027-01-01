@@ -43,7 +43,7 @@ mod tasks;
 pub(crate) use grants::{Access, Snapshot};
 pub(crate) use tasks::{
     Act, AssigneeSpec, BatchEntry, Brief, ClaimOut, ClaimProof, CreatorSel, Need, NewTask,
-    TaskError, TaskQuery,
+    Schedule, TaskError, TaskQuery,
 };
 
 /// File name of the board database inside the data directory.
@@ -51,7 +51,7 @@ pub const DB_FILE_NAME: &str = "openboard.db";
 /// File name of the lock a running server holds on the data directory.
 pub const LOCK_FILE_NAME: &str = "openboard.lock";
 
-pub(crate) const SCHEMA_VERSION: i64 = 15;
+pub(crate) const SCHEMA_VERSION: i64 = 16;
 const MIGRATE_V6_TO_V7: &str = "
 CREATE TABLE github_people (
     person_id TEXT NOT NULL PRIMARY KEY REFERENCES principals(id),
@@ -437,6 +437,16 @@ CREATE TABLE task_keys (
     task_ids    TEXT NOT NULL,
     PRIMARY KEY (board_id, actor_id, key)
 ) WITHOUT ROWID;
+";
+
+/// From `user_version` 15 to 16: a task's earliest start, its cap on claims
+/// that end by lease expiry, and their count.
+const MIGRATE_V15_TO_V16: &str = "
+ALTER TABLE tasks ADD COLUMN not_before_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN max_attempts INTEGER;
+ALTER TABLE tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX tasks_by_not_before ON tasks(board_id, state, not_before_ms)
+    WHERE not_before_ms IS NOT NULL;
 ";
 
 /// The detail of the logout entry written for a session that a new sign-in
@@ -826,6 +836,9 @@ impl Store {
         }
         if version < 15 {
             tx.execute_batch(person_invites::MIGRATE_V14_TO_V15)?;
+        }
+        if version < 16 {
+            tx.execute_batch(MIGRATE_V15_TO_V16)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -3376,6 +3389,125 @@ mod tests {
         }
     }
 
+    /// A store with `count` waiting tasks on each of the boards, their times
+    /// ahead, and the tasks' IDs.
+    fn timed(boards: &[&str], count: usize) -> (tempfile::TempDir, Store, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut ids = Vec::new();
+        for name in boards {
+            let entries = (0..count)
+                .map(|_| tasks::BatchEntry {
+                    key: None,
+                    text: "a task".to_owned(),
+                    labels: Default::default(),
+                    needs: Vec::new(),
+                    skills: Default::default(),
+                    assignee: None,
+                    mentions: Default::default(),
+                    schedule: tasks::Schedule {
+                        not_before_ms: Some(now_ms() + 3_600_000),
+                        max_attempts: None,
+                    },
+                })
+                .collect();
+            let target = PostTarget::NewBoard((*name).to_owned());
+            let made = store
+                .create_tasks(
+                    target,
+                    &local_writer(),
+                    None,
+                    "dev",
+                    entries,
+                    None,
+                    &NameBudget::unlimited(),
+                    false,
+                )
+                .unwrap();
+            ids.extend(made.messages.into_iter().map(|message| message.id));
+        }
+        (dir, store, ids)
+    }
+
+    fn count(store: &Store, condition: &str) -> i64 {
+        let sql = format!("SELECT count(*) FROM tasks WHERE {condition}");
+        store.conn().query_row(&sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Makes each task due, in the order of `ids`.
+    fn fall_due(store: &Store, ids: &[String]) {
+        let conn = store.conn();
+        for (at, id) in (1i64..).zip(ids) {
+            conn.execute(
+                "UPDATE tasks SET state = 'waiting', not_before_ms = ?1 WHERE id = ?2",
+                params![at, id],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_task_the_capped_sweep_has_not_reached_is_taken_up_by_id() {
+        let (_dir, store, ids) = timed(&["general"], 501);
+        let board = find_board(&store.conn(), "general").unwrap().unwrap();
+        let by = local_writer();
+        let last = ids.last().unwrap();
+
+        fall_due(&store, &ids);
+        store.sweep_tasks(&|_, _| {}).unwrap();
+        assert_eq!(count(&store, "not_before_ms IS NOT NULL"), 1);
+        assert_eq!(count(&store, "state = 'ready'"), 500);
+
+        fall_due(&store, &ids);
+        store.claim_task(&board, &by, last, None).unwrap();
+        assert_eq!(count(&store, "state = 'ready'"), 500);
+
+        fall_due(&store, &ids);
+        let block = tasks::Act::Block {
+            claim: None,
+            reason: "hold".to_owned(),
+            kind: None,
+        };
+        let budget = NameBudget::unlimited();
+        store
+            .task_act(&board, &by, last, block, &|_| true, &budget, false)
+            .unwrap();
+        assert_eq!(count(&store, "not_before_ms IS NOT NULL"), 0);
+    }
+
+    #[test]
+    fn each_boards_sweep_is_committed_and_published_by_itself() {
+        let (_dir, store, ids) = timed(&["one", "two"], 1);
+        fall_due(&store, &ids);
+        let left = RefCell::new(Vec::new());
+        // Counting takes the store, which the sweep must have let go.
+        let publish = |_, _| {
+            left.borrow_mut()
+                .push(count(&store, "not_before_ms IS NOT NULL"));
+        };
+        store.sweep_tasks(&publish).unwrap();
+        assert_eq!(*left.borrow(), [1, 0]);
+    }
+
+    #[test]
+    fn what_is_due_is_found_without_reading_times_that_are_ahead() {
+        let (_dir, store, _) = timed(&["general"], 1);
+        let conn = store.conn();
+        for sql in [
+            tasks::due_boards_sql(),
+            tasks::due_starts_sql("t.board_id = ?3"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps: Vec<String> = stmt
+                .query_map(params!["waiting", 0, "claimed"], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let by_time = "tasks_by_not_before (board_id=? AND state=? AND not_before_ms<?)";
+            assert!(steps.iter().any(|step| step.contains(by_time)), "{steps:?}");
+        }
+    }
+
     fn post(store: &Store, board: &BoardRef, thread: Option<&str>, text: &str) -> Message {
         let by = local_writer();
         let post = NewPost {
@@ -3745,6 +3877,7 @@ mod tests {
                     needs: Vec::new(),
                     skills: Default::default(),
                     assignee: None,
+                    schedule: Default::default(),
                     claim: None,
                     idempotency: Some((key.to_owned(), "same".to_owned())),
                 };
@@ -3758,6 +3891,7 @@ mod tests {
                     needs: Vec::new(),
                     skills: Default::default(),
                     assignee: None,
+                    schedule: Default::default(),
                     mentions: mentions(),
                 };
                 store.create_tasks(
@@ -3869,7 +4003,7 @@ mod tests {
             task(&live, new_board("other"), "v").unwrap();
             batch(&live, new_board("third")).unwrap();
             store.claim_task(&board, &live, &first, None).unwrap();
-            assert!(claim_ready(&live).unwrap().is_some());
+            assert!(claim_ready(&live).unwrap().0.is_some());
             act(&live, &first).unwrap();
         }
     }
@@ -3921,6 +4055,7 @@ mod tests {
                 needs: Vec::new(),
                 skills: Default::default(),
                 assignee: None,
+                schedule: Default::default(),
                 claim: claim.get(),
                 idempotency: Some((key.to_owned(), "same".to_owned())),
             };
@@ -3943,6 +4078,7 @@ mod tests {
                 needs: Vec::new(),
                 skills: Default::default(),
                 assignee: None,
+                schedule: Default::default(),
                 mentions: mentions(),
             };
             store

@@ -21,6 +21,43 @@ Openboard is at 0.x: it works and is in daily use, and it still changes.
 [docs/upgrading.md](docs/upgrading.md) describes how to upgrade a board and
 the machines that use it.
 
+## [Unreleased]
+
+### Added
+
+- **Tasks can wait for a time.** `openboard tasks create` takes `--not-before`,
+  `openboard tasks defer` sets or clears the time later, and `tasks reopen
+  --not-before` retries a failed task later in one write. A time is a duration
+  such as `30m`, or an RFC 3339 time with `Z` or an offset. Plan files take
+  `not_before`. A waiting task says whether it waits for a time, for tasks or
+  both, in the CLI, the API and the web page. New event
+  `task.schedule_changed`. See [docs/tasks.md](docs/tasks.md#waiting-for-a-time).
+- **A limit on lost leases.** `--max-attempts` blocks a task, with the kind
+  `attempts_exhausted`, when that many claims have ended with the lease running
+  out. `tasks show` and the web page show the count. Without the limit, such a
+  task goes back to the queue for ever, as before. See
+  [docs/tasks.md](docs/tasks.md#attempts).
+- `POST /v1/boards/{board}/tasks/{id}/defer`, `not_before` and `max_attempts`
+  on new tasks, `not_before` on reopen, and `not_before`, `waiting_for`,
+  `attempts` and `max_attempts` on tasks. API level 16.
+- The TypeScript SDK takes `notBefore` and `maxAttempts`, and has
+  `tasks.defer` and `tasks.reopen(id, { notBefore })`.
+
+### Fixed
+
+- A ready claim that ended an expired lease but claimed nothing now wakes the
+  others that are waiting.
+
+### Upgrade notes
+
+- API level 16. The first start moves the database to schema 16, and writes a
+  backup beside it first. Going back to 0.7.0 means restoring that backup; see
+  [docs/upgrading.md](docs/upgrading.md).
+- Tasks made before the upgrade have no limit and no time, and count their lost
+  leases from 0.
+- `--not-before`, `--max-attempts` and `tasks defer` need a 16 board. Upgrade
+  the server before the clients that use them.
+
 ## [0.7.0] - 2026-12-31
 
 Company sign-in, tasks that ask for skills, agent tokens that renew

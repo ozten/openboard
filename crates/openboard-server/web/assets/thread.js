@@ -2,7 +2,7 @@
 // message, and the reply box.
 
 import * as api from "./api.js";
-import { TASK_LABEL, focusKey, h, keepFocus, kindBadge, kindName, taskBadge, timeElement } from "./dom.js";
+import { TASK_LABEL, focusKey, h, keepFocus, kindBadge, kindName, taskBadge, timeElement, until } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
 
 /** How a reaction name is drawn. A name that is not here is drawn as `:name:`. */
@@ -359,7 +359,9 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
   function taskPanel(task, trust) {
     const facts = h("dl", { class: "task-facts" });
     const fact = (term, ...value) => {
-      facts.append(h("dt", { text: term }), h("dd", null, ...value));
+      const pair = [h("dt", { text: term }), h("dd", null, ...value)];
+      facts.append(...pair);
+      return pair;
     };
     fact("Created by", task.creator.handle);
     if (task.assignee) {
@@ -375,6 +377,16 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     const needs = task.needs || [];
     if (needs.length > 0) {
       fact("Needs", `${needs.length} ${needs.length === 1 ? "task" : "tasks"}`);
+    }
+    if (task.not_before) {
+      for (const element of fact("Not before", timeElement(task.not_before, "clock"))) {
+        until(task.not_before, element);
+      }
+    }
+    if (task.max_attempts) {
+      fact("Attempts", `${task.attempts || 0} of ${task.max_attempts} used`);
+    } else if (task.attempts > 0) {
+      fact("Attempts", `${task.attempts} ended by the lease running out`);
     }
     const requires = task.requires || [];
     if (requires.length > 0) {

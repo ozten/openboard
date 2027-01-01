@@ -603,6 +603,10 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
              ALTER TABLE invites DROP COLUMN signin_issuer;
              DROP INDEX grants_by_creation; DROP INDEX grants_by_removal; DROP INDEX grants_by_replaced; DROP INDEX grants_by_pattern;
              ALTER TABLE grants DROP COLUMN replaces;
+             DROP INDEX tasks_by_not_before;
+             ALTER TABLE tasks DROP COLUMN not_before_ms;
+             ALTER TABLE tasks DROP COLUMN max_attempts;
+             ALTER TABLE tasks DROP COLUMN attempts;
              PRAGMA user_version = 9;",
         )
         .unwrap();
@@ -618,7 +622,7 @@ async fn upgrading_from_schema_9_keeps_tokens_and_the_offline_tools_read_it() {
         board.count("SELECT count(*) FROM credentials WHERE renewable_until_ms IS NOT NULL"),
         0
     );
-    assert_eq!(board.count("PRAGMA user_version"), 15);
+    assert_eq!(board.count("PRAGMA user_version"), 16);
     let ada = board.sign_in(ADA).await;
     assert!(board.agent_ids(&ada).await.contains(&id(&agent).to_owned()));
     let new = board.renewable(&ada).await;

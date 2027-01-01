@@ -155,8 +155,20 @@ export function timeElement(iso, style) {
   });
 }
 
+const hidePassed = (element) => {
+  element.hidden = Date.parse(element.dataset.until) <= Date.now();
+};
+
+/** Hides `element` once `iso` has passed, which no event tells the page. */
+export function until(iso, element) {
+  element.dataset.until = iso;
+  hidePassed(element);
+  return element;
+}
+
 /** Brings every time on the page up to date, since "5 min ago" goes stale. */
 export function refreshTimes() {
+  document.querySelectorAll("[data-until]").forEach(hidePassed);
   for (const element of document.querySelectorAll("time[data-style]")) {
     element.textContent = timeText(new Date(element.dateTime), element.dataset.style);
   }

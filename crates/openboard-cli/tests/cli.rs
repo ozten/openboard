@@ -2113,6 +2113,69 @@ mod tasks {
     }
 
     #[test]
+    fn a_task_is_held_deferred_and_reopened_from_the_command_line() {
+        let board = Board::start();
+        let made = create(
+            &board,
+            &[
+                "build",
+                "Later",
+                "--not-before",
+                "1h",
+                "--max-attempts",
+                "3",
+            ],
+        );
+        let id = made.task.id.clone();
+        let info = made.task.task.unwrap();
+        assert_eq!(info.state, "waiting");
+        assert_eq!(info.waiting_for, ["time"]);
+        assert_eq!(info.max_attempts, Some(3));
+        let at = info.not_before.unwrap();
+
+        let list = run(cli(&board, "lead").args(["tasks", "build"])).ok();
+        assert!(list.stdout.contains(&format!("until {at}")), "{list:?}");
+        let show = run(cli(&board, "lead").args(["tasks", "show", &id])).ok();
+        for line in [
+            "waiting for: time",
+            &format!("not before: {at}"),
+            "attempts: 0 of 3 used",
+        ] {
+            assert!(show.stdout.contains(line), "{line}: {show:?}");
+        }
+        let out = run(cli(&board, "worker-1").args(["--json", "tasks", "claim", &id]));
+        failed(&out, 1, "task_waiting");
+
+        let cleared = run(cli(&board, "lead").args(["tasks", "defer", &id, "--clear"])).ok();
+        assert!(cleared.stdout.contains("it is ready now"), "{cleared:?}");
+        run(cli(&board, "lead").args(["tasks", "defer", &id, "2030-01-01T00:00:00Z"])).ok();
+        assert_eq!(state(&board, &id), "waiting");
+        let out = run(cli(&board, "lead").args(["--json", "tasks", "defer", &id, "tomorrow"]));
+        failed(&out, 1, "invalid_request");
+        run(cli(&board, "lead").args(["tasks", "defer", &id, "--clear"])).ok();
+
+        run(cli(&board, "worker-1").args(["tasks", "claim", &id])).ok();
+        run(cli(&board, "worker-1").args(["tasks", "fail", &id, "not yet"])).ok();
+        run(cli(&board, "lead").args(["tasks", "reopen", &id, "--not-before", "10m"])).ok();
+        assert_eq!(state(&board, &id), "waiting");
+
+        // Plan entries take the same two fields.
+        let path = board.dir.path().join("timed.json");
+        std::fs::write(
+            &path,
+            r#"[{"text":"x","not_before":"5m","max_attempts":1}]"#,
+        )
+        .unwrap();
+        let out: Value = run(cli(&board, "lead")
+            .args(["--json", "tasks", "create", "build", "--file"])
+            .arg(&path))
+        .ok()
+        .json();
+        assert_eq!(out["tasks"][0]["task"]["state"], "waiting");
+        assert_eq!(out["tasks"][0]["task"]["max_attempts"], 1);
+    }
+
+    #[test]
     fn creators_block_unblock_assign_and_cancel() {
         let board = Board::start();
         let id = create(&board, &["build", "Pick a database"]).task.id;

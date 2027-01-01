@@ -712,7 +712,7 @@ struct Targets {
     thread: String,
     /// A task by the admin, to claim and settle.
     claim: String,
-    /// A task by the admin, to block (a `task.manage` action).
+    /// A task by the admin, to block and defer (`task.manage` actions).
     manage: String,
 }
 
@@ -1861,6 +1861,22 @@ async fn check(seeded: &mut Seeded, scenario: &Scenario, index: usize) -> Outcom
                 &label,
                 &format!("/v1/boards/general/tasks/{}/block", target.manage),
                 json!({ "reason": "matrix probe" }),
+            )
+            .await;
+        let expect = match (read, scenario.may(channel, &["task.manage"])) {
+            (false, _) => id_denied,
+            (true, true) => Expect::Ok,
+            (true, false) => Expect::Denied(403, &["forbidden", "not_task_creator"]),
+        };
+        run.want(&label, &reply, expect);
+
+        // Deferring one: task.manage too.
+        let label = format!("defer other's task in {channel}");
+        let reply = run
+            .post(
+                &label,
+                &format!("/v1/boards/general/tasks/{}/defer", target.manage),
+                json!({ "not_before": "1h" }),
             )
             .await;
         let expect = match (read, scenario.may(channel, &["task.manage"])) {
