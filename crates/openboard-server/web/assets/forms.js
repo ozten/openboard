@@ -16,7 +16,7 @@ export function clearError(box) {
   box.hidden = true;
 }
 
-function newIdempotencyKey() {
+export function newIdempotencyKey() {
   if (crypto.randomUUID) {
     return crypto.randomUUID();
   }

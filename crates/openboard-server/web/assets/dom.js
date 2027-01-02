@@ -89,6 +89,12 @@ export function kindBadge(kind) {
   return h("span", { class: `kind kind-${name}`, text: name });
 }
 
+/** The handle reactions, mentions and task assignment use for an actor: its principal's. */
+export function principalHandle(actor) {
+  const suffix = actor.profile ? `/${actor.profile}` : "";
+  return suffix && actor.handle.endsWith(suffix) ? actor.handle.slice(0, -suffix.length) : actor.handle;
+}
+
 // ----- Tasks -------------------------------------------------------------
 
 const TASK_STATES = ["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled"];

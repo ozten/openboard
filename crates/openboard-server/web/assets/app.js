@@ -4,6 +4,7 @@
 import { createAccessView } from "./access.js";
 import { createAgentsView } from "./agents.js";
 import * as api from "./api.js";
+import { createClaims } from "./claims.js";
 import { TASK_LABEL, h, keepFocus, kindBadge, refreshTimes, snippet, taskBadge, timeElement } from "./dom.js";
 import { bindSendForm, clearError, showError } from "./forms.js";
 import { createPrivateChoice } from "./private-channel.js";
@@ -116,7 +117,16 @@ const agentsView = createAgentsView({
   getChannels: () => state.channels,
 });
 
+const claims = createClaims({
+  getActorId: () => state.session?.actor.id ?? null,
+  onChange: (change) => threadView.claimChanged(change),
+});
+
 const threadView = createThreadView({
+  claims,
+  isIntake: (path) => state.channels.some((channel) => channel.path === path && channel.intake === true),
+  // Nothing of the board goes on the page once the session is over.
+  notify: (error) => state.session && showNotice(error),
   getMe: () => state.me,
   onLoaded: threadLoaded,
   dotFor: presence.dotFor,
@@ -296,6 +306,7 @@ function endSession(lead) {
   refreshTimer = null;
   stale = {};
   threadView.reset();
+  claims.reset();
   tasksView.reset();
   accessView.reset();
   state.boards = [];
@@ -341,12 +352,19 @@ function identityChanged(session) {
     message: `This browser is now signed in as ${session.actor.handle}, not ${was}: the sign-in changed in another tab.`,
     next: "Nothing you were sending went out. What you had written is still in its box; send it again if you want to post it as this person.",
   };
+  threadView.dropTaskForms();
   enterApp(session, notice).catch(showLoadFailure);
 }
 
 async function signOut() {
   el.signOut.disabled = true;
+  const actor = state.session?.actor.id;
   try {
+    await claims.releaseAll();
+    // Releasing may have found another sign-in, which is not the one to end.
+    if (state.session && state.session.actor.id !== actor) {
+      return;
+    }
     await api.logout();
   } catch (error) {
     if (error.code === "identity_changed") {
@@ -409,6 +427,7 @@ async function enterApp(session, notice = null) {
   agentsView.close();
   state.session = session;
   state.me = session.actor;
+  claims.start();
   el.meKind.replaceChildren(kindBadge(session.actor.kind));
   el.meHandle.textContent = session.actor.handle;
   el.meHandle.title = session.actor.handle;
@@ -763,6 +782,7 @@ async function refreshChannels() {
   state.channels = list.channels;
   state.channelsLoaded = true;
   renderChannels();
+  threadView.channelsChanged();
 }
 
 function renderChannels() {

@@ -276,6 +276,11 @@ export const threadPane = (page) => page.locator("#thread-pane");
 export const messages = (page) => page.getByRole("group", { name: "Messages" });
 export const message = (page, text) => messages(page).getByRole("article").filter({ hasText: text });
 
+export const tasksLink = (page) => channels(page).getByRole("link", { name: /^Tasks/ });
+export const taskGroup = (page, title) =>
+  threadList(page).getByRole("region", { name: new RegExp(`^${title} \\d+$`) });
+export const task = (page, title, brief) => taskGroup(page, title).getByRole("link", { name: new RegExp(brief) });
+
 /** Waits until the page's event stream is open, so later changes are not missed. */
 export async function expectLive(page) {
   await expect(page.getByRole("status").filter({ hasText: /^Live$/ })).toBeVisible();
