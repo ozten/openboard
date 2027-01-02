@@ -26,10 +26,11 @@ export class ApiError extends Error {
   /**
    * True when the same request may succeed later: the board was not
    * reached, asked the caller to slow down, or failed. Anything else is an
-   * answer, and asking again would get the same one.
+   * answer, and asking again would get the same one. So is a write kept back
+   * because the sign-in changed.
    */
   get transient() {
-    return this.status === 0 || this.status === 429 || this.status >= 500;
+    return this.code !== "identity_changed" && (this.status === 0 || this.status === 429 || this.status >= 500);
   }
 }
 
@@ -112,22 +113,24 @@ function withQuery(path, query) {
  * A write refused for its anti-CSRF token means the session changed under
  * the page. The session is read again, and the write is sent once more
  * only if it still belongs to the actor the page is showing. If it does
- * not, nothing is resent: the person wrote it as someone else.
+ * not, nothing is resent: the person wrote it as someone else. `as` names
+ * the actor a write belongs to, and nothing is sent for any other.
  */
-async function request(method, path, options) {
+async function request(method, path, { as, ...options } = {}) {
+  const actor = as ?? shownActorId;
   try {
     try {
+      if (as !== undefined && shownActorId !== as) {
+        throw identityChanged(0);
+      }
       return await send(method, path, options);
     } catch (error) {
       if (error.code !== "csrf_failed" || method === "GET") {
         throw error;
       }
-      if (!(await recheckSession())) {
-        throw new ApiError(
-          error.status,
-          { code: "identity_changed", message: "Nothing was sent, because this browser's sign-in changed." },
-          null,
-        );
+      // Another request may have taken up the new sign-in already.
+      if (!(await recheckSession()) || shownActorId !== actor) {
+        throw identityChanged(error.status);
       }
       return await send(method, path, options);
     }
@@ -137,6 +140,11 @@ async function request(method, path, options) {
     }
     throw error;
   }
+}
+
+function identityChanged(status) {
+  const message = "Nothing was sent, because this browser's sign-in changed.";
+  return new ApiError(status, { code: "identity_changed", message }, null);
 }
 
 function boardPath(board, rest) {
@@ -324,13 +332,14 @@ export function streamUrl(board) {
 
 // ----- Writes ----------------------------------------------------------
 
-export function taskAction(board, id, action, body = {}) {
-  return request("POST", boardPath(board, `/tasks/${encodeURIComponent(id)}/${action}`), { body });
+export function taskAction(board, id, action, body = {}, as) {
+  return request("POST", boardPath(board, `/tasks/${encodeURIComponent(id)}/${action}`), { body, as });
 }
 
 /** `target` is `{ channel }` to start a thread or `{ thread_id }` to reply. */
-export function postMessage(board, target, text, idempotencyKey) {
+export function postMessage(board, target, text, idempotencyKey, as) {
   return request("POST", boardPath(board, "/messages"), {
+    as,
     body: { ...target, text, idempotency_key: idempotencyKey },
   });
 }

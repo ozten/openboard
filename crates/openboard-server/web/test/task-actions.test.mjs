@@ -48,6 +48,11 @@ test("only the claim this tab holds can be settled", () => {
   ]);
 });
 
+test("an intake channel offers no claim", () => {
+  const input = { task: { state: "ready", creator: other }, me, verbs: EVERY, held: false, intake: true };
+  assert.deepEqual(allowedActions(input), ["cancel"]);
+});
+
 test("the creator needs task.create, anyone else task.manage", () => {
   const verbs = "read,task.create";
   assert.deepEqual(actions({ state: "blocked", creator: me }, { verbs }), ["unblock", "cancel"]);

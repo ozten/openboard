@@ -124,6 +124,9 @@ const claims = createClaims({
 
 const threadView = createThreadView({
   claims,
+  isIntake: (path) => state.channels.some((channel) => channel.path === path && channel.intake === true),
+  // Nothing of the board goes on the page once the session is over.
+  notify: (error) => state.session && showNotice(error),
   getMe: () => state.me,
   onLoaded: threadLoaded,
   dotFor: presence.dotFor,
@@ -349,6 +352,7 @@ function identityChanged(session) {
     message: `This browser is now signed in as ${session.actor.handle}, not ${was}: the sign-in changed in another tab.`,
     next: "Nothing you were sending went out. What you had written is still in its box; send it again if you want to post it as this person.",
   };
+  threadView.dropTaskForms();
   enterApp(session, notice).catch(showLoadFailure);
 }
 
@@ -778,6 +782,7 @@ async function refreshChannels() {
   state.channels = list.channels;
   state.channelsLoaded = true;
   renderChannels();
+  threadView.channelsChanged();
 }
 
 function renderChannels() {

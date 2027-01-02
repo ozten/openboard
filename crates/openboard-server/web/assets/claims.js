@@ -24,6 +24,8 @@ export function createClaims({ getActorId, onChange }) {
   const lost = new Set();
   const renewing = new WeakSet();
   const settling = new WeakSet();
+  /** Claims and settlements under way, by task. */
+  const pending = new Map();
   let timer = null;
   let startedFor = null;
 
@@ -57,16 +59,32 @@ export function createClaims({ getActorId, onChange }) {
     return entry && entry.epoch === epoch ? entry : null;
   }
 
-  function take(board, claim) {
-    const actorId = getActorId();
-    if (!actorId) {
-      return;
-    }
+  function track(key, work) {
+    pending.set(key, work);
+    const done = () => pending.get(key) === work && pending.delete(key);
+    work.then(done, done);
+    return work;
+  }
+
+  function take(board, claim, actorId) {
     const { epoch, token, until, lease_secs } = claim;
     const id = claim.task.id;
     held.set(keyOf(board, id), { board, id, epoch, token, until, lease_secs, actorId });
     lost.delete(keyOf(board, id));
     save();
+    onChange({ board, id, taken: true });
+  }
+
+  /** Claims a task for whoever is signed in now, and holds it if they still are. */
+  function claim(board, id) {
+    const actorId = getActorId();
+    const request = api.taskAction(board, id, "claim", {}, actorId).then((made) => {
+      if (getActorId() === actorId) {
+        take(board, made, actorId);
+      }
+      return made;
+    });
+    return track(keyOf(board, id), request);
   }
 
   function forget(board, id) {
@@ -87,7 +105,7 @@ export function createClaims({ getActorId, onChange }) {
     renewing.add(entry);
     const { board, id, epoch, token } = entry;
     try {
-      const claim = await api.taskAction(board, id, "renew", { epoch, token });
+      const claim = await api.taskAction(board, id, "renew", { epoch, token }, entry.actorId);
       if (isCurrent(entry) && !settling.has(entry)) {
         entry.token = claim.token;
         entry.until = claim.until;
@@ -112,15 +130,22 @@ export function createClaims({ getActorId, onChange }) {
     return Promise.all([...held.values()].map(renewEntry));
   }
 
-  /** Runs `write`, which ends the claim, with its `{ epoch, token }`. */
-  async function settle(board, id, write) {
+  /**
+   * Runs `write`, which ends the claim, with its `{ epoch, token }` and
+   * actor. The claim is kept when `write` fails.
+   */
+  function settle(board, id, write) {
+    return track(keyOf(board, id), settleNow(board, id, write));
+  }
+
+  async function settleNow(board, id, write) {
     const entry = peek(board, id);
     if (!entry) {
       throw new api.ApiError(409, { code: "claim_lost", message: "Your claim on this task ended." }, null);
     }
     settling.add(entry);
     try {
-      await write({ epoch: entry.epoch, token: entry.token });
+      await write({ epoch: entry.epoch, token: entry.token }, entry.actorId);
       if (isCurrent(entry)) {
         forget(board, id);
       }
@@ -134,15 +159,21 @@ export function createClaims({ getActorId, onChange }) {
     }
   }
 
+  async function release(key) {
+    await pending.get(key)?.catch(() => {});
+    const entry = held.get(key);
+    if (entry && isCurrent(entry)) {
+      const { board, id } = entry;
+      await settle(board, id, (proof, as) => api.taskAction(board, id, "release", proof, as));
+    }
+  }
+
+  /** Releases what this tab holds, once what is under way has ended. */
   async function releaseAll() {
-    const releases = [...held.values()]
-      .filter(isCurrent)
-      .map(({ board, id }) =>
-        settle(board, id, (proof) => api.taskAction(board, id, "release", proof)).catch(() => {}),
-      );
+    const keys = new Set([...held.keys(), ...pending.keys()]);
     let limit;
     await Promise.race([
-      Promise.all(releases),
+      Promise.allSettled([...keys].map(release)),
       new Promise((resolve) => {
         limit = setTimeout(resolve, RELEASE_LIMIT_MS);
       }),
@@ -180,7 +211,7 @@ export function createClaims({ getActorId, onChange }) {
   window.addEventListener("online", renewAll);
 
   return {
-    take,
+    claim,
     get,
     peek,
     forget,

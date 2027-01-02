@@ -162,15 +162,17 @@ task's panel has the buttons.
 
 You see only what you may do. Unblock, reopen and cancel are for the task's
 creator, with `task.create`, and for anyone with `task.manage`. Claiming needs
-`task.claim`. On a local board you may do all of it.
+`task.claim`. On a local board you may do all of it except claim a task kept
+for a profile.
 
 **Keep the tab open while you hold a task.** The page renews the claim; close
 the tab and the lease runs out within five minutes, and the task returns to
-the queue. A reload keeps the claim, and signing out releases it. A claim made
-in another tab or from the CLI is finished there.
+the queue. A reload keeps the claim, and signing out in that tab releases it. A
+claim made in another tab or from the CLI is finished there.
 
-If a task changes while you have a form open to unblock, reopen, complete or
-cancel it, nothing is sent until you have been shown the newer version.
+When you send a form to unblock, reopen, complete or cancel a task, the page
+checks for changes right before it sends, and shows you the newer version
+instead. A change made in the instant after that check is not caught.
 
 ## Workers on other machines
 

@@ -24,9 +24,9 @@ export function hasVerb(verbs, verb) {
 /**
  * The actions on `task` for `me`, who holds `verbs` in its channel (a comma
  * separated string, or null until read). `held` says this tab has the claim
- * with the task's epoch.
+ * with the task's epoch, and `intake` that the channel takes no claims.
  */
-export function allowedActions({ task, me, verbs, held }) {
+export function allowedActions({ task, me, verbs, held, intake }) {
   if (!verbs) {
     return [];
   }
@@ -39,7 +39,7 @@ export function allowedActions({ task, me, verbs, held }) {
   if (task.state === "failed" && mayChange) {
     actions.push("reopen");
   }
-  if (task.state === "ready" && has("task.claim") && (!task.assignee || keptForMe(task.assignee, me))) {
+  if (task.state === "ready" && !intake && has("task.claim") && (!task.assignee || keptForMe(task.assignee, me))) {
     actions.push("claim");
   }
   if (task.state === "claimed" && held) {
