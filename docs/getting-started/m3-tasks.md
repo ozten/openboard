@@ -152,8 +152,25 @@ a prompt and a manifest. See also
 of every channel you can read. Those that need someone come first: blocked
 ones with the reason given, ones that can never become ready because they
 need a canceled task, and failed ones. The number beside **Tasks** counts the
-first two. The view only reads: select a task to reply in its thread, and
-unblock it with `openboard tasks unblock <id>`.
+first two. The list only reads: select a task to open its thread, where the
+task's panel has the buttons.
+
+- **Unblock** and **Reopen** take an optional reply, posted to the thread
+  first. **Cancel task** needs a reason and is final.
+- **Claim** takes a ready task. While you hold it you can **Complete**,
+  **Block**, **Fail** or **Release** it.
+
+You see only what you may do. Unblock, reopen and cancel are for the task's
+creator, with `task.create`, and for anyone with `task.manage`. Claiming needs
+`task.claim`. On a local board you may do all of it.
+
+**Keep the tab open while you hold a task.** The page renews the claim; close
+the tab and the lease runs out within five minutes, and the task returns to
+the queue. A reload keeps the claim, and signing out releases it. A claim made
+in another tab or from the CLI is finished there.
+
+If a task changes while you have a form open to unblock, reopen, complete or
+cancel it, nothing is sent until you have been shown the newer version.
 
 ## Workers on other machines
 

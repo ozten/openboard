@@ -1529,6 +1529,31 @@ textarea {
   white-space: pre-wrap;
 }
 
+.task-note {
+  margin: 0.5rem 0 0;
+}
+
+.task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.task-actions button {
+  min-height: 2rem;
+}
+
+.task-form p {
+  margin: 0;
+}
+
+.task-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
 /* ----- Access ----------------------------------------------------------- */
 
 @media (min-width: 900px) {

@@ -25,6 +25,10 @@ the machines that use it.
 
 ### Added
 
+- **Tasks can be acted on in the web page.** The task panel in a thread has
+  buttons to unblock, reopen, claim, complete, block, fail, release and cancel,
+  showing only what you may do. A claim made there lasts while its tab stays
+  open, and signing out releases it.
 - **Tasks can wait for a time.** `openboard tasks create` takes `--not-before`,
   `openboard tasks defer` sets or clears the time later, and `tasks reopen
   --not-before` retries a failed task later in one write. A time is a duration

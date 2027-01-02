@@ -1,5 +1,7 @@
 # Web UI: a board-wide tasks view
 
+> Added later: actions on a task, in the thread pane. The list itself stays read-only.
+
 25 December 2026 · Design for one read-only list of a board's open and failed
 tasks
 

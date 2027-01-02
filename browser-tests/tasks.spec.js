@@ -1,15 +1,23 @@
 // The tasks view: every unfinished task on the board, sorted by what it needs.
 
-import { channels, expect, expectLive, message, shot, test, threadList, threadPane } from "./fixtures.js";
+import {
+  channels,
+  expect,
+  expectLive,
+  message,
+  shot,
+  task,
+  taskGroup as group,
+  tasksLink,
+  test,
+  threadList,
+  threadPane,
+} from "./fixtures.js";
 
 test.beforeEach(async ({ page, localBoard }) => {
   await page.goto(localBoard.url);
   await expectLive(page);
 });
-
-const tasksLink = (page) => channels(page).getByRole("link", { name: /^Tasks/ });
-const group = (page, title) => threadList(page).getByRole("region", { name: new RegExp(`^${title} \\d+$`) });
-const task = (page, title, brief) => group(page, title).getByRole("link", { name: new RegExp(brief) });
 
 /** A board with a task in every group: blocked, held, ready and waiting. */
 async function busyBoard(localBoard) {

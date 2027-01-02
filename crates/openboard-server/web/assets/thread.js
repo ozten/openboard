@@ -1,9 +1,21 @@
 // The thread pane: a root message and its replies, the actions on each
-// message, and the reply box.
+// message, the buttons on a task, and the reply box.
 
 import * as api from "./api.js";
-import { TASK_LABEL, focusKey, h, keepFocus, kindBadge, kindName, taskBadge, timeElement, until } from "./dom.js";
-import { bindSendForm, clearError, showError } from "./forms.js";
+import {
+  TASK_LABEL,
+  focusKey,
+  h,
+  keepFocus,
+  kindBadge,
+  kindName,
+  principalHandle,
+  taskBadge,
+  timeElement,
+  until,
+} from "./dom.js";
+import { bindSendForm, clearError, newIdempotencyKey, showError } from "./forms.js";
+import { allowedActions, hasVerb } from "./task-actions.js";
 
 /** How a reaction name is drawn. A name that is not here is drawn as `:name:`. */
 const REACTION_CHARACTERS = {
@@ -35,6 +47,89 @@ const CONFLICT_ON_DELETE = {
   message: "This message changed after it was loaded, so it was not deleted. Read it again, then delete it.",
 };
 const BAD_LABEL = { message: "Write a label as key=value, for example status=done." };
+const TASK_CHANGED = {
+  message:
+    "This task changed while the form was open. Its newer version is now shown above. " +
+    "Read it, then press again to go ahead.",
+};
+const ACTION_LABELS = {
+  unblock: "Unblock",
+  reopen: "Reopen",
+  claim: "Claim",
+  complete: "Complete",
+  block: "Block",
+  fail: "Fail",
+  release: "Release",
+  cancel: "Cancel task",
+};
+/**
+ * The actions that open a form. `guarded` ones are not sent when the task
+ * changed under the form, and `held` ones end this tab's claim.
+ */
+const TASK_FORMS = {
+  unblock: {
+    title: "Unblock this task",
+    field: "Reply (optional)",
+    submit: "Unblock",
+    submitWithText: "Reply and unblock",
+    reply: true,
+    guarded: true,
+  },
+  reopen: {
+    title: "Reopen this task",
+    field: "Reply (optional)",
+    submit: "Reopen",
+    submitWithText: "Reply and reopen",
+    reply: true,
+    guarded: true,
+  },
+  complete: {
+    title: "Complete this task",
+    field: "Result (optional)",
+    submit: "Complete",
+    body: (text) => (text.trim() ? { result: text } : {}),
+    guarded: true,
+    held: true,
+  },
+  block: {
+    title: "Block this task",
+    field: "What do you need?",
+    required: true,
+    submit: "Block",
+    body: (reason) => ({ reason, kind: "needs_input" }),
+    held: true,
+  },
+  fail: {
+    title: "Fail this task",
+    field: "Reason",
+    required: true,
+    submit: "Fail",
+    body: (reason) => ({ reason }),
+    held: true,
+  },
+  cancel: {
+    title: "Cancel this task",
+    field: "Reason",
+    required: true,
+    submit: "Cancel task",
+    body: (reason) => ({ reason }),
+    warning: "Canceling is final: a canceled task cannot be reopened.",
+    dismiss: "Keep task",
+    danger: true,
+    guarded: true,
+  },
+};
+/** Refusals that mean the person's verbs may not be what was read. */
+const VERBS_MAY_HAVE_CHANGED = ["forbidden", "not_task_creator"];
+
+/** What a person deciding about a task has seen of it. A renewal changes none of this. */
+function taskSeen({ task, revision }) {
+  return JSON.stringify([task.state, task.epoch, task.changed_at, task.reason, task.brief_revision, revision]);
+}
+
+function withoutLease(message) {
+  return JSON.stringify(message.task ? { ...message, task: { ...message.task, lease_until: null } } : message);
+}
 
 function reactionText(name) {
   return Object.hasOwn(REACTION_CHARACTERS, name) ? REACTION_CHARACTERS[name] : `:${name}:`;
@@ -57,7 +152,7 @@ function insertSanitisedMessageHtml(container, messageHtml) {
  * `getMe()` returns the signed-in actor. `onLoaded(thread)` is called when
  * a thread is first shown.
  */
-export function createThreadView({ getMe, onLoaded, dotFor }) {
+export function createThreadView({ getMe, onLoaded, dotFor, claims }) {
   const el = {
     title: document.getElementById("thread-title"),
     scroll: document.getElementById("thread-scroll"),
@@ -71,7 +166,7 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     mentionRow: document.getElementById("mention-row"),
   };
 
-  /** The thread on screen: `{ board, id, thread, cards, participants }`. */
+  /** The thread on screen: `{ board, id, thread, cards, participants, verbs, askedVerbs }`. */
   let current = null;
   /** Unsent replies by thread, so moving between threads loses nothing. */
   const drafts = new Map();
@@ -100,7 +195,7 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
       return refresh();
     }
     close();
-    current = { board, id, thread: null, cards: new Map(), participants: null };
+    current = { board, id, thread: null, cards: new Map(), participants: null, verbs: null, askedVerbs: false };
     el.empty.textContent = "Loading the thread…";
     return refresh();
   }
@@ -111,6 +206,9 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
         drafts.set(draftKey(current), el.replyText.value);
       } else {
         drafts.delete(draftKey(current));
+      }
+      if (current.thread) {
+        claims.clearLost(current.board, current.thread.root.id);
       }
     }
     current = null;
@@ -189,11 +287,15 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
           el.messages.append(added.node);
           arrived.push(message);
         } else if (card.signature !== signature) {
+          const renewed = withoutLease(card.message) === withoutLease(message);
           card.message = message;
           card.signature = signature;
           // A card with an open form keeps what the person is typing; it
           // is redrawn from the newest message when the form closes.
-          if (!card.mode) {
+          if (renewed) {
+            // Only the time moves, so that focus stays where it is.
+            card.node.querySelector(".task-lease time")?.replaceWith(timeElement(message.task.lease_until, "clock"));
+          } else if (!card.mode) {
             redraw(view, card);
           }
         }
@@ -215,6 +317,59 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     if (!first && fromOthers.length > 0) {
       el.announce.textContent = `New reply from ${fromOthers[fromOthers.length - 1].by.handle}`;
     }
+    followTask(view);
+  }
+
+  /** Reads the verbs a task's buttons depend on, and checks a claim the task no longer shows. */
+  function followTask(view) {
+    const { id, task } = view.thread.root;
+    if (!task) {
+      return;
+    }
+    if (!view.askedVerbs) {
+      loadVerbs(view);
+    }
+    const claim = claims.peek(view.board, id);
+    if (claim && task.epoch >= claim.epoch && (task.state !== "claimed" || task.epoch !== claim.epoch)) {
+      claims.renew(view.board, id);
+    }
+  }
+
+  async function loadVerbs(view) {
+    view.askedVerbs = true;
+    try {
+      view.verbs = (await api.explain(view.board, view.thread.root.channel)).verbs;
+    } catch (error) {
+      view.verbs = null;
+      view.askedVerbs = !error.transient;
+    }
+    redrawRoot(view);
+  }
+
+  /** Redraws the root card, unless a form is open on it. */
+  function redrawRoot(view) {
+    const card = current === view && view.thread && view.cards.get(view.thread.root.id);
+    if (!card || card.mode) {
+      return;
+    }
+    const focused = document.activeElement === card.node;
+    keepFocus(el.messages, () => redraw(view, card));
+    if (focused) {
+      card.node.focus({ preventScroll: true });
+    }
+  }
+
+  /** A claim of this tab was renewed or lost. */
+  function claimChanged({ board, id, lost }) {
+    const view = current;
+    if (!view || view.board !== board || !view.thread || view.thread.root.id !== id) {
+      return;
+    }
+    if (lost) {
+      redrawRoot(view);
+    }
+    // A failed read here is made good by the next event or renewal.
+    refresh().catch(() => {});
   }
 
   function redraw(view, card) {
@@ -305,7 +460,7 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     }
 
     if (message.task) {
-      node.append(taskPanel(message.task, view.thread.trust));
+      node.append(taskPanel(view, card, me));
     }
     const body = h("div", { class: "body" });
     if (typeof message.html === "string") {
@@ -341,6 +496,8 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
       node.append(labelForm(view, card));
     } else if (card.mode === "delete") {
       node.append(deleteConfirmation(view, card));
+    } else if (card.mode?.startsWith("task-")) {
+      node.append(taskForm(view, card, card.mode.slice("task-".length)));
     }
     if (card.error) {
       const box = h("div", { class: "error", role: "alert" });
@@ -354,9 +511,12 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
   /**
    * What the board keeps about a task: its state, who created it, who it is
    * kept for, who holds it and until when. The reason and the result are
-   * text from an agent, shown as plain text.
+   * text from an agent, shown as plain text. Below them, what the person may
+   * do with it and whether this tab holds it.
    */
-  function taskPanel(task, trust) {
+  function taskPanel(view, card, me) {
+    const task = card.message.task;
+    const { trust } = view.thread;
     const facts = h("dl", { class: "task-facts" });
     const fact = (term, ...value) => {
       const pair = [h("dt", { text: term }), h("dd", null, ...value)];
@@ -414,6 +574,202 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
       { class: `task-panel task-${task.state}`, "aria-label": `Task, ${task.state}` },
       h("div", { class: "task-head" }, taskBadge(task.state), h("span", { class: "task-epoch", text: `claim ${task.epoch}` })),
       facts,
+      ...taskControls(view, card, me),
+    );
+  }
+
+  function taskControls(view, card, me) {
+    const { id, task } = card.message;
+    const held = task.state === "claimed" && Boolean(claims.get(view.board, id, task.epoch));
+    const actions = allowedActions({ task, me, verbs: view.verbs, held });
+    let note = null;
+    if (claims.isLost(view.board, id)) {
+      note = "Your claim on this task ended.";
+    } else if (held) {
+      note = "You hold this task. Keep this tab open: it renews the claim.";
+    } else if (task.state === "claimed" && task.holder?.id === me.id && !card.busy) {
+      note = "You claimed this task in another tab or from the CLI. Finish it there.";
+    }
+    const warnings = (held && card.warnings) || [];
+    const row =
+      actions.length > 0 &&
+      h(
+        "div",
+        { class: "task-actions", role: "group", "aria-label": "Task actions" },
+        actions.map((action, index) => {
+          const mode = `task-${action}`;
+          const opens = Object.hasOwn(TASK_FORMS, action);
+          return h("button", {
+            type: "button",
+            class: index === 0 ? "primary" : null,
+            disabled: card.busy,
+            "aria-expanded": opens ? String(card.mode === mode) : null,
+            dataset: { fk: `${id} ${mode}` },
+            text: ACTION_LABELS[action],
+            on: {
+              click: (event) => {
+                if (!opens) {
+                  actAtOnce(view, card, action, event.currentTarget.parentElement);
+                } else if (card.mode === mode) {
+                  setMode(view, card, null, `${id} ${mode}`);
+                } else {
+                  setMode(view, card, mode, `${id} ${mode} first`);
+                  // The form opens under the brief, which can be long.
+                  card.node.querySelector(".task-form").scrollIntoView({ block: "nearest" });
+                }
+              },
+            },
+          });
+        }),
+      );
+    return [
+      note && h("p", { class: "task-note", text: note }),
+      ...warnings.map((warning) =>
+        h("p", { class: "task-note", text: [warning.message, warning.next].filter(Boolean).join(" ") }),
+      ),
+      row,
+    ].filter(Boolean);
+  }
+
+  /** Claim and Release, which take no text. */
+  function actAtOnce(view, card, action, row) {
+    const { id } = card.message;
+    card.busy = true;
+    for (const button of row.children) {
+      button.disabled = true;
+    }
+    const write = async () => {
+      try {
+        if (action === "claim") {
+          const claim = await api.taskAction(view.board, id, action);
+          claims.take(view.board, claim);
+          card.warnings = claim.warnings;
+        } else {
+          await claims.settle(view.board, id, (proof) => api.taskAction(view.board, id, action, proof));
+        }
+      } catch (error) {
+        if (VERBS_MAY_HAVE_CHANGED.includes(error.code)) {
+          loadVerbs(view);
+        }
+        throw error;
+      } finally {
+        card.busy = false;
+      }
+    };
+    const next = action === "claim" ? "complete" : "claim";
+    return act(view, card, write, [`${id} task-${next}`, `${id} task-${action}`]);
+  }
+
+  function taskForm(view, card, action) {
+    const spec = TASK_FORMS[action];
+    const { id } = card.message;
+    // Kept on the card, so that a redraw under an open form loses nothing.
+    card.form ??= { seen: taskSeen(card.message), text: "", problem: null, key: null, posted: false, sending: false };
+    const form = card.form;
+    const first = `${id} task-${action} first`;
+    const textarea =
+      (!spec.reply || hasVerb(view.verbs, "post")) &&
+      h("textarea", { rows: "3", required: spec.required, dataset: { fk: first } });
+    const submitButton = h("button", {
+      type: "submit",
+      class: spec.danger ? "danger" : "primary",
+      disabled: form.sending,
+      dataset: { fk: textarea ? `${id} task-${action} submit` : first },
+    });
+    const label = () => {
+      submitButton.textContent = spec.submitWithText && form.text.trim() ? spec.submitWithText : spec.submit;
+    };
+    if (textarea) {
+      textarea.value = form.text;
+      textarea.addEventListener("input", () => {
+        form.text = textarea.value;
+        label();
+      });
+    }
+    label();
+    const errorBox = h("div", { class: "error", role: "alert", hidden: true });
+    if (form.problem) {
+      showError(errorBox, form.problem);
+    }
+    const isOpen = () => current === view && card.form === form;
+
+    async function submit() {
+      if (form.sending) {
+        return;
+      }
+      const text = textarea ? textarea.value : "";
+      if (spec.required && !text.trim()) {
+        textarea.focus();
+        return;
+      }
+      form.sending = true;
+      form.problem = null;
+      submitButton.disabled = true;
+      clearError(errorBox);
+      try {
+        if (spec.guarded) {
+          await refresh();
+          if (!isOpen()) {
+            return;
+          }
+          const seen = taskSeen(card.message);
+          if (seen !== form.seen) {
+            Object.assign(form, { seen, problem: TASK_CHANGED, sending: false });
+            redraw(view, card);
+            focusIn(card, [first]);
+            return;
+          }
+        }
+        if (spec.reply && text.trim()) {
+          if (form.key?.text !== text) {
+            form.key = { text, value: newIdempotencyKey() };
+          }
+          await api.postMessage(view.board, { thread_id: id }, text, form.key.value);
+          form.posted = true;
+        }
+        const send = (proof) => api.taskAction(view.board, id, action, { ...proof, ...spec.body?.(text) });
+        await (spec.held ? claims.settle(view.board, id, send) : send());
+      } catch (error) {
+        if (VERBS_MAY_HAVE_CHANGED.includes(error.code)) {
+          loadVerbs(view);
+        }
+        form.sending = false;
+        form.problem = form.posted
+          ? { message: `Your reply was posted, but the task is unchanged. ${error.message}`, next: error.next }
+          : error;
+        submitButton.disabled = false;
+        showError(errorBox, form.problem);
+        return;
+      }
+      if (isOpen()) {
+        await act(view, card, async () => {}, [`${id} task-${action}`]);
+      } else {
+        await refresh().catch(() => {});
+      }
+    }
+
+    return h(
+      "form",
+      {
+        class: "inline-form task-form",
+        "aria-label": spec.title,
+        on: {
+          submit: (event) => {
+            event.preventDefault();
+            submit();
+          },
+          keydown: (event) => {
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault();
+              submit();
+            }
+          },
+        },
+      },
+      spec.warning && h("p", { text: spec.warning }),
+      textarea && h("label", null, spec.field, textarea),
+      errorBox,
+      h("div", { class: "inline-row end" }, cancelButton(view, card, null, spec.dismiss), submitButton),
     );
   }
 
@@ -523,6 +879,7 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
   /** Opens or closes a card's inline form and moves focus to `focus`. */
   function setMode(view, card, mode, focus) {
     card.mode = mode;
+    card.form = null;
     card.error = null;
     redraw(view, card);
     focusIn(card, [focus]);
@@ -553,6 +910,7 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
       card.error = error.code === "revision_conflict" ? CONFLICT_ON_DELETE : error;
     }
     card.mode = null;
+    card.form = null;
     await refresh().catch(() => {});
     if (current === view) {
       redraw(view, card);
@@ -639,10 +997,10 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     );
   }
 
-  function cancelButton(view, card, key) {
+  function cancelButton(view, card, key, text = "Cancel") {
     return h("button", {
       type: "button",
-      text: "Cancel",
+      text,
       dataset: key ? { fk: key } : {},
       on: { click: () => setMode(view, card, null, `${card.message.id} ${card.mode}`) },
     });
@@ -751,12 +1109,6 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
 
   // ----- Mentions and the reply box --------------------------------------
 
-  /** The handle reactions and mentions use for an actor: its principal's. */
-  function principalHandle(actor) {
-    const suffix = actor.profile ? `/${actor.profile}` : "";
-    return suffix && actor.handle.endsWith(suffix) ? actor.handle.slice(0, -suffix.length) : actor.handle;
-  }
-
   /** Puts `@handle` at the caret of the reply box. */
   function insertMention(handle) {
     const box = el.replyText;
@@ -839,5 +1191,5 @@ export function createThreadView({ getMe, onLoaded, dotFor }) {
     }
   });
 
-  return { open, close, reset, refresh, showing };
+  return { open, close, reset, refresh, showing, claimChanged };
 }

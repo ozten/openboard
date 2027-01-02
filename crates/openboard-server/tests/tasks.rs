@@ -1016,7 +1016,7 @@ async fn the_web_page_has_the_tasks_view_and_its_scripts() {
     for id in ["tasks-link", "tasks-badge", "task-groups"] {
         assert!(page.contains(&format!("id=\"{id}\"")), "{id}");
     }
-    for name in ["tasks.js", "task-groups.js"] {
+    for name in ["tasks.js", "task-groups.js", "task-actions.js", "claims.js"] {
         let script = fetch(&format!("/assets/{name}")).await.unwrap();
         assert_eq!(script.status(), StatusCode::OK, "{name}");
         assert!(script.headers()["content-type"]

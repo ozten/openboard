@@ -324,6 +324,10 @@ export function streamUrl(board) {
 
 // ----- Writes ----------------------------------------------------------
 
+export function taskAction(board, id, action, body = {}) {
+  return request("POST", boardPath(board, `/tasks/${encodeURIComponent(id)}/${action}`), { body });
+}
+
 /** `target` is `{ channel }` to start a thread or `{ thread_id }` to reply. */
 export function postMessage(board, target, text, idempotencyKey) {
   return request("POST", boardPath(board, "/messages"), {
