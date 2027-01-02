@@ -9,6 +9,7 @@ import {
   shot,
   task,
   taskGroup,
+  tasksLink,
   test,
   threadPane,
 } from "./fixtures.js";
@@ -127,6 +128,7 @@ test("a claimed task is completed with a result, and what needed it is ready", a
   await claimOnPage(page);
   await expect(buttons(page)).toHaveText(["Complete", "Block", "Fail", "Release", "Cancel task"]);
   await expect(button(page, "Complete")).toBeFocused();
+  await expect(taskGroup(page, "In progress")).toBeVisible();
   await shot(page, "task-held");
   await page.setViewportSize({ width: 390, height: 844 });
   await shot(page, "task-held-phone");
@@ -406,9 +408,9 @@ const notDone = (page, action, brief) => page.getByText(`${action} was not done 
 const OTHER = "bo@example.com";
 
 /** Signs this browser in as someone else, in another tab. */
-async function signInAsOther(context, networkBoard, verbs) {
+async function signInAsOther(context, networkBoard, verbs, pattern = "team/") {
   const link = await networkBoard.signInLink(OTHER);
-  await networkBoard.grant("team/", OTHER, verbs);
+  await networkBoard.grant(pattern, OTHER, verbs);
   const tab = await context.newPage();
   await openLink(tab, link);
   await expectLive(tab);
@@ -442,11 +444,47 @@ test("a task form is not sent as whoever signed in meanwhile", async ({
   await boards.reached;
   await expect(page.getByRole("banner")).toContainText(OTHER);
   await expect(cancel).toHaveCount(0);
+  const read = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/threads/${blocked}`));
   guard.release();
+  await read;
+  await page.waitForTimeout(500);
 
-  await expect(notDone(page, "Cancel task", "Choose the database")).toBeVisible();
+  await expect(page.getByText(`This browser is now signed in as ${OTHER}`)).toBeVisible();
+  await expect(notDone(page, "Cancel task", "Choose the database")).toHaveCount(0);
   expect((await agent.tasks.get(blocked)).task.task.state).toBe("blocked");
   boards.release();
+});
+
+test("a late failure does not show the brief to whoever signed in since", async ({
+  page,
+  context,
+  pageErrors,
+  networkBoard,
+}) => {
+  const verbs = "read,post,task.manage";
+  const { agent } = await teamBoard(page, pageErrors, networkBoard, verbs);
+  const { task: secret } = await agent.tasks.create("team/secret", "Rotate the root password");
+  await openWithVerbs(page, networkBoard.url, secret.id);
+  const cancel = await openCancelForm(page, "Not needed");
+  const guard = await holdThread(page, secret.id);
+  await submit(cancel, "Cancel task").click();
+  await guard.reached;
+  await tasksLink(page).click();
+  await expect(panel(page)).toHaveCount(0);
+
+  await signInAsOther(context, networkBoard, verbs, "team/build");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  const signedInAs = page.getByText(`This browser is now signed in as ${OTHER}`);
+  await expect(signedInAs).toBeVisible();
+
+  pageErrors.allow(404, `/v1/boards/general/threads/${secret.id}`);
+  const read = page.waitForResponse((response) => response.status() === 404);
+  guard.release();
+  await read;
+  await page.waitForTimeout(500);
+
+  await expect(page.getByText("Rotate the root password")).toHaveCount(0);
+  await expect(signedInAs).toBeVisible();
 });
 
 test("neither of two refused writes is sent again as someone else", async ({
@@ -525,6 +563,31 @@ test("a change while the reply posts stops the unblock", async ({ page, localBoa
   expect((await lead.tasks.get(id)).replies.map((each) => each.text)).toEqual(["Use SQLite"]);
 });
 
+test("a reply sent again after leaving the thread is posted once", async ({ page, localBoard }) => {
+  const { lead, id } = await blockedTask(localBoard);
+  await lead.tasks.create("build", "Tag the release");
+  await openTask(page, localBoard.url, id);
+  const send = async () => {
+    await button(page, "Unblock").click();
+    const unblock = form(page, "Unblock this task");
+    await unblock.getByRole("textbox", { name: "Reply (optional)" }).fill("Use SQLite");
+    await submit(unblock, "Reply and unblock").click();
+  };
+  const first = await hold(page, "**/v1/boards/general/messages");
+  await send();
+  await first.reached;
+
+  await task(page, "Ready", "Tag the release").click();
+  await expect(message(page, "Tag the release")).toBeVisible();
+  await task(page, "Needs attention", "Choose the database").click();
+  await send();
+  await expect(panel(page)).toHaveAccessibleName("Task, ready");
+
+  first.release();
+  await expect(notDone(page, "Unblock", "Choose the database")).toBeVisible();
+  expect((await lead.tasks.get(id)).replies.map((each) => each.text)).toEqual(["Use SQLite"]);
+});
+
 for (const changes of [false, true]) {
   const name = changes ? "says so if the task changed" : "is still carried out";
   test(`a form sent just before leaving the thread ${name}`, async ({ page, localBoard }) => {
@@ -564,6 +627,9 @@ test("nothing can close a form or press a button while it is sent", async ({ pag
   await expect(submit(cancel, "Keep task")).toBeDisabled();
   await expect(button(page, "Claim")).toBeDisabled();
   await expect(button(page, "Cancel task")).toBeDisabled();
+  const card = message(page, "Rotate the keys");
+  await expect(card.getByRole("button", { name: "React", exact: true })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Label", exact: true })).toBeDisabled();
   await cancel.getByRole("textbox", { name: "Reason" }).press("Escape");
   await expect(cancel).toBeVisible();
   guard.release();

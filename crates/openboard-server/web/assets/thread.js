@@ -185,6 +185,11 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
   let current = null;
   /** Unsent replies by thread, so moving between threads loses nothing. */
   const drafts = new Map();
+  /**
+   * Idempotency keys of replies sent with a task change, by task and actor and
+   * then by text. Kept off the card, which leaving the thread throws away.
+   */
+  const replyKeys = new Map();
 
   const draftKey = (view) => `${view.board}\n${view.id}`;
 
@@ -244,6 +249,7 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
   function reset() {
     close();
     drafts.clear();
+    replyKeys.clear();
   }
 
   /** True when the open thread is the one with this root or message ID. */
@@ -488,9 +494,6 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
           keydown: (event) => {
             if (event.key === "Escape" && card.mode) {
               event.stopPropagation();
-              if (card.form?.sending) {
-                return;
-              }
               setMode(view, card, null, `${message.id} ${card.mode}`);
             }
           },
@@ -697,15 +700,21 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
     ].filter(Boolean);
   }
 
-  /** Disables the task buttons and the form's dismiss button while something is sent. */
+  /** Disables whatever would close the form or act on the card while something is sent. */
   function lock(card, locked) {
-    for (const button of card.node.querySelectorAll(".task-actions button, .task-dismiss")) {
+    for (const button of card.node.querySelectorAll(
+      ".task-actions button, .task-dismiss, .actions button[aria-expanded], .chips button",
+    )) {
       button.disabled = locked;
     }
   }
 
   /** Says in the app's notice what was not done, for when the card cannot. */
-  function tellNotDone(message, action, error, detail) {
+  function tellNotDone(actor, message, action, error, detail) {
+    // The brief is for whoever asked, not for someone who has signed in since.
+    if (getMe().id !== actor) {
+      return;
+    }
     const outcome = error.transient ? "was not confirmed" : "was not done";
     notify({
       message: `${ACTION_LABELS[action]} ${outcome} on the task “${snippet(message.text)}”. ${detail}`,
@@ -731,7 +740,7 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
           loadVerbs(view);
         }
         if (current !== view) {
-          tellNotDone(card.message, action, error, error.message);
+          tellNotDone(as, card.message, action, error, error.message);
         }
         throw error;
       } finally {
@@ -751,8 +760,7 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
       seen: taskSeen(card.message),
       text: "",
       problem: null,
-      key: null,
-      posted: false,
+      postedText: null,
       sending: false,
     };
     const form = card.form;
@@ -800,18 +808,23 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
     const change = (text, proof) =>
       api.taskAction(view.board, id, action, { ...proof, ...spec.body?.(text) }, form.as);
 
+    const keysFor = JSON.stringify([view.board, id, form.as]);
+
+    function replyKey(text) {
+      const keys = replyKeys.get(keysFor) ?? new Map();
+      replyKeys.set(keysFor, keys);
+      if (!keys.has(text)) {
+        keys.set(text, newIdempotencyKey());
+      }
+      return keys.get(text);
+    }
+
     async function replyAndChange(text, proof) {
       await checkUnchanged();
-      if (spec.reply && text.trim()) {
-        if (form.key?.text !== text) {
-          form.key = { text, value: newIdempotencyKey() };
-          form.posted = false;
-        }
-        if (!form.posted) {
-          await api.postMessage(view.board, { thread_id: id }, text, form.key.value, form.as);
-          form.posted = true;
-          await checkUnchanged();
-        }
+      if (spec.reply && text.trim() && form.postedText !== text) {
+        await api.postMessage(view.board, { thread_id: id }, text, replyKey(text), form.as);
+        form.postedText = text;
+        await checkUnchanged();
       }
       await change(text, proof);
     }
@@ -830,13 +843,13 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
 
     function failed(error, text) {
       const moved = error instanceof TaskMoved;
-      const replied = form.posted && form.key.text === text;
+      const replied = form.postedText === text;
       if (VERBS_MAY_HAVE_CHANGED.includes(error.code)) {
         loadVerbs(view);
       }
       if (!isOpen()) {
         const why = moved ? "It changed in the meantime: open it to see the newer version." : error.message;
-        tellNotDone(card.message, action, error, replied ? `Your reply was posted. ${why}` : why);
+        tellNotDone(form.as, card.message, action, error, replied ? `Your reply was posted. ${why}` : why);
         return;
       }
       form.sending = false;
@@ -882,6 +895,7 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
         }
         return;
       }
+      replyKeys.delete(keysFor);
       if (isOpen()) {
         await act(view, card, async () => {}, [`${id} task-${action}`]);
       } else {
@@ -1019,6 +1033,10 @@ export function createThreadView({ getMe, onLoaded, dotFor, claims, isIntake, no
 
   /** Opens or closes a card's inline form and moves focus to `focus`. */
   function setMode(view, card, mode, focus) {
+    // A form being sent stays until it is answered.
+    if (card.form?.sending) {
+      return;
+    }
     card.mode = mode;
     card.form = null;
     card.error = null;
